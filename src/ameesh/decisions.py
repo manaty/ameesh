@@ -1884,6 +1884,14 @@ DELEGABLE_EVENT = "decision.delegable"
 #: request fields that keep a decision with the owner whatever its category
 _OWNER_FIELDS = ("key_provenance", "repair_plan", "external", "supersedes",
                  "historical_followup_of")
+#: structured owner declarations a question may carry (`programme/1`,
+#: `review-exception/1`, `provenance-exit/1`, `prod-go/1`, `prod-op/1`): their
+#: readers grant authority on the signed answer wherever the marker appears, so
+#: any version, anywhere, keeps the decision with the owner (#11513 B)
+_OWNER_DECLARATIONS = ("programme/", "review-exception/", "provenance-exit/",
+                       "prod-go/", "prod-op/")
+#: and any other `name/N` declaration line: doubt keeps it with the owner
+_DECLARATION_LINE_RE = re.compile(r"(?m)^\s*[A-Za-z][A-Za-z0-9_-]*/\d+\b")
 
 
 def delegable_digest(view: dict) -> str:
@@ -1900,7 +1908,8 @@ def delegable_digest(view: dict) -> str:
 def check_free_delegable(cfg, db, view: dict, item: dict | None) -> None:
     """#11513 : a free decision a delegate may sign — pending, on a lot of its
     project, with a recommended option, outside the owner's domains (category,
-    production, migration, key, repair, replacement), on a lot that
+    production, migration, key, repair, replacement, structured declarations
+    such as programme/1), on a lot that
     review-class does not class sensitive or release. Read at the mark and
     again at the signature: the lot's class may change in between."""
     from . import lot_class, migration_signature, prod_go
@@ -1916,6 +1925,8 @@ def check_free_delegable(cfg, db, view: dict, item: dict | None) -> None:
     question = view.get("question") or ""
     if (view.get("category") not in (None, "courante")
             or any(view.get(k) for k in _OWNER_FIELDS)
+            or any(marker in question for marker in _OWNER_DECLARATIONS)
+            or _DECLARATION_LINE_RE.search(question)
             or migration_signature.cited(question)
             or prod_go.parse(question, view.get("options") or ()) or prod_go.parse_op(question)):
         raise DecisionError("delegation refuses unrelated decision authority "

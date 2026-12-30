@@ -27,6 +27,16 @@ class _Events:
         return [r for r in self.rows if r["type"] == type and r["object"] == object][:limit]
 
 
+DECLARATIONS = (
+    "Accorder le programme ?\nprogramme/1 project=ameesh programme=p features=f grant=a "
+    "until=2027-01-31T00:00:00Z",
+    "Exception de relecture ?\nreview-exception/1 lot=10 sha=abc",
+    "Sortie de provenance ?\nprovenance-exit/1 lot=10",
+    "Mise en prod ? prod-go/1 project=ameesh",
+    "Autre geste\nfuture-grant/2 lot=10",
+)
+
+
 def _view(**over):
     view = {"id": 5, "state": "pending", "project": "ameesh", "lot": 10, "requester": "dev",
             "question": "Garder le seuil à 30 s ?", "recommend": "a", "created_ts": 100.0,
@@ -131,6 +141,14 @@ class MarkDelegableTest(_Fixture):
                 self.mark()
         self.assertEqual(self.events.rows, [])
 
+    def test_structured_owner_declarations_are_refused(self):
+        for question in DECLARATIONS:
+            self.view = _view(question=question)
+            with self.subTest(question=question), self.assertRaisesRegex(
+                    decisions.DecisionError, "owner-reserved"):
+                self.mark()
+        self.assertEqual(self.events.rows, [])
+
     def test_stale_epoch_refuses(self):
         pilot_gesture.gate.side_effect = pilot_gesture.GestureRefused("held by pilote-2 at epoch 8")
         with self.assertRaisesRegex(decisions.DecisionError, "epoch 8"):
@@ -174,6 +192,17 @@ class SignMarkedDecisionTest(_Fixture):
         registry.get.side_effect = lambda db, name: {"name": name, "projects": ["nexlink"]}
         with self.assertRaisesRegex(decisions.DecisionError, "canonical pilot"):
             self.check()
+
+    def test_structured_owner_declarations_are_refused_at_signature(self):
+        for question in DECLARATIONS:
+            self.view = _view(question=question)
+            # a mark recorded however (older code, direct write) covers nothing
+            self.events.record(decisions.DELEGABLE_EVENT, "decision:5", "ameesh", {
+                "agent": "pilote", "digest": decisions.delegable_digest(self.view),
+                "signer": "bureau", "delegation": 272525})
+            with self.subTest(question=question), self.assertRaisesRegex(
+                    decisions.DecisionError, "owner-reserved"):
+                self.check()
 
     def test_mark_from_requester_does_not_cover(self):
         self.events.record(decisions.DELEGABLE_EVENT, "decision:5", "ameesh", {
