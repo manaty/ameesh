@@ -579,7 +579,8 @@ def _strip_process_rules(text: str) -> str:
 
 
 def with_process_rules(cfg: Config, text: str, *, agent: str = "",
-                       canon_id: str | None = None, host: str = "") -> str:
+                       canon_id: str | None = None, host: str = "",
+                       limit: int = BRIEF_MAX_BYTES) -> str:
     """#538 : ouvre `text` sur les règles du canon de `agent`, sans doubler ni
     couper la consigne. Un bloc déjà posé est RELU (une fiche retirée ne reste
     pas dans un brief préparé).
@@ -590,27 +591,40 @@ def with_process_rules(cfg: Config, text: str, *, agent: str = "",
     #510 r3, P2). Le texte garde au plus `BRIEF_TEXT_MIN_BYTES` : les règles ne
     l'effacent pas, la consigne d'un brief court reste entière.
 
+    `limit` (#11507) : plafond en octets du bloc entier (règles et texte),
+    `BRIEF_MAX_BYTES` par défaut ; le brief de rotation passe la place que lui
+    laisse sa borne en jetons, cadre compris.
+
     #1372 : la carte peut porter une projection courte, injectée à la place du
     texte entier ; ce qui n'a pas pu être injecté (projection absente, illisible
     ou trop longue, bloc coupé) est DIT en tête du bloc.
 
     Ne lève jamais (revue codex #510 r1, P1)."""
     try:
+        limit = max(0, int(limit))
         corps = _strip_process_rules(text)
         rules, diagnostics = _process_rules(cfg, agent=agent, canon_id=canon_id,
                                             host=host)
         if not rules:
-            return corps
+            return _clip(corps, limit)
         garde = min(_octets(corps), BRIEF_TEXT_MIN_BYTES)
-        bloc = _rules_bloc(rules, BRIEF_MAX_BYTES - 2 - garde, diagnostics)
+        bloc = _rules_bloc(rules, limit - 2 - garde, diagnostics)
         if not bloc:
-            return corps
-        reste = BRIEF_MAX_BYTES - _octets(bloc) - 2
+            return _clip(corps, limit)
+        reste = limit - _octets(bloc) - 2
         if _octets(corps) > reste:
-            corps = _clip(corps, reste)
+            corps = _clip(corps, max(0, reste))
         return bloc + "\n\n" + corps if corps else bloc
     except Exception:
         return text
+
+
+def clip_brief(text: str, limit: int) -> str:
+    """#11507 : un brief coupé à `limit` octets UTF-8, marque comprise.
+
+    Même coupe que celle des règles (`_clip`) : la queue seule tombe, jamais
+    le début ; le brief de rotation garde ainsi ses règles et son cadre."""
+    return _clip(text or "", max(0, int(limit)))
 
 
 def _role(cfg: Config, name: str) -> list[str]:

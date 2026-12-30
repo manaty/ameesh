@@ -16,10 +16,11 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 import unittest
 from unittest import mock
 
-from ameesh import cost, registry, storage
+from ameesh import adapters, context_corpus, cost, registry, storage
 from ameesh.runner import AgentWorker, Runner
 
 from .support import FAKEBIN, PgTestCase
@@ -184,6 +185,164 @@ class RotationCodexTest(PgTestCase):
         worker.last_turn_context = worker.last_turn_context_session = None
         self.assertGreaterEqual(worker.last_turn_reread, 600_000)
         self.assertFalse(worker.context_rotation_due())
+
+
+class GardeCodexEnVolTest(PgTestCase):
+    """#11507 : Codex ne publie aucun usage d'appel en vol ; le contexte du
+    tour se relit dans son journal au point sûr. Constat du 30/12 : codex3 à
+    208 k pour un plafond de 100 k, aucune clôture avant la fin du tour."""
+
+    PLAFOND = 100_000
+    _worker = RotationCodexTest._worker
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.db.execute("TRUNCATE turn_costs, spend_pending CASCADE")
+        self.sessions = os.path.join(self.tmp, "codex-sessions")
+
+    def _tour_long(self, worker, dernier: int, attente: str = "30") -> bool:
+        env = {"AMEESH_BIN_DIR": FAKEBIN, "AMEESH_TEST_LOG": self.turns_log,
+               "AMEESH_TEST_CODEX_JOURNAL": self.sessions,
+               "AMEESH_CODEX_SESSIONS": self.sessions,
+               "AMEESH_TEST_CODEX_LAST_USAGE": json.dumps({
+                   "input_tokens": dernier, "cached_input_tokens": dernier - 1000,
+                   "output_tokens": 50}),
+               "AMEESH_TEST_CODEX_TOOL_THEN_SLEEP": attente}
+        with mock.patch.dict(os.environ, env, clear=False):
+            return worker.run_turn({"kind": "prompt", "prompt": "travail", "ids": []})
+
+    def test_tour_long_au_dela_du_plafond_clos_puis_rotation(self):
+        worker = self._worker("cx-vol")
+        debut = time.monotonic()
+        self._tour_long(worker, 208_418)
+        self.assertLess(time.monotonic() - debut, 25)  # clos, pas les 30 s
+        self.assertTrue((worker.last_turn_closed or "").startswith("context cap"),
+                        worker.last_turn_closed)
+        self.assertEqual(worker.last_turn_context_reread(), (208_418, FIL))
+        self.assertTrue(worker.context_rotation_due())
+
+    def test_journal_sous_le_plafond_ne_clot_pas(self):
+        worker = self._worker("cx-vol-sous")
+        self._tour_long(worker, 60_000, attente="0.2")
+        self.assertIsNone(worker.last_turn_closed)
+        self.assertEqual(worker.last_turn_context_reread(), (60_000, FIL))
+        self.assertFalse(worker.context_rotation_due())
+
+    def test_journal_d_un_tour_precedent_ignore(self):
+        """Un journal sans `task_started` dans la fenêtre du tour : rien."""
+        _journal(self.sessions, FIL, [208_418])
+        worker = self._worker("cx-vol-ancien")
+        self.assertIsNone(worker.codex_live_context(FIL, time.time()))
+
+    def test_relecture_bornee_dans_le_temps(self):
+        worker = self._worker("cx-vol-cadence")
+        with mock.patch.object(cost.CostBook, "codex_turn_last_call_usage",
+                               return_value={"usage": {"input_tokens": 120_000}}) as lu:
+            self.assertEqual(worker.codex_live_context(FIL, 0.0, now=100.0), 120_000)
+            self.assertIsNone(worker.codex_live_context(FIL, 0.0, now=110.0))
+            self.assertEqual(worker.codex_live_context(FIL, 0.0, now=116.0), 120_000)
+            self.assertIsNone(worker.codex_live_context(None, 0.0, now=200.0))
+        self.assertEqual(lu.call_count, 2)
+
+
+class BriefRotationBorneTest(PgTestCase):
+    """#11507 : le brief de rotation — rotation normale sur résumé agent
+    comprise — est borné en jetons au premier tour de la session neuve.
+    Constat : une session peut « repartir presque pleine » après rotation si
+    le résumé n'est pas borné en jetons.
+
+    Témoin : la borne est CONSERVATRICE et vérifiée sur la taille réelle du
+    brief, pas par la même estimation que celle qui le coupe. Chaque jeton
+    d'un tokenizer BPE/SentencePiece/par caractères couvre au moins un octet
+    UTF-8 du texte ; borner les octets du brief à `ROTATION_BRIEF_MAX_TOKENS`
+    garantit donc le nombre réel de jetons sous ce seuil, même pour un texte
+    dense en identifiants, code ou caractères, où `ceil(octets / 3)` sous-
+    estimerait."""
+
+    PLAFOND = 100_000
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.db.execute("TRUNCATE turn_costs, spend_pending CASCADE")
+        self.sessions = os.path.join(self.tmp, "codex-sessions")
+
+    def _worker(self, name: str):
+        runner = Runner(self.cfg, self.db, once=True)
+        cwd = os.path.join(self.tmp, "work", name)
+        os.makedirs(cwd, exist_ok=True)
+        self.register(name, "codex", cwd=cwd)
+        storage.of(self.db).operations.set_settings(
+            name, {"context_max_tokens": str(self.PLAFOND)})
+        lease = registry.claim(self.db, name, runner.runner_id, 3600)
+        self.assertIsNotNone(lease)
+        worker = AgentWorker(runner, registry.get(self.db, name), lease)
+        self.addCleanup(worker.watchdog_stop.set)
+        return worker
+
+    def test_la_borne_en_jetons_est_la_borne_conservatrice_des_octets(self):
+        # texte dense (identifiants, code, suite de caractères) : le nombre
+        # d'octets UTF-8 minore le nombre réel de jetons, jamais l'inverse
+        dense = ("alpha_9Z = beta[012]; " * 40 + "é" * 100)
+        self.assertEqual(adapters.token_upper_bound(dense),
+                         len(dense.encode("utf-8")))
+        self.assertEqual(adapters.token_upper_bound("é"), 2)  # deux octets
+        self.assertEqual(adapters.token_upper_bound(""), 0)
+
+    def test_brief_de_rotation_borne_et_borne_publiee_au_premier_tour(self):
+        worker = self._worker("cx-brief")
+        env = {"AMEESH_BIN_DIR": FAKEBIN, "AMEESH_TEST_LOG": self.turns_log,
+               "AMEESH_CODEX_SESSIONS": self.sessions,
+               "AMEESH_TEST_CODEX_JOURNAL": self.sessions}
+        # Résumé volontairement énorme et mixte (identifiants denses + suite
+        # de caractères multi-octets) : au-delà du plafond en octets.
+        enorme = "token_9aZ_" * 400 + "é" * 12_000
+        with mock.patch.dict(os.environ, env, clear=False):
+            self.assertTrue(worker.run_turn(
+                {"kind": "prompt", "prompt": "travail", "ids": []}))
+            worker.rotation_forcee = "brief de test"
+            with mock.patch.dict(os.environ, {
+                    "AMEESH_TEST_MESSAGES": json.dumps([enorme],
+                                                       ensure_ascii=False)},
+                    clear=False):
+                self.assertTrue(worker.maybe_rotate())
+        self.assertEqual(worker.resume_origin, "agent")
+        self.assertTrue(worker.resume_summary)
+        self.assertIsNone(worker.current_session())
+        ouverture = worker._ouverture()
+        octets = len(ouverture.encode("utf-8"))
+        # Témoin demandé : les jetons réels sont ≤ aux octets UTF-8 (borne
+        # conservatrice), et les octets du brief tiennent sous le seuil.
+        self.assertEqual(adapters.token_upper_bound(ouverture), octets)
+        self.assertLessEqual(octets, adapters.ROTATION_BRIEF_MAX_TOKENS)
+        self.assertIn("[…]", ouverture)  # le résumé a cédé la place au plafond
+        self.assertIn("<session-resume", ouverture)  # le cadre reste entier
+        self.assertIn("Session resumed after rotation.", ouverture)
+        with mock.patch.dict(os.environ, env, clear=False):
+            self.assertTrue(worker.run_turn(
+                {"kind": "prompt", "prompt": "suite", "ids": []}))
+        # le prompt réellement remis au harnais au premier tour commence par
+        # ce brief borné
+        prompt = next(a for a in self.turns()[-1]["argv"]
+                      if "Session resumed after rotation." in a)
+        self.assertTrue(prompt.startswith(ouverture))
+        self.assertTrue(prompt.endswith("suite"))
+        rows = self.db.query(
+            "select data from ameesh_events where type = %s"
+            " and data->>'agent' = %s order by id desc limit 1",
+            (cost.CONTEXT_EVENT, "cx-brief"))
+        self.assertTrue(rows, "aucun événement turn.context publié")
+        data = rows[0]["data"]
+        rotation = data["decision"]["rotation"]
+        self.assertEqual(rotation["kind"], "session_size")
+        self.assertEqual(rotation["brief_bytes"], octets)
+        self.assertEqual(rotation["brief_tokens_max"], octets)
+        self.assertLessEqual(rotation["brief_tokens_max"],
+                             adapters.ROTATION_BRIEF_MAX_TOKENS)
+        # la borne publiée reste lisible par le corpus de rejeu
+        ligne = context_corpus.corpus_line(data)
+        self.assertEqual(ligne["decision"]["rotation"]["brief_bytes"], octets)
+        self.assertEqual(ligne["decision"]["rotation"]["brief_tokens_max"],
+                         octets)
 
 
 if __name__ == "__main__":
