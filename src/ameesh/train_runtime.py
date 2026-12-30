@@ -17,7 +17,7 @@ from .train import (DispatchNotSent, MemberDeferred, SCHEMA, TrainError,
 class Runtime:
     def __init__(self, *, ledger, repository, ci, fires, admissions, target,
                  policy, notify, inventory=None, enrollment=None, migrations=None,
-                 prevalidation=None):
+                 settlement=None, prevalidation=None):
         target = merge_queue._remote_branch(target)
         if ledger.key != land.lock_key(repository.project, target) or fires.ledger is not ledger:
             raise TrainError("runtime adapters must share the exact target reservation")
@@ -36,6 +36,10 @@ class Runtime:
         self.target_branch, self.policy, self.notify = target, policy, notify
         self.inventory, self.enrollment = inventory, enrollment
         self.migrations = migrations
+        #: #11542 : livraison des membres sur la tête promue (port optionnel,
+        #: même contrat secondaire que `migrations` : jamais révocatoire).
+        self.settlement = settlement
+        self.settles_members = settlement is not None
         #: #2644 : la prévalidation de la composition, appelée avant toute
         #: publication ; None = pas d'accroche (banc, mode sans train).
         if prevalidation is not None and not callable(prevalidation):
@@ -492,6 +496,17 @@ class Runtime:
             errors = [str(exc)]
         if errors:
             self.notify("migration landing record incomplete: " + "; ".join(errors), plan)
+
+    def settle_pending(self, entries, *, now=None):
+        """#11542 : une passe de livraison durable des membres non soldés.
+
+        Le moteur garde la file `settlement_pending` dans l'état du train et
+        rappelle ce port à chaque passage (promotion, plan déjà `landed`,
+        échec antérieur). Une exception du port est rendue au moteur sans
+        défaire la promotion."""
+        if self.settlement is None:
+            return list(entries or ()), []
+        return self.settlement.reconcile(entries, path=self.repository.clone.path, now=now)
 
     def quarantine(self, rows, reason, epoch):
         self._held(epoch)

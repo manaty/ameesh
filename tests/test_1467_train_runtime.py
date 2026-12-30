@@ -22,6 +22,7 @@ class MigrationReconcileTest(unittest.TestCase):
                 runtime.fires.reconcile.return_value = receipt
                 runtime.migrations = mock.Mock()
                 runtime.migrations.landed.return_value = []
+                runtime.settlement = None
                 runtime.notify = mock.Mock()
                 plan = dict(source="github.com/o/r", target="main",
                             migrations=[dict(work_item_id=1, reserved=525, landed=517)])
@@ -31,6 +32,33 @@ class MigrationReconcileTest(unittest.TestCase):
                 else:
                     runtime.migrations.landed.assert_called_once_with(
                         plan, path=runtime.repository.clone.path)
+
+
+class SettlementReconcileTest(unittest.TestCase):
+    def test_landing_receipt_leaves_member_delivery_to_the_durable_pass(self):
+        for receipt in (None, {"state": "landed"}):
+            with self.subTest(receipt=receipt):
+                runtime = object.__new__(train_runtime.Runtime)
+                runtime.repository = mock.Mock(source="github.com/o/r")
+                runtime.target_branch = "main"
+                runtime.ledger = mock.Mock()
+                runtime.ledger.acquire.return_value = 7
+                runtime.fires = mock.Mock()
+                runtime.fires.reconcile.return_value = receipt
+                runtime.migrations = None
+                runtime.settlement = mock.Mock()
+                runtime.settlement.reconcile.return_value = ([{"lot": 1}], ["down"])
+                runtime.notify = mock.Mock()
+                plan = dict(source="github.com/o/r", target="main", head="a" * 40,
+                            members=[dict(work_item_id=1, generation=1, target="main",
+                                          frozen_id=3, frozen_sha="b" * 40)])
+                self.assertIs(runtime.reconcile(plan, {"id": "fire"}, 7), receipt)
+                runtime.settlement.reconcile.assert_not_called()
+                entries = [dict(lot=1, head=plan["head"], target="main", frozen_id=3)]
+                self.assertEqual(runtime.settle_pending(entries, now=10),
+                                 ([{"lot": 1}], ["down"]))
+                runtime.settlement.reconcile.assert_called_once_with(
+                    entries, path=runtime.repository.clone.path, now=10)
 
 
 class TrainRuntimeTest(PgTestCase):
@@ -197,6 +225,95 @@ class TrainRuntimeTest(PgTestCase):
         self.assertEqual(outcome["result"], "landed", outcome)
         self.assertIn("migration landing record incomplete: record unavailable",
                       self.memory.notices)
+
+    def test_member_settlement_failure_never_revokes_the_merge(self):
+        settlement = mock.Mock()
+        settlement.reconcile.side_effect = lambda entries, **kw: (
+            [dict(e) for e in entries], ["lot #1 not closed: db down"])
+        self.engine = self.engine_for(self.runtime_for(settlement=settlement))
+        plan, _ = self.ready()
+        outcome = self.engine.step(3602)
+        self.assertEqual(outcome["result"], "landed", outcome)
+        entries = settlement.reconcile.call_args.args[0]
+        self.assertEqual([(e["lot"], e["head"], e["frozen_id"]) for e in entries],
+                         [(1, plan["head"], 1)])
+        self.assertEqual(settlement.reconcile.call_args.kwargs["path"],
+                         self.repository.clone.path)
+        self.assertIn("train member landing record incomplete: lot #1 not closed: db down",
+                      self.memory.notices)
+        state = self.ledger.load()
+        self.assertEqual(state["phase"], "landed")
+        self.assertEqual([e["lot"] for e in state["settlement_pending"]], [1])
+
+    def test_already_landed_plan_delivers_its_members_once_on_the_next_pass(self):
+        # #11531 : plan atterri avant le déploiement du correctif, sans file
+        # de livraison : la passe suivante l'enrôle et livre ses membres.
+        plan, _ = self.ready()
+        self.assertEqual(self.engine.step(3602)["result"], "landed")
+        persisted = self.ledger.load()
+        self.assertEqual(persisted["phase"], "landed")
+        # état écrit avant le correctif : ni file ni plan de livraison
+        state = dict(persisted)
+        state.pop("settlement_plan", None)
+        state.pop("settlement_pending", None)
+        epoch = self.ledger.acquire(None)
+        self.addCleanup(self.ledger.release, epoch)
+        self.ledger.save(state, int(state.get("revision", 0)), epoch)
+        self.ledger.release(epoch)
+        settlement = mock.Mock()
+        settlement.reconcile.return_value = ([], [])
+        self.engine = self.engine_for(self.runtime_for(settlement=settlement))
+        self.engine.step(3603)
+        settlement.reconcile.assert_called_once()
+        entries = settlement.reconcile.call_args.args[0]
+        self.assertEqual([(e["lot"], e["head"], e["plan"]) for e in entries],
+                         [(1, plan["head"], plan["id"])])
+        state = self.ledger.load()
+        self.assertEqual(state["settlement_plan"], plan["id"])
+        self.assertEqual(state["settlement_pending"], [])
+        self.engine.step(3604)
+        self.assertEqual(settlement.reconcile.call_count, 1)
+
+    def test_settlement_failure_survives_a_new_composition_and_clears_on_retry(self):
+        # #11531/#11542 : une retenue ou un échec temporaire garde l'entrée,
+        # la file survit à la composition du paquet suivant, puis se solde.
+        self.policy = train.Policy(enabled=True, build_beta=True)
+        self.admissions.admitted.side_effect = lambda rows, slot, target, **kw: list(rows)
+        settlement = mock.Mock()
+        calls = []
+
+        def reconcile(entries, **kw):
+            calls.append([dict(e) for e in entries])
+            if len(calls) == 1:
+                return [dict(e) for e in entries], [
+                    "lot #1 not closed: closure withheld: hold"]
+            if len(calls) == 2:
+                return [dict(e) for e in entries], []
+            return [], []
+
+        settlement.reconcile.side_effect = reconcile
+        self.engine = self.engine_for(self.runtime_for(settlement=settlement))
+        plan, _ = self.ready()
+        self.assertEqual(self.engine.step(3602)["result"], "landed")
+        self.assertEqual(len(calls), 1)
+        state = self.ledger.load()
+        self.assertEqual([e["lot"] for e in state["settlement_pending"]], [1])
+        self.assertIn("closure withheld", self.memory.notices[-1])
+        self.memory.rows.append(row(2))
+        outcome = self.engine.step(3603)
+        self.assertEqual(outcome["result"], "ci", outcome)
+        self.assertEqual(len(calls), 2)
+        state = self.ledger.load()
+        self.assertEqual(state["phase"], "ci")
+        self.assertEqual([e["lot"] for e in state["settlement_pending"]], [1])
+        self.assertEqual(state["settlement_pending"][0]["head"], plan["head"])
+        outcome = self.engine.step(3604)
+        self.assertEqual(outcome["result"], "ci", outcome)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual([(e["lot"], e["head"]) for e in calls[2]],
+                         [(1, plan["head"])])
+        state = self.ledger.load()
+        self.assertEqual(state["settlement_pending"], [])
 
     def test_ci_rerun_after_engine_green_before_effect_retains_claim_without_push(self):
         plan, fire = self.ready()

@@ -366,6 +366,62 @@ class Engine:
         if self.ports.acquire(self.epoch) != self.epoch:
             raise TrainError("target reservation lost")
 
+    def _reconcile_member_settlement(self, state, now):
+        """#11542 : file durable de livraison des membres d'un train atterri.
+
+        Enrôle les membres du plan en phase `landed` (y compris un plan déjà
+        atterri avant le déploiement du correctif), puis retente chaque entrée
+        non soldée. Rend `(état, modifié)` ; l'appelant sauvegarde l'état.
+        """
+        settle = getattr(self.ports, "settle_pending", None)
+        if not callable(settle) or not getattr(self.ports, "settles_members", False) \
+                or not isinstance(state, dict):
+            return state, False
+        dirty = False
+        state = dict(state)
+        pending = [copy.deepcopy(e) for e in state.get("settlement_pending") or ()
+                   if isinstance(e, dict)]
+        plan = state.get("plan") if isinstance(state.get("plan"), dict) else {}
+        plan_id = plan.get("id")
+        if state.get("phase") == "landed" and plan_id \
+                and state.get("settlement_plan") != plan_id:
+            known = {(e.get("plan"), e.get("lot"), e.get("frozen_id"), e.get("head"))
+                     for e in pending}
+            for member in plan.get("members") or ():
+                if not isinstance(member, dict) or member.get("work_item_id") is None:
+                    continue
+                lot = int(member["work_item_id"])
+                target = (merge_queue._remote_branch(member.get("target") or "")
+                          or merge_queue._remote_branch(plan.get("target") or "")
+                          or self.target)
+                entry = dict(lot=lot, generation=member.get("generation"),
+                             target=target, queue_target=member.get("target"),
+                             frozen_id=member.get("frozen_id"),
+                             frozen_sha=member.get("frozen_sha") or "",
+                             head=plan.get("head") or "", plan=plan_id,
+                             added_ts=now)
+                key = (entry["plan"], entry["lot"], entry["frozen_id"], entry["head"])
+                if key not in known:
+                    pending.append(entry)
+                    known.add(key)
+            state["settlement_plan"] = plan_id
+            state["settlement_pending"] = pending
+            dirty = True
+        if not pending:
+            return state, dirty
+        try:
+            remaining, errors = settle(pending, now=now)
+        except Exception as exc:  # noqa: BLE001 - the merge fact stays written
+            errors = ["lot settlement pass failed: %s: %s"
+                      % (type(exc).__name__, str(exc)[:200])]
+            remaining = pending
+        state["settlement_pending"] = [dict(e) for e in remaining or ()
+                                       if isinstance(e, dict)]
+        if errors:
+            self.ports.notify("train member landing record incomplete: "
+                              + "; ".join(str(e) for e in errors), state)
+        return state, True
+
     def _plan(self, state, members, now, *, diagnostic=False, suspects=None,
               preflight=True):
         if preflight and not diagnostic:
@@ -688,6 +744,9 @@ class Engine:
         try:
             if state is not None and (state["source"], state["target"]) != (self.source, self.target):
                 raise TrainError("persisted train belongs to another repository or target")
+            state, settled = self._reconcile_member_settlement(state, now)
+            if settled and state is not None:
+                state = self._save(state)
             state = self._sweep_late_runs(state, now)
             intent = (state or {}).get("unfindable_intent")
             if intent and state["phase"] not in TERMINAL:
@@ -844,7 +903,13 @@ class Engine:
                                  (state or {}).get("unfindable_heads") or []
                                  if now - float(e.get("at_ts") or 0) < LATE_RUN_WATCH_S],
                              # #6978 : une demande nommait un plan précédent.
-                             abandon_request=None)
+                             abandon_request=None,
+                             # #11542 : la file de livraison des membres survit
+                             # à la composition du paquet suivant.
+                             settlement_pending=[
+                                 copy.deepcopy(e) for e in
+                                 (state or {}).get("settlement_pending") or ()],
+                             settlement_plan=(state or {}).get("settlement_plan"))
                 state = self._save(state)
             if self.policy.build_beta and (state.get("plan") or {}).get("diagnostic"):
                 raise TrainError("diagnostic CI is disabled during build/beta")
@@ -994,6 +1059,7 @@ class Engine:
                 state = self._save(state)
                 self.ports.promote(state["plan"], fire, self.epoch)
                 state["phase"] = "landed"
+                state, _ = self._reconcile_member_settlement(state, now)
                 # #9866 : la passe suivante recompose immédiatement, sans
                 # créneau à attendre ; les membres encore en file sont exclus
                 # par `_chain_candidates`.
@@ -1020,6 +1086,7 @@ class Engine:
                             or digest(receipt.get("plan")) != digest(state["plan"]):
                         raise TrainError("missing exact landed receipt after reconciliation")
                     state["phase"] = "landed"
+                    state, _ = self._reconcile_member_settlement(state, now)
                     state = self._save(state)
                     return {"result": "landed", "plan": state["plan"]}
                 # An uncertain push/merge is inspected by the pilot. Do not
