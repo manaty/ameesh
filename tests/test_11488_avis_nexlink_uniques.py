@@ -24,10 +24,14 @@ class InventoryNoticeTests(unittest.TestCase):
         self.slot = {}
         self.events = []
         self.announcements = []
+        self.calls = []
+        self.delivery = {"bureau": True}
 
         def announce(cfg, db, project, body, report, **kwargs):
             self.announcements.append(body)
-            return {"bureau": True}
+            only = kwargs.get("only")
+            self.calls.append(tuple(only) if only is not None else None)
+            return dict(self.delivery)
 
         def write_request(db, project, pending, *, lot_id=None):
             event = journal_request(len(self.events) + 1, sha=pending["sha"],
@@ -65,6 +69,30 @@ class InventoryNoticeTests(unittest.TestCase):
         self.cutoff(200, sha=OLD_SHA)
         self.cutoff(300, sha=OLD_SHA, version="11ad")
         self.assertEqual(len(self.announcements), 3)
+
+    def test_a_partial_delivery_retries_only_the_missing_recipients(self):
+        # B cx2 (74dd22f7a): the handoff copy delivered, the pilot failed;
+        # the next cutoffs serve the pilot alone, then nobody.
+        with mock.patch.object(rc, "report_recipients", return_value=["pilote"]):
+            self.delivery = {"pilote": False, "bureau": True}
+            self.cutoff(100)
+            self.assertEqual(self.slot["notices"]["waiting-inventory"],
+                             {"key": ["11ac", SHA], "delivered": ["bureau"]})
+            self.delivery = {"pilote": True}
+            self.cutoff(200)
+            self.cutoff(300)
+        self.assertEqual(self.calls, [None, ("pilote",)])
+        self.assertEqual(self.slot["notices"]["waiting-inventory"],
+                         {"key": ["11ac", SHA], "delivered": ["pilote", "bureau"]})
+
+    def test_a_missing_handoff_is_retried_within_the_same_cutoff(self):
+        with mock.patch.object(rc, "report_recipients", return_value=["pilote"]):
+            self.delivery = {"pilote": True, "bureau": False}
+            self.cutoff(100)
+            self.delivery = {"bureau": True}
+            self.cutoff(100)
+            self.cutoff(100)
+        self.assertEqual(self.calls, [None, ("bureau",)])
 
 
 class RefusalNoticeTests(unittest.TestCase):

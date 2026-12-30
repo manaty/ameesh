@@ -1809,20 +1809,6 @@ def _inventory_request_body(project, pending, lot_id, request_id):
            command, int(INVENTORY_MAX_AGE_S // 60)))
 
 
-def _notice_due(slot, kind, key):
-    """#11488: one notice per (release, state) across cutoffs.
-
-    Each cutoff builds a fresh pending, so a per-pending flag re-sent the
-    same notice at every cutoff while nothing had changed. The slot keeps the
-    key of the last notice sent for `kind`; the same key is not sent again."""
-    return slot is None or (slot.get("notices") or {}).get(kind) != key
-
-
-def _notice_sent(slot, kind, key):
-    if slot is not None:
-        slot.setdefault("notices", {})[kind] = key
-
-
 def _notice_targets(cfg, db, project, also=None):
     """#11488 B: recipients a report to `project` serves, in send order.
 
@@ -1837,8 +1823,11 @@ def _notice_targets(cfg, db, project, also=None):
 
 
 def _notice_missing(slot, kind, key, targets):
-    """#11488 B: recipients of this notice state still missing a delivery.
+    """#11488: recipients of this notice state still missing a delivery.
 
+    Each cutoff builds a fresh pending, so a per-pending flag re-sent the
+    same notice at every cutoff while nothing had changed: the slot keeps,
+    per `kind`, the (release, state) key of the last notice and who got it.
     A new (release, state) key targets every recipient. A partially
     delivered notice keeps only the recipients still missing, so a retry
     serves them without repeating the message to those already served; a
@@ -1946,22 +1935,28 @@ def acquire_inventory_proof(cfg, db, project, pending, *, now, save, slot=None):
     elif pending.get("preflight_lot") != lot_id:
         pending["preflight_lot"] = int(lot_id)
         save()
+    # #11488 B cx2: per-recipient delivery, kept in the slot across cutoffs
+    # (in the request itself without a slot); a partial delivery retries only
+    # the recipients still missing, never those already served.
     notice = [pending["version"], pending["sha"]]
-    if not state.get("reported") and not _notice_due(slot, "waiting-inventory",
-                                                     notice):
-        state["reported"] = True
-        save()
-    if not state.get("reported"):
+    ledger = slot if slot is not None else state
+    targets = _notice_targets(cfg, db, project, also=(expected,))
+    missing = _notice_missing(ledger, "waiting-inventory", notice, targets)
+    if missing:
         delivery = _announce(
             cfg, db, project,
             _inventory_request_body(project, pending, int(lot_id),
                                     int(state["event"])),
             dict(pending, result="waiting-inventory", inventory_request=state),
-            urgent=False, info=True, also=(expected,))
-        if _handoff_delivered(delivery, expected):
-            state["reported"] = True
-            _notice_sent(slot, "waiting-inventory", notice)
-            save()
+            urgent=False, info=True, also=(expected,),
+            only=missing if missing != targets else None)
+        _notice_recorded(ledger, "waiting-inventory", notice, targets, missing,
+                         delivery)
+        missing = _notice_missing(ledger, "waiting-inventory", notice, targets)
+        save()
+    if expected not in missing and not state.get("reported"):
+        state["reported"] = True
+        save()
     if (float(now) >= float(state.get("requested_at") or 0) + INVENTORY_TIMEOUT_S
             and not state.get("overdue_at")):
         state["overdue_at"] = float(now)
