@@ -64,8 +64,43 @@ class PriorMotiveTest(unittest.TestCase):
         self.assertIn("motif d'origine : plafond du paquet", by_lot[7])
         # Deux recompositions de suite : la cause d'origine, une seule fois.
         self.assertEqual(by_lot[8].count("motif d'origine"), 1)
-        self.assertIn("motif d'origine : conflit avec #1)", by_lot[8])
+        self.assertEqual(
+            by_lot[8],
+            "déjà écarté au départ de la composition "
+            "(motif d'origine : conflit avec #1) ; non admis, coupure suivante")
         self.assertIn("hors de la composition conservée", by_lot[9])
+
+    def test_motive_with_parentheses_survives_several_recompositions(self) -> None:
+        """Le motif d'origine, parenthèses finales comprises, reste exact après
+        plusieurs tours de recomposition (sans suffixe réincorporé ni perte de
+        parenthèses)."""
+        original = "conflit avec #1 (verrou pris) — voir (note finale)"
+        discarded_initial = [paquet_auto.Discarded(8, "plafond du paquet", original)]
+        manifest = paquet_auto.build_manifest(
+            name="banc", target="main", base_sha="a" * 40, carrier=99,
+            composition=paquet_auto.Composition(
+                units=[], discarded=discarded_initial, head="c" * 40),
+            table="", tests=[], freeze_seconds=0.0, waiting=0, waiting_entries=[])
+        expected = "plafond du paquet — " + original
+        self.assertEqual(paquet_auto.parse_discarded_motives(manifest)[8], expected)
+        for _turn in range(3):
+            motives = paquet_auto.parse_discarded_motives(manifest)
+            self.assertEqual(paquet_auto._prior_motive(motives[8]), expected)
+            _members, discarded = paquet_auto.keep_composition(
+                [paquet_auto.Candidate(8, "d" * 40)], [],
+                worktree=pathlib.Path("."), already_discarded=set(),
+                prior_discarded=motives, base="f" * 40)
+            self.assertEqual([item.lot for item in discarded], [8])
+            self.assertEqual(
+                discarded[0].detail,
+                "déjà écarté au départ de la composition "
+                "(motif d'origine : %s) ; non admis, coupure suivante" % expected)
+            manifest = paquet_auto.build_manifest(
+                name="banc", target="main", base_sha="a" * 40, carrier=99,
+                composition=paquet_auto.Composition(
+                    units=[], discarded=discarded, head="c" * 40),
+                table="", tests=[], freeze_seconds=0.0, waiting=0,
+                waiting_entries=[])
 
     def test_a_set_still_works_and_says_the_motive_is_unread(self) -> None:
         _members, discarded = paquet_auto.keep_composition(

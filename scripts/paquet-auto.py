@@ -2986,15 +2986,25 @@ def parse_discarded_lots(text: str) -> set[int]:
 
 
 #: #11508 : le motif d'origine cité par une recomposition (une seule fois,
-#: même après plusieurs recompositions).
+#: même après plusieurs recompositions). Les bornes du détail sont connues :
+#: retirer la borne finale ne retire jamais les parenthèses du motif.
 PRIOR_MOTIVE_MARK = "motif d'origine : "
+PRIOR_MOTIVE_OPEN = "déjà écarté au départ de la composition (" + PRIOR_MOTIVE_MARK
+PRIOR_MOTIVE_CLOSE = ") ; non admis, coupure suivante"
 
 
 def _prior_motive(motive: str) -> str:
-    """#11508 : la cause d'origine d'un écarté, sans empiler les recompositions."""
-    text = " ".join(str(motive or "").split())
-    if PRIOR_MOTIVE_MARK in text:
-        text = text.rsplit(PRIOR_MOTIVE_MARK, 1)[1].rstrip(")").strip()
+    """#11508 : la cause d'origine d'un écarté, sans empiler les recompositions.
+
+    Le motif cité est lu entre les bornes de la recomposition : les
+    parenthèses qui appartiennent au motif, même finales, sont gardées.
+    """
+    text = str(motive or "").strip()
+    start = text.find(PRIOR_MOTIVE_OPEN)
+    if start >= 0:
+        text = text[start + len(PRIOR_MOTIVE_OPEN):]
+        if text.endswith(PRIOR_MOTIVE_CLOSE):
+            text = text[:-len(PRIOR_MOTIVE_CLOSE)]
     return text
 
 
@@ -3213,9 +3223,8 @@ def keep_composition(candidates: list[Candidate],
             # #11508 : la cause d'origine reste au manifeste ; sans elle, la
             # ligne ne dit plus pourquoi le lot prêt n'a pas été composé.
             prior = _prior_motive(prior_motives.get(candidate.lot, ""))
-            detail = ("déjà écarté au départ de la composition (%s%s) ; non "
-                      "admis, coupure suivante"
-                      % (PRIOR_MOTIVE_MARK, prior or "motif non relu au manifeste"))
+            detail = (PRIOR_MOTIVE_OPEN + (prior or "motif non relu au manifeste")
+                      + PRIOR_MOTIVE_CLOSE)
         else:
             detail = ("hors de la composition conservée ; non admis, coupure "
                       "suivante")
