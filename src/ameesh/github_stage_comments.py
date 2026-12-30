@@ -223,6 +223,14 @@ def release_receipts(cfg, project):
     return receipts
 
 
+def _first_receipt(receipts, since=None):
+    """Earliest proven release for a lot, optionally after `since`."""
+    kept = [r for r in receipts
+            if since is None or len(r) < 3 or r[2] >= since]
+    kept.sort(key=lambda r: r[2] if len(r) > 2 else 0.0)
+    return kept[0] if kept else None
+
+
 def _current_receipts(receipts, since):
     """#2874: one delivery per lot, and only for releases cut after `since`.
 
@@ -230,9 +238,8 @@ def _current_receipts(receipts, since):
     replaying them posted a "Delivered in release X" for every past release on
     every mirror. A lot listed by several reports keeps its earliest release.
     """
-    kept = [r for r in receipts if len(r) < 3 or r[2] >= since]
-    kept.sort(key=lambda r: r[2] if len(r) > 2 else 0.0)
-    return [tuple(kept[0][:2])] if kept else []
+    first = _first_receipt(receipts, since)
+    return [tuple(first[:2])] if first else []
 
 
 def stages(item, milestones, events, *, receipts=(), closing=None, incident_intervals=()):
@@ -287,6 +294,7 @@ def stages(item, milestones, events, *, receipts=(), closing=None, incident_inte
 def project(db, st, gh_repo, report, mine, *, guard, refused, project, closings):
     from . import plan_github
     from . import incident_references
+    from . import work as work_mod
 
     raw_receipts = release_receipts(getattr(db, "cfg", None), project)
     # Single writer, as for the issue projection. Local receipts avoid re-reading
@@ -328,6 +336,54 @@ def project(db, st, gh_repo, report, mine, *, guard, refused, project, closings)
     receipts = {lot: kept for lot, rows in raw_receipts.items()
                 if (kept := _current_receipts(rows, since))}
     entries = {row["work_item"]: row for row in report["issues"]}
+    groups = plan_github.ticket_groups(mine)
+    # Rattrapage borné : mémoriser le premier release de chaque ticket encore
+    # ouvert dont tous les lots sont livrés. Une passe arrêtée par son quota
+    # d'écritures (le PATCH a fermé le ticket, le commentaire attend) retrouve
+    # ainsi la preuve au passage suivant, même si `_since` a dépassé le release.
+    if not gh_repo.dry_run:
+        dirty = False
+        for item, issue in mine:
+            lot = int(item["id"])
+            entry = entries.get(lot, {})
+            number = entry.get("number")
+            if (not number or lot in refused or entry.get("error")
+                    or entry.get("action") in ("refused", "deferred",
+                                               "refused-projection")):
+                continue
+            group = groups.get(int(number))
+            if group is not None and group["rep"] != lot:
+                continue
+            if issue is not None and (issue.get("state") or "").lower() != "open":
+                continue
+            ticket = "%s#%s/lot-%s" % (gh_repo.repo, number, lot)
+            existing = _saved_entry(checkpoint.get(ticket))
+            if existing is not None and existing.get("catch_up"):
+                continue
+            if group is not None:
+                if not group["delivered"]:
+                    continue
+                rows = []
+                for member in group["items"]:
+                    row = _first_receipt(raw_receipts.get(int(member["id"]), []))
+                    if row is not None:
+                        rows.append(row)
+                chosen = max(rows, key=lambda r: r[2] if len(r) > 2 else 0.0) \
+                    if rows else None
+            elif item.get("state") in work_mod.MERGED_STATES:
+                chosen = _first_receipt(raw_receipts.get(lot, []))
+            else:
+                chosen = None
+            if chosen is None:
+                continue
+            if existing is None and ticket in checkpoint:
+                continue                # entrée illisible : le passage la répare
+            if ticket not in checkpoint:
+                checkpoint[ticket] = {"enrolled": False, "seen": []}
+            checkpoint[ticket]["catch_up"] = [chosen[0], chosen[1]]
+            dirty = True
+        if dirty:
+            save()
     for item, issue in mine:
         lot = int(item["id"])
         entry = entries.get(lot, {})
@@ -335,6 +391,35 @@ def project(db, st, gh_repo, report, mine, *, guard, refused, project, closings)
         if (not number or lot in refused or entry.get("error")
                 or entry.get("action") in ("refused", "deferred")):
             continue
+        group = groups.get(int(number))
+        if group is not None and group["rep"] != lot:
+            continue                    # un seul commentaire pour le ticket partagé
+        # Un ticket encore ouvert dont tous les lots sont livrés reçoit la
+        # livraison de son premier release, même antérieur à `_since` : c'est
+        # le rattrapage des tickets restés ouverts (preuve de release déjà
+        # écrite, jamais un tag seul). Un ticket partagé n'annonce sa livraison
+        # qu'une fois tous ses lots livrés, dans le release du dernier arrivé.
+        issue_open = issue is None or (issue.get("state") or "").lower() == "open"
+        if group is not None:
+            if not group["delivered"]:
+                lot_receipts = []
+            else:
+                chosen = None
+                for member in group["items"]:
+                    row = _first_receipt(
+                        raw_receipts.get(int(member["id"]), []),
+                        None if issue_open else since)
+                    if row is None:
+                        continue
+                    if chosen is None or (row[2] if len(row) > 2 else 0.0) > \
+                            (chosen[2] if len(chosen) > 2 else 0.0):
+                        chosen = row
+                lot_receipts = [tuple(chosen[:2])] if chosen else []
+        elif issue_open and item.get("state") in work_mod.MERGED_STATES:
+            row = _first_receipt(raw_receipts.get(lot, []))
+            lot_receipts = [tuple(row[:2])] if row else []
+        else:
+            lot_receipts = receipts.get(lot, ())
         # project_lots selected this mirror. An external issue_ref is kept as
         # the request's origin; it need not point at the projected issue.
         try:
@@ -357,6 +442,12 @@ def project(db, st, gh_repo, report, mine, *, guard, refused, project, closings)
                 # Persist the reset even for a closed thread that will not
                 # replay, so the anomaly is reported once, not every pass.
                 save()
+            if saved.get("catch_up"):
+                if group is not None:
+                    if group["delivered"]:
+                        lot_receipts = [tuple(saved["catch_up"])]
+                elif item.get("state") in work_mod.MERGED_STATES:
+                    lot_receipts = [tuple(saved["catch_up"])]
             # `issue` is the snapshot BEFORE project_lots applies a closure.
             # Enroll open/new mirrors, never backfill an already closed thread.
             if issue is None or (issue.get("state") or "").lower() == "open":
@@ -367,11 +458,11 @@ def project(db, st, gh_repo, report, mine, *, guard, refused, project, closings)
                     saved["baseline"] = issue is not None
                     checkpoint[ticket] = saved
                     save()
-            if not saved["enrolled"] and not receipts.get(lot):
+            if not saved["enrolled"] and not lot_receipts:
                 continue
             checkpoint[ticket] = saved
             candidates = list(stages(item, st.work.milestones(lot, None),
-                                     st.work.events(lot, None), receipts=receipts.get(lot, ()),
+                                     st.work.events(lot, None), receipts=lot_receipts,
                                      closing=closings.get(lot), incident_intervals=intervals))
             if not saved["enrolled"]:
                 candidates = [(key, text) for key, text in candidates if key.startswith("delivered-")]
