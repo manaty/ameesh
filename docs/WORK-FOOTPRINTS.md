@@ -318,6 +318,18 @@ prerequisite does not hold either.
   the sub-lot's freeze, squashed base, no clone, PR not editable) its agent is woken with the `git rebase --onto`
   and retarget commands. A sub-lot that
   holds migration reservations also keeps the #7535 pilot alert.
+- A **blocking verdict** on a base whose sub-lots are already started
+  (#11420: `build`, `qa`, `validated`, `blocked`, `waiting_human`, same
+  agent) wakes that agent on the base first, with an urgent event on the
+  base lot: the defect comes before the rest of the feature. When the base is
+  frozen again at a **new** head, each started sub-lot receives its
+  `git rebase --onto <new frozen head> <previous frozen head> <branch>`
+  (the previous freeze its branch descends from; already on the new head:
+  nothing to replay; none: an explicit stop), then the push and its own
+  refreeze, which moves the next sub-lot of the chain in turn.
+- Cost guard: `ameesh work chain-cost [--limit 10] [--json]` reads the first
+  delivered chained sub-lots against 7.88 USD and 18.6 turns per lot; a
+  partial sample draws no conclusion.
 
 A project without the setting keeps the previous rule (merged only, #2252).
 

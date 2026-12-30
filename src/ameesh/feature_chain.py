@@ -432,10 +432,10 @@ def wake_at_freeze(db, item: dict, head: str) -> list[dict]:
     app = str((item or {}).get("app") or "").strip().casefold()
     if chain is None or app not in chain.apps:
         return []
-    rows = storage.of(db).work_dependencies.chained_after_freeze(
-        lot, chain_apps=list(chain.apps), taker=agent)
+    deps = storage.of(db).work_dependencies
+    rows = deps.chained_after_freeze(lot, chain_apps=list(chain.apps), taker=agent)
     out: list[dict] = []
-    previous = previous_heads(db, lot, head) if rows else []
+    previous = previous_heads(db, lot, head)
     for row in rows:
         dependent = int(row["id"])
         reserved = False
@@ -450,4 +450,136 @@ def wake_at_freeze(db, item: dict, head: str) -> list[dict]:
                 "branch": stacked_branch(row, lot), "reserved": reserved}},
             idempotency_key="chained-sublot:%d:%d:%s" % (dependent, lot, head))
         out.append({"lot": dependent, "to": agent, "message_id": message_id})
+    # #11420 : un regel sur une tête NOUVELLE (la base corrigée après un
+    # bloquant) replace chaque sous-lot déjà démarré sur cette base.
+    if previous:
+        for row in deps.chained_followers(lot, chain_apps=list(chain.apps), taker=agent):
+            commands = rebase_commands(row, lot, head, previous)
+            if not commands:
+                continue
+            dependent = int(row["id"])
+            message_id = mail.send(
+                db, work.SYSTEM_SENDER, agent, rebase_body(lot, head, row, commands),
+                kind="event", work_item_id=str(dependent),
+                payload={"chained_rebase": {
+                    "dependent": dependent, "blocker": lot, "head": head,
+                    "previous": previous[0], "branch": stacked_branch(row, lot)}},
+                idempotency_key="chained-rebase:%d:%d:%s" % (dependent, lot, head))
+            out.append({"lot": dependent, "to": agent, "message_id": message_id})
     return out
+
+
+def rebase_commands(lot: dict, blocker: int, head: str,
+                    previous: list[str] | tuple) -> list[str]:
+    """#11420 : les commandes qui replacent un sous-lot DÉMARRÉ sur la
+    nouvelle tête gelée `head` de sa base : `git rebase --onto <head>
+    <ancienne tête gelée> <branche>`, l'ancienne tête étant le gel antérieur
+    (`previous`, le plus récent d'abord) dont la branche descend ; déjà sur
+    `head` : rien à rejouer ; aucun : arrêt explicite, sans rien toucher.
+    Puis la poussée et le regel du sous-lot, qui replace à son tour le
+    suivant de la chaîne. Vide sur une valeur douteuse."""
+    branch = stacked_branch(lot, blocker)
+    olds = [sha for sha in (str(s or "").strip() for s in previous or ())
+            if _SHA.match(sha) and sha != head][:MAX_PREVIOUS]
+    if (not olds or not _SHA.match(str(head or "")) or not _BRANCH.match(branch)
+            or ".." in branch or branch.endswith((".", "/", ".lock"))):
+        return []
+    ref = "refs/heads/" + branch
+    script = ("if git merge-base --is-ancestor %s %s; then echo '%s is already on %s';"
+              % (head, ref, branch, head))
+    for old in olds:
+        script += (" elif git merge-base --is-ancestor %s %s; then"
+                   " git rebase --onto %s %s %s;" % (old, ref, head, old, branch))
+    script += (" else echo 'stop: %s is not stacked on a frozen head of lot #%d;"
+               " move only its own commits onto %s by hand (git rebase --onto)' >&2;"
+               " false; fi" % (branch, int(blocker), head))
+    return [script, "git push --force-with-lease origin %s" % branch,
+            "ameesh work milestone %d frozen --sha <its new head>" % int(lot["id"])]
+
+
+def rebase_body(blocker: int, head: str, lot: dict, commands: list[str]) -> str:
+    """Le corps du courrier de replacement d'un sous-lot démarré (#11420)."""
+    title = str(lot.get("title") or "").strip()[:60]
+    title = " \"%s\"" % title if title else ""
+    return ("Chained sub-lot (#11407): base lot #%d is frozen again at a new head %s;"
+            " lot #%d%s (branch %s) is stacked on its previous frozen head. Move only"
+            " its own commits onto the new head: %s. Its review still covers its own"
+            " delta; it merges after lot #%d."
+            % (int(blocker), head, int(lot["id"]), title,
+               stacked_branch(lot, blocker), ", then ".join(commands),
+               int(blocker)))
+
+
+def wake_on_blocking(db, item: dict, sha: str) -> list[dict]:
+    """#11420 : un verdict bloquant sur une base dont des sous-lots de la même
+    fonctionnalité sont déjà démarrés réveille son agent sur la BASE d'abord
+    (courrier `event` urgent, lié au lot de la base) : le défaut passe avant
+    la suite. Au regel de la base, chaque suivant reçoit sa commande
+    `git rebase --onto` (`wake_at_freeze`).
+
+    Sous réglage seulement ; assigné humain ou absent, ou aucun suivant
+    démarré : rien. Un courrier par (base, tête relue). Au mieux : l'appelant
+    n'en fait jamais un échec du verdict."""
+    from . import mail, storage, work
+    lot = int((item or {}).get("id") or 0)
+    sha = str(sha or "").strip()
+    agent = str((item or {}).get("assignee") or "").strip()
+    if not lot or not sha or not agent or agent.startswith(work.HUMAN_PREFIX) \
+            or agent == work.SYSTEM_SENDER or not _SAFE.match(agent):
+        return []
+    chain = from_config(getattr(db, "cfg", None))
+    app = str((item or {}).get("app") or "").strip().casefold()
+    if chain is None or app not in chain.apps:
+        return []
+    rows = storage.of(db).work_dependencies.chained_followers(
+        lot, chain_apps=list(chain.apps), taker=agent)
+    if not rows:
+        return []
+    followers = ", ".join("#%d" % int(row["id"]) for row in rows)
+    body = ("Chained sub-lot (#11407): blocking verdict on base lot #%d at %s. Fix it"
+            " first, before going on with %s, stacked on it: same feature, same agent."
+            " Once lot #%d is frozen again at its corrected head, each of them receives"
+            " its git rebase --onto command (new frozen head, previous frozen head,"
+            " branch)." % (lot, sha[:12], followers, lot))
+    message_id = mail.send(
+        db, work.SYSTEM_SENDER, agent, body, kind="event", work_item_id=str(lot),
+        payload={"urgent": True, "chained_blocking": {
+            "lot": lot, "sha": sha, "followers": [int(row["id"]) for row in rows]}},
+        idempotency_key="chained-blocking:%d:%s" % (lot, sha))
+    return [{"lot": lot, "to": agent, "message_id": message_id}]
+
+
+#: #11407 (garde-fou de coût) : la référence Nexlink du 14 au 29/12, par lot
+REFERENCE_USD = 7.88
+REFERENCE_TURNS = 18.6
+#: les premiers lots enchaînés relevés
+COST_SAMPLE = 10
+
+
+def cost_report(db, limit: int = COST_SAMPLE) -> dict:
+    """#11420 : le relevé de coût des premiers sous-lots enchaînés livrés
+    (`chained_lots`), contre la référence de #11407 (7,88 $ et 18,6 tours
+    par lot). Tours du grand livre attribués au lot (`turn_costs`), tours
+    écartés (`void_reason`) exclus. `complete` : l'échantillon atteint
+    `limit` ; avant, le relevé est partiel et ne conclut pas."""
+    from . import storage
+    st = storage.of(db)
+    ids = st.work_dependencies.chained_lots(int(limit))
+    per: dict[int, dict] = {i: {"lot": i, "usd": 0.0, "turns": 0} for i in ids}
+    for line in st.turn_costs.work_item_lines(ids) if ids else ():
+        row = per.get(int(line.get("work_item_id") or 0))
+        if row is None or line.get("void_reason"):
+            continue
+        row["usd"] += float(line.get("usd") or 0.0)
+        row["turns"] += 1
+    lots = [dict(row, usd=round(row["usd"], 2)) for row in per.values()]
+    n = len(lots)
+    usd = round(sum(r["usd"] for r in lots) / n, 2) if n else None
+    turns = round(sum(r["turns"] for r in lots) / n, 1) if n else None
+    complete = n >= int(limit)
+    return {"schema": "ameesh-chain-cost/1", "sample": n, "limit": int(limit),
+            "complete": complete, "usd_per_lot": usd, "turns_per_lot": turns,
+            "reference": {"usd_per_lot": REFERENCE_USD, "turns_per_lot": REFERENCE_TURNS},
+            "within_reference": (usd <= REFERENCE_USD and turns <= REFERENCE_TURNS)
+            if complete else None,
+            "lots": lots}

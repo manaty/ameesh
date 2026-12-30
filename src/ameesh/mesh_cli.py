@@ -3890,6 +3890,28 @@ def _cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                     row["sha"][:12],
                     _duration(now - since) if since is not None else "?"))
             return 0
+        if args.work_command == "chain-cost":
+            # #11420 : le relevé de coût des premiers sous-lots enchaînés
+            # livrés, contre la référence de #11407 ; lecture seule.
+            from . import feature_chain
+            report = feature_chain.cost_report(db, args.limit)
+            if args.json:
+                print(json.dumps(report, ensure_ascii=False, indent=2))
+                return 0
+            ref = report["reference"]
+            if not report["sample"]:
+                print("no delivered chained sub-lot yet (reference: %.2f USD, %.1f turns"
+                      " per lot)" % (ref["usd_per_lot"], ref["turns_per_lot"]))
+                return 0
+            for row in report["lots"]:
+                print("#%d  %.2f USD  %d turn(s)" % (row["lot"], row["usd"], row["turns"]))
+            verdict = {True: "within the reference", False: "ABOVE the reference",
+                       None: "partial sample, no conclusion"}[report["within_reference"]]
+            print("%d/%d lot(s): %.2f USD and %.1f turns per lot, against %.2f USD and"
+                  " %.1f turns: %s" % (report["sample"], report["limit"],
+                                       report["usd_per_lot"], report["turns_per_lot"],
+                                       ref["usd_per_lot"], ref["turns_per_lot"], verdict))
+            return 0
         if args.work_command == "fixes-owed":
             # #3288 : les corrections dues après un avis bloquant — l'autre
             # moitié du calcul des avis dus (#3033) ; l'agent lié par défaut.
@@ -5549,6 +5571,14 @@ def build_parser(vocabulary=None, only: str | None = None) -> argparse.ArgumentP
                             help="every reviewer's pending reviews")
     pw_pending.add_argument("--json", action="store_true")
     pw_pending.set_defaults(func=cmd_work)
+    pw_chain_cost = work_sub.add_parser(
+        "chain-cost",
+        help=("#11420: cost of the first delivered chained sub-lots (#11407), against "
+              "the reference of 7.88 USD and 18.6 turns per %s; read-only") % v.noun)
+    pw_chain_cost.add_argument("--limit", type=int, default=10,
+                               help="sample size (default: the first 10)")
+    pw_chain_cost.add_argument("--json", action="store_true")
+    pw_chain_cost.set_defaults(func=cmd_work)
     pw_fixes = work_sub.add_parser(
         "fixes-owed",
         help=("#3288: the fixes still owed after a blocking verdict — open %s whose "
