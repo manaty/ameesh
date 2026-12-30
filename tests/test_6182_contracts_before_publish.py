@@ -58,7 +58,7 @@ class PublicationTest(unittest.TestCase):
 
     def test_regressions_A_and_B_reach_existing_attribution_before_push(self):
         for module, test in (('test_2449_garde_mecanique', 'test_the_guard_keys_are_the_reader_keys'),
-                             ('test_l161f_plan', 'test_always_list_sorted_and_known')):
+                             ('test_l161f_contract', 'test_always_list_sorted_and_known')):
             with self.subTest(module=module):
                 run = auto.TestRun('contrats', ['tests.' + module], 1,
                                    'FAIL: ' + test + ' (tests.' + module + '.T.' + test + ')\n', 1)

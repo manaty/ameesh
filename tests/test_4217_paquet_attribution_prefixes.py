@@ -212,7 +212,7 @@ class CheckLocalTestsTest(unittest.TestCase):
         self.write("src/pkg/value.py", "VALUE = 1\n")
         self.write("tests/__init__.py", "")
         self.write("tests/parts/toujours.txt", "test_green\n")
-        for name in ("test_green", "test_l161f_plan", "test_cluster"):
+        for name in ("test_green", "test_l161f_contract", "test_cluster"):
             self.write("tests/%s.py" % name, "# vert\n")
         self.write("tests/test_target.py",
                    "import unittest\n"

@@ -82,7 +82,8 @@ class AmeeshRegistryTests(unittest.TestCase):
         for path in ('tests/parts/contrats.json', 'tests/parts/toujours.txt',
                      'src/ameesh/contract_selection.py', 'scripts/test-plan.py',
                      'src/ameesh/mechanics.py', 'scripts/paquet-auto.py',
-                     'tests/test_l161f_plan.py', 'src/ameesh/contract_plan.py',
+                     'tests/test_l161f_contract.py', 'tests/test_l161f_plan.py',
+                     'src/ameesh/contract_plan.py',
                      'src/ameesh/prevalidation_calls.py'):
             result = self.select(cs.Change('M', path))
             self.assertFalse(result.full_suite_required, result.fallback_reasons)
@@ -97,7 +98,7 @@ class AmeeshRegistryTests(unittest.TestCase):
         legacy = always_contracts()
         universal = {m for r in self.registry.rules if not r.paths for m in r.modules}
         self.assertEqual(universal, legacy)
-        self.assertEqual(declared, legacy | {"test_l161f_plan", "test_contract_plan",
+        self.assertEqual(declared, legacy | {"test_l161f_contract", "test_contract_plan",
                                              "test_6182_contracts_before_publish",
                                              "test_6183_contract_proof_resume",
                                              "test_6186_project_plan",

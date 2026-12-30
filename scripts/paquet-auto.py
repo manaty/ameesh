@@ -328,7 +328,7 @@ MANIFEST_PREFIX = "integration-paquet-"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 SHA_RE = re.compile(r"[0-9a-f]{7,64}", re.IGNORECASE)
 CONTRACT_ALWAYS = "tests/parts/toujours.txt"
-CONTRACT_MODULES = ("tests.test_l161f_plan", "tests.test_cluster")
+CONTRACT_MODULES = ("tests.test_l161f_contract", "tests.test_cluster")
 #: #7950 : sous cette fin de passe (secondes, ou un cinquième de la borne
 #: globale des contrats), le temps restant est réparti entre les modules pas
 #: encore partis au lieu d'être donné en entier au premier : un module long
@@ -4222,7 +4222,7 @@ def declared_contract_modules(worktree: Path, tooling: Tooling, *, base: str = "
 def contract_modules(worktree: Path, *, base: str = "",
                      timeout: float = GIT_TIMEOUT,
                      tooling: Tooling | None = None) -> list[str]:
-    """La liste « toujours », `test_l161f_plan` et `test_cluster`.
+    """La liste « toujours », `test_l161f_contract` et `test_cluster`.
 
     #6274 : un projet au lanceur déclaré passe par
     `declared_contract_modules`."""

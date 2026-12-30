@@ -275,7 +275,7 @@ class PartMarkTest(unittest.TestCase):
         self.addCleanup(repo.cleanup)
         repo.write("tests/parts/toujours.txt", "test_cluster\n")
         for name in ("test_cluster", "test_l107_executor_contract",
-                     "test_l161f_plan", "test_migrations_additives",
+                     "test_l161f_contract", "test_migrations_additives",
                      "test_7368_staging_migrations_preflight",
                      "test_10235_carry_renumber_declaration"):
             repo.write("tests/%s.py" % name, "x = 1\n")

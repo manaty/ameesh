@@ -10,13 +10,13 @@ Comme `test_2449_garde_mecanique` et `test_2457_garde_non_python`, elle est
 dans la liste « toujours », que la sélection d'un lot et la prévalidation
 (`prevalidation.contracts`) exécutent sur chaque branche de lot.
 
-Même angle mort pour `test_l161f_plan`, qui fige le contenu de
+Même angle mort pour `test_l161f_contract`, qui fige le contenu de
 `tests/parts/toujours.txt` : #4256 y ajoutait un module, la sélection de son
 lot n'a pas lancé ce test, et h-06 a été recomposé une fois de plus
 (ci-full 40883252255). Il devient un contrat transverse de `tests/parts/`.
 
 Témoins : la liste lue par le sélecteur lui-même contient la garde ; un
-changement sous `tests/parts/` rend `test_l161f_plan` dû.
+changement sous `tests/parts/` rend `test_l161f_contract` dû.
 """
 from __future__ import annotations
 
@@ -49,8 +49,8 @@ class GardeLitterauxContratTest(unittest.TestCase):
         for path in ("tests/parts/toujours.txt", "tests/parts/pilote-psql.txt"):
             with self.subTest(path=path):
                 dus = transverse_contracts.hits([("M", path)])
-                self.assertEqual(dus.get("test_l161f_plan"), path)
-        self.assertNotIn("test_l161f_plan",
+                self.assertEqual(dus.get("test_l161f_contract"), path)
+        self.assertNotIn("test_l161f_contract",
                          transverse_contracts.hits([("M", "tests/test_cluster.py")]))
 
 
