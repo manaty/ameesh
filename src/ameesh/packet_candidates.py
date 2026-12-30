@@ -1916,7 +1916,9 @@ def waiting_entries(payload: dict) -> list[dict]:
     """#7989 : les lots **validés** en attente, avec leurs causes calculées.
 
     Un lot `qa` n'est pas nommé : il attend normalement sa relecture. Un lot
-    en erreur n'est pas « en attente » (il est écarté, #3813)."""
+    en erreur n'est pas « en attente » (il est écarté, #3813). #11508 : un
+    validé en attente sans cause est rendu aussi (motif non calculé), jamais
+    omis du manifeste."""
     if not isinstance(payload, dict):
         return []
     waiting = set()
@@ -1936,8 +1938,6 @@ def waiting_entries(payload: dict) -> list[dict]:
         if lot not in waiting:
             continue
         if str(entry.get("state") or "") != "validated":
-            continue
-        if not entry.get("causes"):
             continue
         entries.append(entry)
     return sorted(entries, key=lambda item: int(item["work_item"]))
