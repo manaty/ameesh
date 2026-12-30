@@ -190,6 +190,13 @@ def _closure_sql(members: str, chain: "Chain") -> str:
             "   JOIN um m2 ON m2.id <> m1.id AND " + same_unit_sql("m1", "m2", chain) + ")")
 
 
+def ids_sql(ids) -> str:
+    """Sous-requête d'identifiants littéraux (entiers) pour `units_sql`
+    (#11503) ; vide si `ids` l'est."""
+    return ("SELECT unnest(ARRAY[" + ", ".join(str(int(i)) for i in ids)
+            + "]::bigint[])")
+
+
 def units_sql(members: str, chain: "Chain | None") -> str:
     """Expression SQL : le nombre d'unités §4 parmi les lots `members`
     (sous-requête d'identifiants). Sans réglage : le nombre de lots.

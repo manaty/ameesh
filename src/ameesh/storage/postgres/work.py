@@ -1995,7 +1995,7 @@ class WorkItems(interface.WorkItems):
         return rows[0]
 
     def unassign_surplus(self, item_id, *, current, marker, prefixes, max_build,
-                         note, actor) -> dict | None:
+                         note, actor, chain_apps=None) -> dict | None:
         """§4 : restitution du SURPLUS d'un agent, sous les gardes
         transactionnelles. Le verrou consultatif de l'agent est pris AVANT
         toute relecture (les prises `assign_capped` et les autres balayages du
@@ -2011,7 +2011,15 @@ class WorkItems(interface.WorkItems):
         n'est écrit) : deux balayages concurrents ne rendent jamais plus que le
         surplus, et la réattribution d'un AUTRE lot compté ne peut pas effacer
         son exception sous la lecture (elle rendrait un lot qui n'est plus du
-        surplus)."""
+        surplus).
+
+        #11503 : sous réglage (`chain_apps`), le surplus se compte en unités
+        (`feature_chain.units_sql`, celles d'`assign_capped`) parmi les lots
+        sans exception : il en faut plus de `max_build`, et le lot rendu doit
+        en retirer une — un sous-lot dont la fonctionnalité garde un autre
+        lot en `build` n'est pas du surplus."""
+        from ... import feature_chain
+        chain = feature_chain.of_apps(chain_apps)
         agent = str(current)
         with self.db.transaction() as tx:
             work = WorkItems(tx)
@@ -2026,8 +2034,19 @@ class WorkItems(interface.WorkItems):
                 return None
             free = [i for i in ids
                     if not work._wip_exception_locked(i, marker, prefixes)]
-            if len(free) <= int(max_build):
-                return None
+            if chain is None:
+                if len(free) <= int(max_build):
+                    return None
+            else:
+                rest = [i for i in free if i != int(item_id)]
+                rows = tx.query(
+                    "SELECT " + feature_chain.units_sql(feature_chain.ids_sql(free), chain)
+                    + "::int AS n, " + feature_chain.units_sql(
+                        feature_chain.ids_sql(rest), chain)
+                    + "::int AS after")
+                n, after = int(rows[0]["n"]), int(rows[0]["after"])
+                if n <= int(max_build) or after >= n:
+                    return None
             # #11222 : le rendu du balayage nomme le détenteur (`before:`)
             return work._unassign_locked(
                 item_id, agent, interface.returned_from(note, agent), actor)
