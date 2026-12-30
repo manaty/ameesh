@@ -2891,6 +2891,26 @@ def _changed_words(old: str, new: str) -> str:
     return " ".join(words)
 
 
+def _section_delta(old: str, new: str) -> str:
+    """Extraits de mots modifiés avec contexte, même pour une longue ligne."""
+    before, after = old.split(), new.split()
+    matcher = difflib.SequenceMatcher(None, before, after,
+                                      autojunk=len(before) + len(after) > 20000)
+    chunks = []
+    for group in matcher.get_grouped_opcodes(8):
+        left, right = [], []
+        for tag, i1, i2, j1, j2 in group:
+            if tag in ("equal", "delete", "replace"):
+                left.extend(before[i1:i2])
+            if tag in ("equal", "insert", "replace"):
+                right.extend(after[j1:j2])
+        if left:
+            chunks.append("- " + " ".join(left))
+        if right:
+            chunks.append("+ " + " ".join(right))
+    return "\n".join(chunks)
+
+
 def _process_changed_at(source, process) -> float | None:
     """#8267, #8515 : date d'**atterrissage** de la dernière révision de cette
     fiche sur la branche canonique (fusion comprise), ou None si git ne sait
@@ -2950,7 +2970,7 @@ def _process_push(process, old: str, source) -> ProcessPush | None:
     """#6425, #6640 : le message poussé pour une fiche Process modifiée.
 
     Il porte les seules sections changées entre `old` (la base déjà poussée à
-    l'hôte) et le commit lu — ajoutées, modifiées (texte nouveau) ou retirées
+    l'hôte) et le commit lu — ajoutées, modifiées (extraits du delta) ou retirées
     (titre seul) —, bornées (`PROCESS_PUSH_SECTIONS_MAX`), et la référence
     `chemin@sha` de la fiche entière avec sa commande de lecture. Aucune
     section changée (seul `updated:` a bougé) : None, aucun courrier.
@@ -2980,11 +3000,12 @@ def _process_push(process, old: str, source) -> ProcessPush | None:
             continue
         noms.append(key)
         # #8267 : seuls les mots qui ont changé désignent les destinataires ;
-        # le texte de la section, lui, part entier (borné) dans le message.
+        # Le delta garde du contexte sans recopier une projection entière.
         touche.append(_changed_words(before.get(key, ""), texte))
         etat = "modifiée" if key in before else "ajoutée"
+        extrait_section = _section_delta(before[key], texte) if key in before else texte
         blocs.append("— section « %s » (%s) :\n%s"
-                     % (key or "(avant le premier titre)", etat, texte))
+                     % (key or "(avant le premier titre)", etat, extrait_section))
     for key, texte in before.items():
         if key not in keys_after:
             noms.append(key)
