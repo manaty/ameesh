@@ -137,24 +137,35 @@ SUMMARY_MAX_CHARS = 16_000
 END_OF_TURN_MARK = "== end of turn"
 SUMMARY_CUT_NOTE = ("\n\n[Summary cut by the runner: %d characters kept out of %d "
                     "(limit %d); the rest is lost.]")
-#: #11507 : borne du brief de rotation, en jetons estimés, au premier tour de
-#: la session neuve — « repart presque pleine après rotation » : un résumé
+#: #11507 : borne du brief de rotation, en jetons, au premier tour de la
+#: session neuve — « repart presque pleine après rotation » : un résumé
 #: d'agent pouvait peser jusqu'au plafond d'octets sans borne en jetons.
-ROTATION_BRIEF_MAX_TOKENS = 8_000
-#: #11507 : estimateur prudent du brief : un jeton pour trois octets UTF-8,
-#: comme le repli de facturation de `relay.settle`.
-ROTATION_BRIEF_BYTES_PER_TOKEN = 3
+#:
+#: Borne CONSERVATRICE, garantie sans tokenizer : les harnais servis (Claude,
+#: Codex, DeepSeek ; ACP vers des modèles BPE) tokenisent l'UTF-8 en jetons
+#: dont chacun couvre au moins un octet du texte (BPE au niveau octet,
+#: SentencePiece ou tokenizer par caractères). Le nombre réel de jetons est
+#: donc toujours ≤ au nombre d'octets UTF-8, même pour un texte dense
+#: (identifiants, code, suites de caractères) où `ceil(octets / 3)` sous-
+#: estimerait. On borne ainsi les OCTETS du brief entier à cette valeur : la
+#: borne en jetons est garantie, jamais approchée par une moyenne.
+#: 25 000 couvre le pire brief existant (23 500 octets de règles + résumé et
+#: au plus 1 139 octets de cadre, soit 24 639) tout en restant un quart du
+#: plus petit plafond de contexte par défaut (Codex : 100 000).
+ROTATION_BRIEF_MAX_TOKENS = 25_000
 
 
-def estimate_tokens(text: str) -> int:
-    """Jetons estimés d'un texte : un jeton pour trois octets UTF-8.
+def token_upper_bound(text: str) -> int:
+    """Borne supérieure garantie du nombre de jetons d'un texte : ses octets
+    UTF-8.
 
-    Estimateur conservateur de la même convention que `relay.settle` : il ne
-    sous-estime pas un texte dense en caractères multi-octets. La borne du
-    brief de rotation s'applique à cette mesure, publiée au premier tour de
-    la session neuve (`decision.rotation.brief_tokens`)."""
-    raw = (text or "").encode("utf-8")
-    return (len(raw) + ROTATION_BRIEF_BYTES_PER_TOKEN - 1) // ROTATION_BRIEF_BYTES_PER_TOKEN
+    Chaque jeton d'un tokenizer BPE/SentencePiece/par caractères couvre au
+    moins un octet (ou un caractère) du texte : `jetons(texte) <= octets
+    UTF-8(texte)`. Ce n'est pas une estimation de densité (`octets / 3` peut
+    sous-estimer un texte dense) mais une borne conservatrice, publiée avec le
+    brief de rotation (`decision.rotation.brief_tokens_max`) au premier tour de
+    la session neuve."""
+    return len((text or "").encode("utf-8"))
 
 
 def bound_summary(text: str, limit: int = SUMMARY_MAX_CHARS) -> str:

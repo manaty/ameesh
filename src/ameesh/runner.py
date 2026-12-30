@@ -1241,9 +1241,6 @@ class AgentWorker(threading.Thread):
         #: version sont ajoutées à la publication. None : rien à publier.
         self._turn_adapter_request: dict | None = None
         self._last_rotation_observation: dict | None = None
-        #: #11507 : jetons estimés du brief de rotation mesuré au premier tour
-        #: de la session neuve (None tant qu'aucun brief n'en a ouvert une)
-        self._rotation_brief_tokens: int | None = None
         #: CTX-04b (#4971) : `C_last`/`O_last` du dernier tour mesuré, pour la
         #: projection de fenêtre ; None après une compaction (la prochaine
         #: mesure tranche, §4.2)
@@ -10517,14 +10514,17 @@ class AgentWorker(threading.Thread):
         `ameesh`) ne fige pas des règles périmées (verdict codex #510 r2, P2).
 
         #11507 : le brief ENTIER — cadre, règles et résumé — tient dans
-        `adapters.ROTATION_BRIEF_MAX_TOKENS` (jetons estimés). Les règles
+        `adapters.ROTATION_BRIEF_MAX_TOKENS` jetons GARANTIS par une borne
+        conservatrice : chaque jeton encode au moins un octet UTF-8, donc
+        borner les octets du brief à cette valeur borne les jetons réels
+        quel que soit le texte (voir `adapters.token_upper_bound`). Les règles
         gardent leur place d'abord ; le résumé est coupé par la queue au-delà,
         jamais le cadre."""
         if not self.resume_summary:
             return ""
         from . import reprise
-        plafond = (adapters.ROTATION_BRIEF_MAX_TOKENS
-                   * adapters.ROTATION_BRIEF_BYTES_PER_TOKEN)
+        # octets = borne supérieure garantie des jetons (jamais octets / 3)
+        plafond = adapters.ROTATION_BRIEF_MAX_TOKENS
         cadre = len(adapters.resume_prompt(
             "", origin=self.resume_origin).encode("utf-8"))
         resume = reprise.with_process_rules(
@@ -10545,21 +10545,24 @@ class AgentWorker(threading.Thread):
         return out
 
     def _note_rotation_brief(self, ouverture: str) -> None:
-        """#11507 : mesure en jetons du brief de rotation, au premier tour de la
-        session neuve qui l'a reçu.
+        """#11507 : borne du brief de rotation, au premier tour de la session
+        neuve qui l'a reçu.
 
-        La mesure est publiée dans `turn.context.decision.rotation.brief_tokens`
-        (le tour qui suit la rotation), et journalisée."""
+        La borne supérieure garantie en jetons (octets UTF-8, voir
+        `adapters.token_upper_bound`) et la taille exacte en octets sont
+        publiées dans `turn.context.decision.rotation.brief_tokens_max` et
+        `.brief_bytes` (le tour qui suit la rotation), et journalisées."""
         if not ouverture or not self.resume_summary:
             return
-        jetons = adapters.estimate_tokens(ouverture)
-        self._rotation_brief_tokens = jetons
+        octets = len(ouverture.encode("utf-8"))
+        jetons_max = adapters.token_upper_bound(ouverture)
         obs = self._last_rotation_observation
         if isinstance(obs, dict):
-            obs["brief_tokens"] = jetons
-        log_async("[%s] rotation brief: %d tokens (max %d, origin %s)"
-                  % (self.name, jetons, adapters.ROTATION_BRIEF_MAX_TOKENS,
-                     self.resume_origin))
+            obs["brief_bytes"] = octets
+            obs["brief_tokens_max"] = jetons_max
+        log_async("[%s] rotation brief: %d bytes (<= %d tokens max %d, origin %s)"
+                  % (self.name, octets, jetons_max,
+                     adapters.ROTATION_BRIEF_MAX_TOKENS, self.resume_origin))
 
     def _ouverture(self) -> str:
         """Ce qui ouvre la consigne du prochain tour : le résumé de rotation

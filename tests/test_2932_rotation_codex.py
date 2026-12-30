@@ -247,9 +247,17 @@ class GardeCodexEnVolTest(PgTestCase):
 
 class BriefRotationBorneTest(PgTestCase):
     """#11507 : le brief de rotation — rotation normale sur résumé agent
-    comprise — est borné en jetons et mesuré au premier tour de la session
-    neuve. Constat : une session peut « repartir presque pleine » après
-    rotation si le résumé n'est pas borné en jetons."""
+    comprise — est borné en jetons au premier tour de la session neuve.
+    Constat : une session peut « repartir presque pleine » après rotation si
+    le résumé n'est pas borné en jetons.
+
+    Témoin : la borne est CONSERVATRICE et vérifiée sur la taille réelle du
+    brief, pas par la même estimation que celle qui le coupe. Chaque jeton
+    d'un tokenizer BPE/SentencePiece/par caractères couvre au moins un octet
+    UTF-8 du texte ; borner les octets du brief à `ROTATION_BRIEF_MAX_TOKENS`
+    garantit donc le nombre réel de jetons sous ce seuil, même pour un texte
+    dense en identifiants, code ou caractères, où `ceil(octets / 3)` sous-
+    estimerait."""
 
     PLAFOND = 100_000
 
@@ -271,15 +279,23 @@ class BriefRotationBorneTest(PgTestCase):
         self.addCleanup(worker.watchdog_stop.set)
         return worker
 
-    def test_brief_de_rotation_borne_et_mesure_au_premier_tour(self):
+    def test_la_borne_en_jetons_est_la_borne_conservatrice_des_octets(self):
+        # texte dense (identifiants, code, suite de caractères) : le nombre
+        # d'octets UTF-8 minore le nombre réel de jetons, jamais l'inverse
+        dense = ("alpha_9Z = beta[012]; " * 40 + "é" * 100)
+        self.assertEqual(adapters.token_upper_bound(dense),
+                         len(dense.encode("utf-8")))
+        self.assertEqual(adapters.token_upper_bound("é"), 2)  # deux octets
+        self.assertEqual(adapters.token_upper_bound(""), 0)
+
+    def test_brief_de_rotation_borne_et_borne_publiee_au_premier_tour(self):
         worker = self._worker("cx-brief")
         env = {"AMEESH_BIN_DIR": FAKEBIN, "AMEESH_TEST_LOG": self.turns_log,
                "AMEESH_CODEX_SESSIONS": self.sessions,
                "AMEESH_TEST_CODEX_JOURNAL": self.sessions}
-        # Un résumé d'agent volontairement énorme en octets (multi-octets) :
-        # 20 000 caractères « é » donnent un résumé borné à 16 000 caractères
-        # = 32 000 octets, au-delà du plafond en jetons.
-        enorme = "é" * 20_000
+        # Résumé volontairement énorme et mixte (identifiants denses + suite
+        # de caractères multi-octets) : au-delà du plafond en octets.
+        enorme = "token_9aZ_" * 400 + "é" * 12_000
         with mock.patch.dict(os.environ, env, clear=False):
             self.assertTrue(worker.run_turn(
                 {"kind": "prompt", "prompt": "travail", "ids": []}))
@@ -293,10 +309,14 @@ class BriefRotationBorneTest(PgTestCase):
         self.assertTrue(worker.resume_summary)
         self.assertIsNone(worker.current_session())
         ouverture = worker._ouverture()
-        jetons = adapters.estimate_tokens(ouverture)
-        self.assertLessEqual(jetons, adapters.ROTATION_BRIEF_MAX_TOKENS)
+        octets = len(ouverture.encode("utf-8"))
+        # Témoin demandé : les jetons réels sont ≤ aux octets UTF-8 (borne
+        # conservatrice), et les octets du brief tiennent sous le seuil.
+        self.assertEqual(adapters.token_upper_bound(ouverture), octets)
+        self.assertLessEqual(octets, adapters.ROTATION_BRIEF_MAX_TOKENS)
         self.assertIn("[…]", ouverture)  # le résumé a cédé la place au plafond
         self.assertIn("<session-resume", ouverture)  # le cadre reste entier
+        self.assertIn("Session resumed after rotation.", ouverture)
         with mock.patch.dict(os.environ, env, clear=False):
             self.assertTrue(worker.run_turn(
                 {"kind": "prompt", "prompt": "suite", "ids": []}))
@@ -314,12 +334,15 @@ class BriefRotationBorneTest(PgTestCase):
         data = rows[0]["data"]
         rotation = data["decision"]["rotation"]
         self.assertEqual(rotation["kind"], "session_size")
-        self.assertEqual(rotation["brief_tokens"], jetons)
-        self.assertLessEqual(rotation["brief_tokens"],
+        self.assertEqual(rotation["brief_bytes"], octets)
+        self.assertEqual(rotation["brief_tokens_max"], octets)
+        self.assertLessEqual(rotation["brief_tokens_max"],
                              adapters.ROTATION_BRIEF_MAX_TOKENS)
-        # la mesure publiée reste lisible par le corpus de rejeu
+        # la borne publiée reste lisible par le corpus de rejeu
         ligne = context_corpus.corpus_line(data)
-        self.assertEqual(ligne["decision"]["rotation"]["brief_tokens"], jetons)
+        self.assertEqual(ligne["decision"]["rotation"]["brief_bytes"], octets)
+        self.assertEqual(ligne["decision"]["rotation"]["brief_tokens_max"],
+                         octets)
 
 
 if __name__ == "__main__":

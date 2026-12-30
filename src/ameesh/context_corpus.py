@@ -115,7 +115,8 @@ OBSERVED_DECISIONS = ("none", "close", "rotation", "compaction")
 CLOSE_KEYS = frozenset({"kind", "context_tokens", "context_max_tokens",
                         "elapsed_s", "turn_max_seconds", "measure", "value",
                         "budget"})
-ROTATION_KEYS = frozenset({"kind", "previous_session", "brief_tokens"})
+ROTATION_KEYS = frozenset({"kind", "previous_session", "brief_bytes",
+                           "brief_tokens_max"})
 COMPACTION_KEYS = frozenset({"pre_tokens", "post_tokens", "quality", "reasons",
                              "trigger", "requested", "observed", "count"})
 WINDOW_KEYS = frozenset({"C_last", "O_last", "W", "C_next_input", "C_next",
@@ -560,11 +561,15 @@ def _rotation(raw, agent: str) -> dict | None:
     previous = opaque_session(agent, _text(raw.get("old_session")))
     if previous is not None:
         out["previous_session"] = previous
-    # #11507 : mesure en jetons du brief de rotation, au premier tour de la
-    # session neuve ; absente des événements antérieurs, tolérée.
-    brief = _token(raw.get("brief_tokens"))
-    if brief is not None:
-        out["brief_tokens"] = brief
+    # #11507 : taille du brief de rotation et borne supérieure garantie de ses
+    # jetons (octets UTF-8), au premier tour de la session neuve ; absentes
+    # des événements antérieurs, tolérées.
+    octets = _token(raw.get("brief_bytes"))
+    if octets is not None:
+        out["brief_bytes"] = octets
+    jetons_max = _token(raw.get("brief_tokens_max"))
+    if jetons_max is not None:
+        out["brief_tokens_max"] = jetons_max
     return out
 
 
@@ -1067,11 +1072,12 @@ def _validate_rotation(raw, name: str) -> None:
     previous = mapping.get("previous_session")
     if previous is not None and not _OPAQUE_SESSION_RE.match(str(previous)):
         raise CorpusError("%s.previous_session must be opaque" % name)
-    brief = mapping.get("brief_tokens")
-    if brief is not None and (isinstance(brief, bool)
-                              or not isinstance(brief, int) or brief < 0):
-        raise CorpusError("%s.brief_tokens must be a non-negative integer or null"
-                          % name)
+    for key in ("brief_bytes", "brief_tokens_max"):
+        value = mapping.get(key)
+        if value is not None and (isinstance(value, bool)
+                                  or not isinstance(value, int) or value < 0):
+            raise CorpusError("%s.%s must be a non-negative integer or null"
+                              % (name, key))
 
 
 def _validate_compaction(raw, name: str) -> None:
