@@ -93,20 +93,22 @@ class PriseDeLExecuteurTest(_Lots):
         self.assertEqual(self.take({"a3"}, idle_s=0, max_per_hour=0,
                                    lot_idle_s=0, lot_max_per_hour=0), [])
 
-    def test_debit_horaire_compte_en_base(self):
-        # L119/0037 : le débit est compté en base pour tout le mesh — deux
-        # exécuteurs ne le dépassent pas ensemble.
+    def test_plafond_par_passage_sans_memoire_d_heure(self):
+        # #11506 : le plafond L165 borne un passage, plus une heure glissante
+        # — un second passage, même dans la même heure, a sa place neuve.
         self.agent("a1", team="nexlink", since_s=2 * HEURE)
         self.agent("a2", team="nexlink", since_s=3 * HEURE)
         self.lot("un")
         self.lot("deux")
-        self.assertEqual(len(self.take({"a1"}, lot_max_per_hour=1)), 1)
-        self.assertEqual(self.take({"a2"}, lot_max_per_hour=1), [])
+        self.assertEqual(len(self.take({"a1", "a2"}, lot_max_per_hour=1,
+                                       lot_per_agent=0)), 1)
+        self.assertEqual(len(self.take({"a1", "a2"}, lot_max_per_hour=1,
+                                       lot_per_agent=0)), 1)
 
-    def test_place_relue_avant_chaque_prise(self):
-        # #804 R1 : la place est relue avant chaque prise, pas une fois par
-        # passe — une autre passe qui consomme la place pendant la sélection
-        # ne laisse pas celle-ci prendre un lot de plus.
+    def test_plafond_propre_a_chaque_passage(self):
+        # #11506 : chaque passage compte ses propres prises ; un passage
+        # concurrent qui prend un lot pendant la sélection n'entame pas la
+        # place du nôtre.
         self.agent("a1", team="nexlink", since_s=2 * HEURE)
         self.agent("a2", team="nexlink", since_s=3 * HEURE)
         self.lot("un")
@@ -116,15 +118,16 @@ class PriseDeLExecuteurTest(_Lots):
         def budget_check(agent):
             if not premier["fait"]:
                 premier["fait"] = True
-                # l'exécuteur d'un autre hôte consomme la place restante
-                # pendant que cette passe sélectionne son premier agent
-                self.take({"a2"}, lot_max_per_hour=1, budget_check=lambda a: "")
+                # un autre passage prend un lot pendant que celui-ci sélectionne
+                self.take({"a2"}, lot_max_per_hour=1, lot_per_agent=0,
+                          budget_check=lambda a: "")
             return ""
 
-        self.assertEqual(self.take({"a1"}, lot_max_per_hour=1, budget_check=budget_check), [])
+        self.assertEqual(len(self.take({"a1"}, lot_max_per_hour=1, lot_per_agent=0,
+                                       budget_check=budget_check)), 1)
         prises = self.db.query("SELECT 1 FROM work_item_events WHERE note LIKE %s",
                                (backlog.LOT_TAKE_NOTE + "%",))
-        self.assertEqual(len(prises), 1)
+        self.assertEqual(len(prises), 2)
 
     def test_l540_agent_avec_lot_non_demarre_ne_prend_pas(self):
         # #540 (porté de #555) : entre la sélection et l'écriture, un lot non

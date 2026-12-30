@@ -136,8 +136,15 @@ l'orchestrateur de l'équipe en reçoit un courrier (`event`, lié au lot).
 * Réassigner : `ameesh work assign <id> <agent>`, puis le message `--lot <id>`.
 * Réglages : `ameesh notify --take-lot-idle S` (`AMEESH_TAKE_LOT_IDLE`,
   défaut 900, `0` coupe), `--take-lot-max-per-hour N` (défaut 6 pour tout le
-  mesh). La file d'amélioration (L119) ne passe qu'ensuite, quand aucun lot du
-  projet n'attend.
+  mesh, nom historique : c'est un plafond **par passage**, élargi à une prise
+  par agent preneur — `0` coupe la prise). Un compteur horaire global
+  retardait un second arrivage jusqu'à l'expiration des prises précédentes,
+  alors qu'un agent capable était libre (#11506). La file d'amélioration
+  (L119) ne passe qu'ensuite, quand aucun lot du projet n'attend.
+* Alerte SLO de prise : sur un lot sans porteur, l'alerte `signal_assigned`
+  (ou `intake_started`) nomme le cycle de prise automatique (L165) comme
+  cause (`auto_take_cycle: L165`) ; si le cycle est retardé ou ne tourne pas,
+  l'alerte partie avant la prise le dit quand même.
 
 ## Au plus un lot non démarré par agent (#540)
 
