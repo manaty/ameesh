@@ -1348,6 +1348,18 @@ class PaquetAutoBanc(unittest.TestCase):
         with mock.patch.object(paquet_auto, "composition_holder",
                                return_value=("hote", 12345)):
             removed = paquet_auto.prune_stale_worktrees(self.repo, 24)
+            self.assertEqual(removed, [])
+            # ni la borne d'âge : une composition longue garde son arbre
+            removed = paquet_auto.prune_stale_worktrees(
+                self.repo, 1, now=time.time() + 48 * 3600)
+        self.assertEqual(removed, [])
+        self.assertTrue(path.exists())
+        # une composition qui démarre pendant la purge (après la lecture de
+        # la liste) arrête le retrait : la vie est relue avant chaque arbre
+        alive = iter([None, ("hote", 999)])
+        with mock.patch.object(paquet_auto, "composition_holder",
+                               side_effect=lambda *_a: next(alive, ("hote", 999))):
+            removed = paquet_auto.prune_stale_worktrees(self.repo, 24)
         self.assertEqual(removed, [])
         self.assertTrue(path.exists())
         # la composition finie, l'arbre part au passage suivant

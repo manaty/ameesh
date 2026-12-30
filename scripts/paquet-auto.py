@@ -2505,12 +2505,15 @@ def prune_stale_worktrees(repo: Path, max_age_hours: float,
 
     #11494 : un arbre d'unité (`UNIT_WORKTREE_PREFIXES`) n'est jamais un
     diagnostic : il ne survit à sa passe que si elle a été tuée avant son
-    `finally`. Il part sans attendre `max_age_hours` dès qu'aucune autre
-    composition du dépôt n'est vivante ; sinon, il suit la borne d'âge.
+    `finally`. Il part sans attendre `max_age_hours` quand aucune autre
+    composition du dépôt n'est vivante, et n'est jamais purgé par l'âge
+    pendant qu'une autre vit (sans branche, aucun verrou ne le nomme). La
+    vie est lue AVANT la liste — une composition lancée ensuite ouvre des
+    arbres absents de cette liste — puis relue juste avant chaque retrait.
     """
+    units_free = not compositions_alive_elsewhere(repo)
     listing = out(repo, "worktree", "list", "--porcelain", check=False)
     branches = _worktree_branches(listing)
-    units_free: bool | None = None
     removed: list[str] = []
     for line in listing.splitlines():
         if not line.startswith("worktree "):
@@ -2519,13 +2522,12 @@ def prune_stale_worktrees(repo: Path, max_age_hours: float,
         if path == repo or not path.name.startswith("paquet-auto-"):
             continue
         if path.name.startswith(UNIT_WORKTREE_PREFIXES) and not branches.get(path):
-            if units_free is None:
-                units_free = not compositions_alive_elsewhere(repo)
+            units_free = units_free and not compositions_alive_elsewhere(repo)
             if units_free:
                 git(repo, "worktree", "remove", "--force", str(path), check=False)
                 shutil.rmtree(path, ignore_errors=True)
                 removed.append(str(path))
-                continue
+            continue
         if max_age_hours <= 0:
             continue
         cutoff = (time.time() if now is None else float(now)) - max_age_hours * 3600
