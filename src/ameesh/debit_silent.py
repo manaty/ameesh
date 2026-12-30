@@ -389,19 +389,10 @@ def _answer(hold: Mapping[str, Any], *, ident: int, posed: float, holder: str,
 
 # -- lecture -----------------------------------------------------------------
 
-_QUEUE_SQL = """
-    SELECT work_item_id, target, frozen_sha, state
-      FROM merge_queue
-     WHERE work_item_id = ANY(string_to_array(%s, ',')::bigint[])
-"""
-
 #: les cibles à file : celles où la file partagée a porté un lot du projet
-#: depuis 30 jours (aucun nom de projet en dur, canon §7)
-_QUEUE_TARGETS_SQL = """
-    SELECT DISTINCT w.app, q.target
-      FROM merge_queue q JOIN work_items w ON w.id = q.work_item_id
-     WHERE q.queued_at > now() - interval '30 days'
-"""
+#: depuis 30 jours (aucun nom de projet en dur, canon §7) ; la file est une
+#: table du module `dev`, lue par son port (#7650)
+QUEUE_TARGET_DAYS = 30
 
 _HEADS_SQL = """
     SELECT id, branch_head, extract(epoch FROM branch_head_at)::float8 AS at_ts
@@ -458,9 +449,11 @@ def read(db, *, cfg, report: Mapping[str, Any], items, milestones, events,
     if validated:
         ids = ",".join(str(n) for n in validated)
         try:
-            queue_rows = _rows(db, _QUEUE_SQL, (ids,))
+            from .storage.postgres.work_dev import DevWork
+            queue = DevWork(db)
+            queue_rows = queue.queue_rows_for(validated)
             queue_targets = [(row.get("app"), row.get("target"))
-                             for row in _rows(db, _QUEUE_TARGETS_SQL)]
+                             for row in queue.queue_targets_since(QUEUE_TARGET_DAYS)]
         except Exception as exc:  # noqa: BLE001 - lecture nommée, jamais devinée
             unreadable.append("silent stops: merge queue unreadable: %s" % _why(exc))
         try:

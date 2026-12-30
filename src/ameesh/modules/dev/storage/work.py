@@ -1245,6 +1245,22 @@ class DevWork(DevDomain):
                         (rows[0]["work_item_id"], rows[0]["generation"],
                          rows[0]["frozen_id"], rows[0].get("target")))
         return True
+    def queue_rows_for(self, item_ids) -> list[dict]:
+        """#11512 : les lignes de file des lots nommés, pour `debit --check`."""
+        ids = sorted({int(i) for i in item_ids})
+        if not ids:
+            return []
+        rows = self.db.query(
+            "SELECT work_item_id, target, frozen_sha, state FROM merge_queue"
+            " WHERE work_item_id = ANY(%s::bigint[])", (ids,))
+        return [dict(row) for row in rows or ()]
+    def queue_targets_since(self, days) -> list[dict]:
+        """#11512 : les (projet, cible) où la file a porté un lot depuis `days` jours."""
+        rows = self.db.query(
+            "SELECT DISTINCT w.app, q.target"
+            " FROM merge_queue q JOIN work_items w ON w.id = q.work_item_id"
+            " WHERE q.queued_at > now() - make_interval(days => %s)", (int(days),))
+        return [dict(row) for row in rows or ()]
     def queue_withdrawn_since(self, item_id, since_ts, *, target=None,
                               frozen_id=None) -> float | None:
         # #3550: a take-out is final only for the queue entry it removed — its
