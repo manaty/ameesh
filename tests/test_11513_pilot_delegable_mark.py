@@ -1,5 +1,7 @@
 """#11513: the project's pilot marks a free decision delegable to the §10 signer."""
 import contextlib
+import os
+import types
 import unittest
 from unittest import mock
 
@@ -7,6 +9,22 @@ from ameesh import assignments, decisions, identity, lot_class, pilot_gesture, r
 
 
 PILOT = identity.Binding(name="pilote", source="runner", runner_id="r1", epoch=7, ok=True)
+
+
+class _Canon:
+    """Minimal canon: owns the rows whose `canon` is `name`."""
+
+    def __init__(self, name, cards):
+        self.name, self.id = name, name
+        self.readable = True
+        self.agents = [
+            types.SimpleNamespace(title=agent, roles=roles,
+                                  fiche=types.SimpleNamespace(data={"roles": roles}))
+            for agent, roles in cards.items()
+        ]
+
+    def owns(self, row_canon):
+        return row_canon == self.name
 
 
 class _Db:
@@ -210,6 +228,32 @@ class SignMarkedDecisionTest(_Fixture):
             "signer": "bureau", "delegation": 272525})
         with self.assertRaisesRegex(decisions.DecisionError, "does not cover"):
             self.check()
+
+
+class CanonicalPilotRoleTest(unittest.TestCase):
+    """The alert override never confers the project's canonical pilot role."""
+
+    cfg = types.SimpleNamespace(canon="home")
+    row = {"name": "pilote", "canon": "A", "projects": ["ameesh"]}
+
+    def check(self, cards, alerts):
+        canon = _Canon("A", cards)
+        with mock.patch("ameesh.canon.load_configured", return_value=[canon]), \
+                mock.patch.object(registry, "get", return_value=dict(self.row)), \
+                mock.patch("ameesh.agent_names.resolve", side_effect=lambda name, **kw: name), \
+                mock.patch.dict(os.environ, {"AMEESH_ALERT_ORCHESTRATORS": alerts}):
+            decisions.require_canonical_pilot(self.cfg, object(), "pilote", "ameesh")
+
+    def test_canonical_pilot_role_is_accepted(self):
+        self.check({"pilote": ["orchestrateur"]}, "")
+
+    def test_alert_listed_member_is_not_a_canonical_pilot(self):
+        with self.assertRaisesRegex(decisions.DecisionError, "canonical pilot"):
+            self.check({"pilote": ["implementation"]}, "pilote")
+
+    def test_alert_listing_does_not_keep_a_withdrawn_canonical_role(self):
+        with self.assertRaisesRegex(decisions.DecisionError, "canonical pilot"):
+            self.check({"pilote": []}, "pilote")
 
 
 if __name__ == "__main__":

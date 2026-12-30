@@ -1945,8 +1945,11 @@ def require_canonical_pilot(cfg, db, name: str, project: str) -> None:
     signature (#272788): a mark does not survive a change of pilot."""
     from . import assignments, projects
     try:
-        declared = bool(name) and assignments.is_orchestrator(cfg, db, name, history=False,
-                                                              strict=True)
+        # Canonical role only: the alert override (`AMEESH_ALERT_ORCHESTRATORS`)
+        # never makes an agent the project's pilot, and a withdrawn canonical
+        # role is not kept alive by it (#11513).
+        declared = bool(name) and assignments.is_orchestrator(
+            cfg, db, name, history=False, strict=True, declared=())
         row = registry.get(db, name) or {}
     except Exception as exc:  # noqa: BLE001 - an unreadable authority refuses
         raise DecisionError("pilot authority unreadable: %s"
