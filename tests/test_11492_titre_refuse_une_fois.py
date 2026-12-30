@@ -5,17 +5,18 @@ d'un passage `notify --once` à l'autre, avec un titre nettoyé proposé en note
 passage démarrant un processus neuf (mémoire `said` vide)."""
 from __future__ import annotations
 
+import dataclasses
 import os
 import unittest
 
 from ameesh import work
 from ameesh.modules.dev import plan_github
-from tests.test_l126_issues import ProjectorTest, _guard
+from tests import test_l126_issues as l126
 
 
 class ScrubTest(unittest.TestCase):
     def setUp(self):
-        self.guard = _guard(hosts=["atelier-7", "db"], forge_hosts=["github.com"])
+        self.guard = l126._guard(hosts=["atelier-7", "db"], forge_hosts=["github.com"])
 
     def test_nom_d_hote_remplace(self):
         self.assertEqual(self.guard.scrub("relancer atelier-7 après la bascule"),
@@ -30,7 +31,11 @@ class ScrubTest(unittest.TestCase):
         self.assertIsNone(self.guard.scrub("atelier-7 : purger /home/bob/cache"))
 
 
-class RefusUneFoisTest(ProjectorTest):
+class RefusUneFoisTest(l126._Base):
+    def configured(self, **github):
+        return dataclasses.replace(self.cfg, github=dict(l126.SETTINGS, **github),
+                                   host="atelier")
+
     def setUp(self):
         super().setUp()
         path = os.path.join(self.cfg.state_dir, "github-title-refusals.json")
@@ -74,8 +79,6 @@ class RefusUneFoisTest(ProjectorTest):
         self.tick(logs, 1800.0)
         self.assertEqual(sum("title refused (host name)" in line for line in logs), 2, logs)
 
-
-del ProjectorTest
 
 if __name__ == "__main__":
     unittest.main()
