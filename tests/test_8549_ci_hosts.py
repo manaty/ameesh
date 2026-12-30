@@ -138,8 +138,11 @@ class MakePlanTest(unittest.TestCase):
                 self.assertEqual(len(ps), len(before["parts"][driver]))
                 hosts = json.loads(out[f"{driver}_hosts"])
                 self.assertEqual(hosts, {str(p["part"]): p["host"] for p in ps})
-                self.assertEqual(sorted(set(hosts.values())),
-                                 ["ameesh-ci-1", "ameesh-ci-2", "ameesh-ci-3"])
+                # one host per part up to the three hosts: the part count
+                # follows the measured weight of the contract (#11557)
+                self.assertLessEqual(set(hosts.values()),
+                                     {"ameesh-ci-1", "ameesh-ci-2", "ameesh-ci-3"})
+                self.assertEqual(len(set(hosts.values())), min(len(ps), 3))
                 # the heaviest part at host speed beats equal parts on a slow host
                 routed = max(p["estimate_s"] / p["speed"] for p in ps)
                 equal = max(p["estimate_s"] for p in before["parts"][driver]) / 0.66
@@ -167,8 +170,10 @@ class MakePlanTest(unittest.TestCase):
         self.assertTrue(p["routing"]["routed"])
         self.assertEqual(p["routing"]["source"], "file")
         hosts = json.loads(plan.outputs(p)["psql_hosts"])
-        self.assertEqual(sorted(set(hosts.values())),
-                         ["ameesh-ci-1", "ameesh-ci-2", "ameesh-ci-3"])
+        committed = set(json.loads(plan.HOSTS_FILE.read_text())["hosts"])
+        self.assertLessEqual(set(hosts.values()), committed)
+        self.assertEqual(len(set(hosts.values())),
+                         min(len(p["parts"]["psql"]), len(committed)))
 
     def test_variable_overrides_the_committed_file(self):
         p = self._plan("push", ref="refs/heads/integration/p", hosts=HOSTS,
