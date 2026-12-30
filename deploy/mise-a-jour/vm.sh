@@ -386,7 +386,8 @@ appel_drain() {  # $1 : délai local ; $2… : commande
 import os, signal, subprocess, sys
 
 delai = int(sys.argv[1])
-p = subprocess.Popen(sys.argv[2:], start_new_session=True)
+p = None
+recus = []
 
 
 class Interrompu(Exception):
@@ -394,8 +395,14 @@ class Interrompu(Exception):
         self.signum = signum
 
 
+# #11515 : gestionnaires installés avant Popen. Un signal reçu avant que `p`
+# soit connu est noté, sans interrompre le lancement, puis transmis dès le
+# retour de Popen ; sinon KeyboardInterrupt laissait l'enfant orphelin. Seul
+# le premier signal lève l'exception.
 def transmettre(signum, frame):
-    raise Interrompu(signum)
+    recus.append(signum)
+    if p is not None and len(recus) == 1:
+        raise Interrompu(signum)
 
 
 for _sig in (signal.SIGINT, signal.SIGTERM):
@@ -410,6 +417,9 @@ def tuer_groupe(sig):
 
 
 try:
+    p = subprocess.Popen(sys.argv[2:], start_new_session=True)
+    if recus:
+        raise Interrompu(recus[0])
     code = p.wait(timeout=delai)
 except Interrompu as e:
     # Ne pas laisser l'enfant orphelin : le signal est transmis, une courte
