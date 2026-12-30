@@ -933,6 +933,7 @@ a compatibility window on roadmap links (2.2). See
 - **v2.56.0** (2026-12-29): +2 internal lots.
 - **v2.56.1** (2026-12-29): +3 internal lots.
 - **v2.57.0** (2026-12-30): +5 internal lots.
+- **v2.57.1** (2026-12-30): +1 internal lots.
 <!-- generated releases: end -->
 
 ## In progress
