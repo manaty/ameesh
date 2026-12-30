@@ -6448,9 +6448,11 @@ class Notifier:
                 # sans relanceur nommé (un seul gardien servi), celui qui a été
                 # réveillé l'est de fait : un gardien revenu ensuite lit en
                 # `info` au lieu de relancer une seconde fois.
+                # #11502 : sans remise (simulation `dry_run`), pas d'entrée à
+                # compléter : rien n'est gardé.
                 if not relauncher and len(woken_slo) == 1:
                     relauncher = woken_slo[0]
-                if relauncher:
+                if relauncher and delivered:
                     sent[key]["relauncher"] = relauncher
             elif entry is None:
                 reset_rebriefed = None
