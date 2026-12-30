@@ -50,7 +50,6 @@ TESTS_WORKFLOW = ".github/workflows/tests.yml"
 #: Runs of these events judge the commit; schedule and workflow_run runs
 #: only carry the branch head's SHA.
 _GATING_EVENTS = ("push", "pull_request", "pull_request_target")
-_NEGATIVE = ("failure", "timed_out", "startup_failure")
 _SLUG = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 #: Every fingerprint refusal starts with this prefix (#5665).
@@ -1960,12 +1959,77 @@ def forge_runs(slug: str, sha: str) -> list:
     return runs
 
 
-def run_verdict(runs: list, sha: str, *, packet: bool = False) -> str | None:
+def forge_jobs(slug: str, run_id) -> list:
+    """The jobs of one workflow run, read anonymously at the forge.
+
+    Closed by default: a missing, malformed, inconsistent or truncated
+    listing is unreadable, never a partial proof of the parts."""
+    if type(run_id) is not int or run_id <= 0:
+        raise ForgeUnreadable("invalid run id")
+    url = ("%s/repos/%s/actions/runs/%d/jobs?per_page=100&filter=latest"
+           % (FORGE_API, slug, run_id))
+    request = urllib.request.Request(url, headers={
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "ameesh-staging-executor"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            body = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise ForgeUnreadable("HTTP %d" % exc.code) from exc
+    except (OSError, ValueError) as exc:
+        raise ForgeUnreadable(type(exc).__name__) from exc
+    jobs = body.get("jobs") if isinstance(body, dict) else None
+    count = body.get("total_count") if isinstance(body, dict) else None
+    if (not isinstance(jobs, list) or type(count) is not int
+            or count != len(jobs) or not all(isinstance(job, dict) for job in jobs)):
+        raise ForgeUnreadable("unexpected response")
+    if count >= 100:
+        raise ForgeUnreadable("job list may be truncated")
+    return jobs
+
+
+def _jobs_verdict(tests: dict, jobs, sha: str) -> str | None:
+    """#11562: the parts judgement of a completed `tests` run.
+
+    The same classification as the merge gate (`radar.conclusion_result`,
+    canon §3 and decision #128512): a negative job (`FAILURE`) always
+    removes the proof; a non-conclusive job (cancelled, skipped, neutral,
+    optional) never does; the required aggregate `tests` itself must have
+    concluded green. The aggregate names and `tests` rule are shared with
+    the release gate (`release_cutoff._aggregates`)."""
+    from ameesh import radar, release_cutoff
+    if not isinstance(jobs, list) or not jobs or not all(
+            isinstance(job, dict) and isinstance(job.get("name"), str)
+            and job["name"] and isinstance(job.get("status"), str)
+            for job in jobs):
+        return "tests of %s without readable jobs" % sha[:12]
+    classified = [(job, radar.conclusion_result(job.get("status"), job.get("conclusion")))
+                  for job in jobs]
+    aggregates = {job["name"] for job in release_cutoff._aggregates({"jobs": jobs})}
+    if not aggregates:
+        return "tests of %s without aggregate job" % sha[:12]
+    for job, result in classified:
+        if result == radar.CI_NEGATIVE_RESULT:
+            return "red %s (%s)" % (
+                job["name"], tests.get("html_url") or tests.get("id"))
+        if job["name"] in aggregates and result != radar.CI_GREEN_RESULT:
+            return "tests of %s aggregate %s %s" % (
+                sha[:12], job["name"],
+                job.get("conclusion") or job.get("status"))
+    return None
+
+
+def run_verdict(runs: list, sha: str, *, packet: bool = False,
+                jobs_of=None, slug: str = "") -> str | None:
     """None when the exact commit is green, else the refusal.
 
-    Green: the latest run of the required aggregate (`tests`) succeeded and
-    no gating workflow's latest run concluded negatively. A packet head
-    must have been judged by its PR's full suite (`ci-full-<sha>`)."""
+    The latest run of the required aggregate (`tests`) must prove its parts
+    (`_jobs_verdict`) and no gating workflow's latest run may be negative
+    (same `radar.conclusion_result` classification as the merge gate). A
+    packet head must have been judged by its PR's full suite
+    (`ci-full-<sha>`)."""
+    from ameesh import radar
     latest = {}
     for run in runs:
         if run.get("head_sha") != sha or run.get("event") not in _GATING_EVENTS:
@@ -1975,7 +2039,8 @@ def run_verdict(runs: list, sha: str, *, packet: bool = False) -> str | None:
             latest[path] = run
     for path in sorted(latest):
         run = latest[path]
-        if run.get("conclusion") in _NEGATIVE:
+        if radar.conclusion_result(run.get("status"),
+                                   run.get("conclusion")) == radar.CI_NEGATIVE_RESULT:
             return "red %s (%s)" % (run.get("name") or path, run.get("html_url") or run.get("id"))
     tests = latest.get(TESTS_WORKFLOW)
     if tests is None:
@@ -1985,12 +2050,16 @@ def run_verdict(runs: list, sha: str, *, packet: bool = False) -> str | None:
         return "packet head %s without its full PR suite" % sha[:12]
     if tests.get("status") != "completed":
         return "tests of %s still %s" % (sha[:12], tests.get("status"))
-    if tests.get("conclusion") != "success":
+    result = radar.conclusion_result(tests.get("status"), tests.get("conclusion"))
+    if result == radar.CI_GREEN_RESULT:
+        return None
+    if result == radar.CI_NEGATIVE_RESULT:
         return "tests of %s %s" % (sha[:12], tests.get("conclusion"))
-    return None
+    jobs = (jobs_of or forge_jobs)(slug, tests.get("id"))
+    return _jobs_verdict(tests, jobs, sha)
 
 
-def forge_ci(repo: str, slug: str, sha: str, *, runs_of=None) -> tuple:
+def forge_ci(repo: str, slug: str, sha: str, *, runs_of=None, jobs_of=None) -> tuple:
     """#5500: (refusal or None, evidence) for the requested commit.
 
     The canon's §11 bis: the commit's own green CI, or the tree of a green
@@ -2002,23 +2071,27 @@ def forge_ci(repo: str, slug: str, sha: str, *, runs_of=None) -> tuple:
     Commit structure is read in the guarded clone, CI only at the forge."""
     from ameesh import release_cutoff
     runs_of = runs_of or forge_runs
+    jobs_of = jobs_of or forge_jobs
     current = sha
     refusal = None
     try:
         for _ in range(32):
-            own = run_verdict(runs_of(slug, current), current)
+            own = run_verdict(runs_of(slug, current), current,
+                              jobs_of=jobs_of, slug=slug)
             if own is None:
                 return None, "CI green on %s" % current
             refusal = refusal or own
             head = release_cutoff.packet_head(repo, current)
-            if head and run_verdict(runs_of(slug, head), head, packet=True) is None:
+            if head and run_verdict(runs_of(slug, head), head, packet=True,
+                                    jobs_of=jobs_of, slug=slug) is None:
                 return None, "tree of %s is green packet head %s" % (current, head)
             # #8544: the packet was merged on a cutoff landing, so the trees
             # differ by the release commit only. The PR head's full suite is
             # the same proof as above; `packet_release_head` proves the delta
             # is release content (validated landings, no conflict resolution).
             head = release_cutoff.packet_release_head(repo, current)
-            if head and run_verdict(runs_of(slug, head), head, packet=True) is None:
+            if head and run_verdict(runs_of(slug, head), head, packet=True,
+                                    jobs_of=jobs_of, slug=slug) is None:
                 return None, "release delta of %s over green packet head %s" % (
                     current, head)
             if (release_cutoff._landing_release(repo, current)
