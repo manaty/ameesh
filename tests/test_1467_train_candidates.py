@@ -215,11 +215,11 @@ class PreparationTest(history_tests.HistoryFixture, PgTestCase):
         with self.assertRaisesRegex(train.TrainError, "blocked verdict"):
             self.prepare()
 
-    def test_validated_lot_without_any_file_is_delivered_without_merge_out_of_candidates(self):
-        # #11528 : le gel ne change aucun fichier depuis la cible (son contenu
-        # y est déjà) : il ne sera jamais composé. L'inscription active le
-        # ferme `delivered` par le connecteur document, motif empty-delta, tête
-        # relue en preuve ; l'inventaire ne le reprend plus, sans geste manuel.
+    def test_validated_lot_without_any_file_is_refused_without_delivery(self):
+        # #11528 : un delta Git vide ne prouve aucun geste d'exploitation.
+        # L'inscription refuse le lot avec un motif explicite et le sort de la
+        # validation (blocked, hors inventaire) sans le déclarer livré ; le
+        # motif est noté une fois au journal du lot.
         self.db.execute("UPDATE work_items SET state = 'validated' WHERE id = %s",
                         (self.lot,))
         self.git("push", "-q", "--force", "origin", self.head + ":refs/heads/main")
@@ -228,60 +228,55 @@ class PreparationTest(history_tests.HistoryFixture, PgTestCase):
             note_deferred=mock.Mock(return_value=""))
         enrollment = train_candidates.Enrollment(self.preparation, admissions)
         before = work.events(self.db, self.lot)
-        result = enrollment.enroll_many([self.candidate], self.head, actor="train")
+        with mock.patch.object(work, "deliver") as deliver:
+            result = enrollment.enroll_many([self.candidate], self.head, actor="train")
+        deliver.assert_not_called()
         self.assertEqual(result["admitted"], [])
-        self.assertEqual(result["deferred"], [])
-        [delivered] = result["delivered"]
-        self.assertEqual((delivered["work_item_id"], delivered["head"]),
-                         (self.lot, self.head))
-        self.assertIn("empty-delta", delivered["reason"])
-        self.assertNotIn("ameesh work close", delivered["reason"])
+        self.assertNotIn("delivered", result)
+        [deferred] = result["deferred"]
+        self.assertTrue(deferred["reason"].startswith(
+            "empty-delta: lot #%s" % self.lot), deferred["reason"])
+        self.assertIn("validation refused without delivery", deferred["reason"])
+        self.assertIn("proves no operation gesture", deferred["reason"])
+        self.assertNotIn("operation gesture observed", deferred["reason"])
+        self.assertNotIn("delivered without merge", deferred["reason"])
         self.policy.assert_not_called()
-        admissions.note_deferred.assert_not_called()
+        admissions.note_deferred.assert_called_once_with(
+            self.candidate, deferred["reason"])
         item = work.get(self.db, self.lot)
-        self.assertEqual((item["state"], item["close_reason"]), ("closed", "delivered"))
+        self.assertEqual((item["state"], item["close_reason"]), ("blocked", None))
         marks = self.ops.milestones(self.lot, None)
-        proof = [mark for mark in marks if mark["kind"] == "delivered"]
-        self.assertEqual(len(proof), 1)
-        self.assertEqual(proof[0]["sha"], self.head)
-        self.assertIn("empty-delta", proof[0]["note"])
-        self.assertIn("delivered without merge", proof[0]["note"])
-        self.assertGreater(len(work.events(self.db, self.lot)), len(before))
-        # Sortie durable : l'inventaire des candidats ne contient plus le lot
-        # et un second passage ne réécrit rien.
-        inventory = train_candidates.Inventory(
-            self.db, self.project,
-            candidate=lambda marks, waived=False: dict(
-                sha=self.head, origin="frozen", declared=self.frozen, verdict=None,
-                notes=[], causes=[]))
-        self.assertEqual(inventory.read()["candidates"], [])
-        events = work.events(self.db, self.lot)
-        again = enrollment.enroll_many([self.candidate], self.head, actor="train")
-        self.assertEqual(again["admitted"], [])
-        self.assertNotIn("delivered", again)
-        self.assertEqual([row["work_item_id"] for row in again["deferred"]], [self.lot])
-        self.assertEqual(work.events(self.db, self.lot), events)
+        self.assertFalse([mark for mark in marks if mark["kind"] == "delivered"])
+        moved = [row for row in work.events(self.db, self.lot) if row not in before]
+        self.assertTrue(any(deferred["reason"] in str(row.get("note") or "")
+                            for row in moved), moved)
+        # Une seconde passe ne relit plus le lot : il n'est plus à valider.
+        self.assertFalse([row for row in self.ops.items(state="validated", assignee=None, limit=None)
+                          if row["id"] == self.lot])
 
-    def test_empty_delta_delivery_failure_and_unwritten_note_are_both_reported(self):
-        # #11528 : l'échec de livraison et l'échec de note ne sont jamais
-        # avalés : le report nommé porte les deux motifs, le lot reste ouvert.
+    def test_empty_delta_note_failure_is_reported_without_delivery(self):
+        # #11528 : l'échec de la note n'est jamais avalé et nul lot n'est
+        # déclaré livré sur un delta vide sans preuve de geste.
+        self.db.execute("UPDATE work_items SET state = 'validated' WHERE id = %s",
+                        (self.lot,))
         self.git("push", "-q", "--force", "origin", self.head + ":refs/heads/main")
         admissions = types.SimpleNamespace(
             history=self.history, project=self.project, policy=self.policy,
             note_deferred=mock.Mock(return_value="journal unavailable"))
         enrollment = train_candidates.Enrollment(self.preparation, admissions)
-        with mock.patch.object(work, "deliver",
-                               side_effect=work.WorkError("closure refused")):
+        with mock.patch.object(work, "deliver") as deliver:
             result = enrollment.enroll_many([self.candidate], self.head, actor="train")
-        self.assertEqual(result["admitted"], [])
+        deliver.assert_not_called()
         self.assertNotIn("delivered", result)
         [deferred] = result["deferred"]
-        self.assertIn("delivery without merge refused: closure refused",
-                      deferred["reason"])
+        self.assertIn("empty-delta", deferred["reason"])
         self.assertIn("deferral note not written: journal unavailable",
                       deferred["reason"])
         admissions.note_deferred.assert_called_once_with(self.candidate, mock.ANY)
-        self.assertEqual(work.get(self.db, self.lot)["state"], "qa")
+        item = work.get(self.db, self.lot)
+        self.assertEqual((item["state"], item["close_reason"]), ("blocked", None))
+        self.assertFalse([mark for mark in self.ops.milestones(self.lot, None)
+                          if mark["kind"] == "delivered"])
 
     def test_release_or_wrong_policy_is_refused(self):
         self.project.target = "release/1.0"

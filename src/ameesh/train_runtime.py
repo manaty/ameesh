@@ -58,10 +58,6 @@ class Runtime:
         # only "candidate enrollment deferred" and cannot tell why a ready lot
         # never entered the packet.
         self._record_enrollment(deferred, epoch)
-        for row in self.enrollment_result.get("delivered") or ():
-            self.notify(
-                "candidate #%s delivered without merge (empty-delta): %s"
-                % (row.get("work_item_id"), (row.get("head") or "?")[:12]), row)
         for row in deferred:
             self.notify(
                 "candidate enrollment deferred: lot #%s (gel %s) — %s"

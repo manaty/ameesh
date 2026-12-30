@@ -77,17 +77,20 @@ class VersionedPolicyTest(unittest.TestCase):
             self.assertEqual((result.lot, result.base, result.head, result.policy_commit),
                              (7, self.base, self.row["frozen_sha"], self.version))
 
-    def test_a_frozen_head_without_any_file_names_its_delivery_without_merge(self):
-        # #11528 : un gel qui n'emporte aucun fichier (commit vide, geste
-        # d'exploitation) n'est plus un « cannot classify » muet.
+    def test_a_frozen_head_without_any_file_refuses_validation_without_delivery(self):
+        # #11528 : un gel qui n'emporte aucun fichier (commit vide) ne prouve
+        # aucun geste d'exploitation ; il n'est ni classé en « cannot
+        # classify » muet ni déclaré livré.
         self.git(self.repo, "commit", "-q", "--allow-empty", "-m", "operation")
         head = self.git(self.repo, "rev-parse", "HEAD")
         self.row["frozen_sha"] = head
         with self.assertRaises(train_policy.EmptyDelta) as refused:
             self.provider()(self.item, self.row, self.base, self.repo)
         self.assertIn("empty-delta", str(refused.exception))
+        self.assertIn("validation refused without delivery", str(refused.exception))
+        self.assertIn("proves no operation gesture", str(refused.exception))
+        self.assertNotIn("operation gesture observed", str(refused.exception))
         self.assertEqual((refused.exception.lot, refused.exception.head), (7, head))
-        self.assertNotIn("ameesh work close", str(refused.exception))
         self.assertNotIn("cannot classify", str(refused.exception))
 
     def test_a_canon_rule_that_names_deploy_is_authoritative(self):

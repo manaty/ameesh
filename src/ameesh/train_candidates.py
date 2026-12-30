@@ -195,8 +195,9 @@ class Preparation:
             raise TrainError("candidate #%s branch=%s frozen=%s published=%s" % (
                 item["id"], item["branch"], origin["sha"], published or "missing"))
         # #11528 : un gel sans fichier ne sera jamais classé ni composé ; le
-        # refus nomme la livraison sans fusion avant toute autre lecture.
-        train_policy.refuse_empty_delta(path, base, head, item["id"])
+        # refus nomme la validation refusée sans livraison avant toute autre
+        # lecture.
+        train_policy.refuse_empty_delta(path, base, head, item["id"], target)
         # #11409 : rien n'entre dans la branche d'intégration sans l'accord
         # que la porte de staging exigera (réglage `sign_at_freeze` du projet).
         from . import migration_signature
@@ -261,74 +262,57 @@ class Enrollment:
             raise TrainError("explicit initial queue-history qualification reader required")
         self.initial = initial
 
-    def _deliver_empty(self, candidate, error, *, actor):
-        """#11528 : sortir le lot du parcours candidat par la livraison sans fusion.
+    def _refuse_empty(self, candidate, error, *, actor):
+        """#11528 : le lot à delta vide quitte la validation, jamais livré.
 
-        Le gel ne change aucun fichier depuis la cible : son contenu y est déjà
-        et il ne pourra jamais entrer dans un paquet. Le connecteur `document`
-        (tête relue en preuve) ferme le lot `delivered` avec le motif
-        `empty-delta`, sans geste manuel ; l'inventaire ne le reprend plus.
-        Une fermeture déjà faite sur cette tête (course, passe concurrente)
-        rend la même preuve et est acceptée.
+        Il passe en `blocked` (hors de l'inventaire des candidats, relancé au
+        pilote s'il ne bouge pas) avec le motif ; son porteur clôt avec sa
+        preuve ou gèle une tête qui porte ses fichiers. Rend le problème, ou
+        "" ; un lot déjà sorti de la validation n'est pas retouché.
         """
         from . import work
         lot = int(error.lot)
-        if int(candidate.get("work_item_id") or 0) != lot:
-            raise TrainError("empty-delta candidate #%s does not match lot #%s"
-                             % (candidate.get("work_item_id"), lot))
-        target = str(candidate.get("target") or "")
         try:
-            return work.deliver(
-                self.preparation.history.db, lot, connector="document",
-                evidence={"sha": error.head}, actor=actor or work.SYSTEM_SENDER,
-                note=train_policy.empty_delta_note(lot, error.head, target))
-        except Exception:
+            if int(candidate.get("work_item_id") or 0) != lot:
+                return "candidate #%s is not lot #%s" % (candidate.get("work_item_id"), lot)
             current = self.preparation.ops.get(lot)
-            if (current and str(current.get("state") or "") == lifecycle.CLOSED
-                    and str(current.get("close_reason") or "") == "delivered"):
-                marks = self.preparation.ops.milestones(lot, None) or ()
-                if any(str(mark.get("kind") or "") == "delivered"
-                       and str(mark.get("sha") or "").lower() == error.head.lower()
-                       and not mark.get("annulled") for mark in marks):
-                    return current
-            raise
+            if current is None or current.get("state") not in lifecycle.TO_VALIDATE:
+                return ""
+            work.move(self.preparation.history.db, lot, lifecycle.BLOCKED,
+                      note="train: " + str(error), actor=actor or work.SYSTEM_SENDER)
+        except Exception as exc:  # noqa: BLE001 - le refus reste nommé
+            return str(exc)
+        return ""
 
     def enroll_many(self, candidates, base, *, actor, lease=None):
         ids = [row["work_item_id"] for row in candidates]
         if len(ids) != len(set(ids)):
             raise TrainError("ambiguous candidate enrollment batch")
-        admitted, deferred, delivered = [], [], []
+        admitted, deferred = [], []
         for candidate in candidates:
             try:
                 admitted.append(self.enroll(candidate, base, actor=actor, lease=lease))
             except train_policy.EmptyDelta as exc:
-                try:
-                    row = self._deliver_empty(candidate, exc, actor=actor)
-                except Exception as failure:  # noqa: BLE001 - un report nommé
-                    entry = _deferred(candidate, TrainError(
-                        "%s; delivery without merge refused: %s" % (exc, failure)))
-                    note = getattr(self.admissions, "note_deferred", None)
-                    if callable(note):
-                        try:
-                            problem = note(candidate, entry["reason"])
-                        except Exception as caught:  # noqa: BLE001
-                            problem = str(caught)
-                        if problem:
-                            entry["reason"] += (" (deferral note not written: %s)"
-                                                % problem)
-                    deferred.append(entry)
-                else:
-                    delivered.append(dict(
-                        work_item_id=int(exc.lot), head=exc.head, target=str(
-                            candidate.get("target") or ""),
-                        reason=str(exc), state=str(row.get("state") or ""),
-                        close_reason=str(row.get("close_reason") or "")))
+                # #11528 : un delta vide ne prouve aucun geste d'exploitation ;
+                # jamais une livraison automatique. Le refus est nommé et noté
+                # au lot (l'échec de la note est joint au motif, jamais avalé).
+                entry = _deferred(candidate, exc)
+                problem = self._refuse_empty(candidate, exc, actor=actor)
+                if problem:
+                    entry["reason"] += " (lot not moved to blocked: %s)" % problem
+                note = getattr(self.admissions, "note_deferred", None)
+                if callable(note):
+                    try:
+                        problem = note(candidate, entry["reason"])
+                    except Exception as caught:  # noqa: BLE001
+                        problem = str(caught)
+                    if problem:
+                        entry["reason"] += (" (deferral note not written: %s)"
+                                            % problem)
+                deferred.append(entry)
             except TrainError as exc:
                 deferred.append(_deferred(candidate, exc))
-        result = dict(admitted=admitted, deferred=deferred)
-        if delivered:
-            result["delivered"] = delivered
-        return result
+        return dict(admitted=admitted, deferred=deferred)
 
     def decide(self, candidate, base):
         """Read-only preparation and initial-history decision; no allocation.
