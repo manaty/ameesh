@@ -1770,13 +1770,57 @@ class Packet:
     note: str = ""
 
 
-def _test_only_corrections(repo: str, ancestor: str, head: str) -> bool:
-    """Are all commits between an ancestor receipt and the delivered head
-    plain commits touching only `tests/` (no merge, no composition trailer)?
+def _composition_cited_lots(message: str) -> set[int]:
+    """Lots explicitly cited by a composition commit message.
 
-    Such corrections leave the receipted composition exact: the same units,
-    same composition commits and source heads, only test files adapted (§3).
-    Anything else cannot be attributed to the earlier receipt.
+    `ameesh-work:` trailers are the structured citation. A manual merge may
+    only carry the conventional subject `composition : #N <sha>`: its leading
+    `#N` refs cite the composed lots, never the note after `(` or an em dash
+    (that is prose; #2813, #7560).
+    """
+    text = message or ""
+    cited = {int(number) for number in _TRAILER.findall(text)}
+    first = text.splitlines()[0] if text else ""
+    match = re.match(r"^composition\s*:[ \t]*(.*)$", first, re.I)
+    if match:
+        header = re.split(r"[—–(]|\s+-\s+", match.group(1), maxsplit=1)[0]
+        cited.update(int(number) for number in _LOT_REF.findall(header))
+    return cited
+
+
+def _test_only_composition_merge(repo: str, sha: str, parents: list[str],
+                                 units: set[int]) -> bool:
+    """#11567: a forward composition merge of a member's test-only correction.
+
+    The merge's diff to its first parent must touch `tests/` alone, the commit
+    must cite at least one composed lot (trailer or `composition :` header)
+    and every cited lot must already be a unit of the receipt `units`. The
+    merge prose never adds a lot: it only has to agree with the receipt.
+    """
+    message = _git(repo, "log", "-1", "--format=%B", sha)
+    if message.returncode != 0:
+        return False
+    cited = _composition_cited_lots(message.stdout or "")
+    if not cited or not cited <= units:
+        return False
+    changed = [path for path in _out(repo, "diff", "--name-only", "--no-renames",
+                                     parents[0], sha).splitlines()
+               if path.strip()]
+    return bool(changed) and all(path.startswith("tests/") for path in changed)
+
+
+def _test_only_corrections(repo: str, ancestor: str, head: str,
+                           units: set[int] | None = None) -> bool:
+    """Are all commits between an ancestor receipt and the delivered head
+    test-only corrections?
+
+    Plain commits touching only `tests/` (no merge, no composition trailer),
+    or (#11567) a forward composition merge of a member's test-only correction
+    whose diff to its first parent touches `tests/` alone and whose cited lot
+    is already a unit of the receipt. Such corrections leave the receipted
+    composition exact: the same units, same composition commits and source
+    heads, only test files adapted (§3). Anything else cannot be attributed to
+    the earlier receipt.
     """
     if not ancestor or not head or ancestor == head:
         return False
@@ -1787,8 +1831,14 @@ def _test_only_corrections(repo: str, ancestor: str, head: str) -> bool:
                if line.strip()]
     if not commits:
         return False
+    receipt_units = {int(unit) for unit in (units or ())}
     for sha in commits:
         parents = _out(repo, "rev-list", "--parents", "-n", "1", sha).split()
+        if len(parents) == 3:
+            if not _test_only_composition_merge(repo, sha, parents[1:],
+                                                receipt_units):
+                return False
+            continue
         if len(parents) != 2:
             return False
         message = _git(repo, "log", "-1", "--format=%B", sha)
@@ -1825,7 +1875,12 @@ def _inherited_receipt(repo: str, head: str,
                        ancestors: list[tuple[int, int, dict]]) -> dict | None:
     """Nearest ancestor receipt whose composition still holds at `head`."""
     for _distance, _ident, receipt in ancestors:
-        if _test_only_corrections(repo, str(receipt["head_sha"]), head):
+        units = {
+            int(unit["work_item_id"])
+            for unit in (receipt.get("payload") or {}).get("units") or ()
+            if isinstance(unit, dict) and unit.get("work_item_id") is not None
+        }
+        if _test_only_corrections(repo, str(receipt["head_sha"]), head, units):
             return receipt
     return None
 
