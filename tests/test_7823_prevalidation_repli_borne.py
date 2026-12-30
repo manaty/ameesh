@@ -40,7 +40,7 @@ class BoundedFallbackTest(unittest.TestCase):
         self.addCleanup(self.repo.cleanup)
         self.repo.write("tests/parts/toujours.txt", "test_cluster\n")
         for name in ("test_cluster", "test_l107_executor_contract",
-                     "test_l161f_plan", "test_migrations_additives",
+                     "test_l161f_contract", "test_migrations_additives",
                      "test_derive", "test_lent",
                      "test_7368_staging_migrations_preflight",
                      "test_10235_carry_renumber_declaration"):

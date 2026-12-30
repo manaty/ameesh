@@ -480,9 +480,13 @@ class RunTest(OffloadBase):
         # Sur un runner chargé, les étapes d'avant le hook (envoi de
         # l'instantané, git, démarrage du shell) peuvent dépasser 20 s sans
         # que l'échéance du job soit en cause. Le hook marque son début et sa
-        # fin : l'échéance (2 s) le tue bien avant sa fin (sleep 30), la marge
-        # couvrant la supervision et le ménage.
+        # fin : l'échéance le tue bien avant sa fin (sleep 30), la marge
+        # couvrant la supervision et le ménage. #11555 : la préparation a sa
+        # propre échéance (`max_prepare_seconds`), distincte du `--timeout`
+        # de la commande ; ici on la fixe à 2 s pour le témoin.
         deadline_s, hook_sleep_s, margin_s = 2, 30, 15
+        self.config["max_prepare_seconds"] = deadline_s
+        self.save_config()
         after = os.path.join(self.tmp, "after.log")
         started, finished = {}, {}
         for profile in ("slowdb", "slowdeps"):

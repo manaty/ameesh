@@ -3487,6 +3487,40 @@ def _label_description(name: str) -> str:
     return "issue maintained by ameesh"
 
 
+def ticket_groups(mine) -> dict:
+    """Les tickets partagés par plusieurs lots de ce dépôt (même `issue_ref`).
+
+    Un lot désigné par `issue_ref` adopte le ticket existant. Plusieurs lots
+    peuvent désigner le même ticket : il n'est alors tenu que par un seul
+    représentant, pour que l'état et les étiquettes ne divergent pas au fil
+    des lots, et il ne se ferme que lorsque tous ses lots sont terminés. Le
+    représentant est le lot ouvert le plus récent s'il en reste un, sinon le
+    lot le plus récent. Les lots pinnés sur une révision Process gardent leur
+    projection par lot.
+    """
+    by_number: dict = {}
+    for item, issue in mine:
+        if issue is None:
+            continue
+        by_number.setdefault(int(issue["number"]), []).append(item)
+    groups: dict = {}
+    for number, items in by_number.items():
+        if len(items) < 2 or any(projection_mod.pinned(i) for i in items):
+            continue
+        active = [i for i in items
+                  if i.get("state") not in work_mod.MERGED_STATES
+                  and i.get("state") != lifecycle.CLOSED]
+        if active:
+            rep = max(active, key=lambda i: int(i["id"]))
+            delivered = False
+        else:
+            rep = max(items, key=lambda i: int(i["id"]))
+            delivered = all(i.get("state") in work_mod.MERGED_STATES for i in items)
+        groups[number] = {"items": items, "rep": int(rep["id"]), "rep_item": rep,
+                          "open": bool(active), "delivered": delivered}
+    return groups
+
+
 def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
                  settings: Settings | None = None, mappings: Iterable = (),
                  feed: list | None = None,
@@ -3563,6 +3597,7 @@ def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
                                              "kept": int(issue["number"])})
         mine.append((item, issue))
     numbers = {int(item["id"]): int(issue["number"]) for item, issue in mine if issue}
+    groups = ticket_groups(mine)
 
     def issue_of(lot_id: int) -> int | None:
         if lot_id in numbers:
@@ -3596,6 +3631,17 @@ def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
     stage_closings: dict = {}
     for item, issue in mine:
         lot_id = int(item["id"])
+        number = int(issue["number"]) if issue else None
+        group = groups.get(number) if number is not None else None
+        if group is not None and group["rep"] != lot_id:
+            # Ticket partagé : seul le représentant le tient (état, étiquettes,
+            # commentaire de livraison) ; les autres lots ne le touchent pas.
+            report["issues"].append({
+                "work_item": lot_id, "number": number, "title": None,
+                "state": "open" if group["open"] else "closed",
+                "labels": lot_labels(group["rep_item"]),
+                "action": "unchanged", "changes": [], "shared_with": group["rep"]})
+            continue
         mapping = projection_mod.mapping_for(mappings, item)
         view = lot_view(item, public=public, guard=guard, project=project, repo=repo,
                         issue_of=issue_of, mapping=mapping)
@@ -3698,6 +3744,18 @@ def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
         # lot_view. Check the actual outgoing text before spending write credit.
         problems = sorted({problem for field in ("title", "body") if field in payload
                            for problem in guard.problems(payload[field], public=public)})
+        if (problems and issue.get("_recorded") is None and "body" in payload
+                and "body" not in write and PRIVATE_UNVERIFIED not in problems):
+            # Ticket externe repris par son issue_ref : son texte ne passe pas
+            # la garde (terme exclu, etc.). On ne réécrit jamais ce corps et on
+            # n'y ajoute pas le marqueur ; étiquettes et état suivent seuls,
+            # sans refuser le lot.
+            payload = {key: value for key, value in payload.items() if key != "body"}
+            if not payload:
+                refusals.clear(lot_id, "issue-text")
+                continue
+            problems = sorted({problem for field in ("title", "body") if field in payload
+                               for problem in guard.problems(payload[field], public=public)})
         if problems:
             entry["action"] = "deferred" if PRIVATE_UNVERIFIED in problems else "refused"
             refused_lots.add(lot_id)
@@ -3716,6 +3774,7 @@ def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
                       "labels": view.labels if "labels" in write else []})
     needed = sorted({lab for plan in plans for lab in plan["labels"]})
     halted = False
+    cap_halted = False
     if needed:
         existing = gh_repo.labels()
         for name in needed:
@@ -3749,6 +3808,7 @@ def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
             except ContentLimitReached:
                 _defer_plans(plans[index:])
                 halted = True
+                cap_halted = True
                 break
             except GithubRateLimited as exc:
                 _note_write_limit(report, plan["entry"], exc)
@@ -3818,9 +3878,11 @@ def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
                 report["errors"].append({"work_item": dup["work_item"],
                                          "number": dup["number"], "action": "duplicate",
                                          "detail": _one_line(exc)})
-    if not halted:
+    if not halted or cap_halted:
         # #8357 : une limite atteinte arrête le PASSAGE ; les commentaires
         # restants repartiront au passage suivant, jamais dans la même fenêtre.
+        # Un plafond propre au passage (cap_halted) laisse encore mémoriser le
+        # rattrapage des tickets déjà fermés par les PATCH exécutés.
         from ... import github_stage_comments
         github_stage_comments.project(db, st, gh_repo, report, mine, guard=guard,
                                       refused=refused_lots, project=project,

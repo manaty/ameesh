@@ -186,6 +186,7 @@
         "tests/test_contract_plan.py",
         "tests/test_contract_registry_ameesh.py",
         "tests/test_contract_selection.py",
+        "tests/test_l161f_contract.py",
         "tests/test_l161f_plan.py"
       ],
       "operations": [
@@ -242,7 +243,7 @@
         "test_l102_cli_vocab",
         "test_l107_executor_contract",
         "test_l161c_failures_realtime",
-        "test_l161f_plan",
+        "test_l161f_contract",
         "test_l31_orphans",
         "test_l50_group_orphan_work_items",
         "test_l72_panne_de_base",
