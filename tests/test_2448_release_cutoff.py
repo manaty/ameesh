@@ -1448,6 +1448,22 @@ sleep 30
 """
 
 
+class StopOnceUnitStarted(StagedStop):
+    """#11535: stops on the first check after the fake unit is recorded.
+
+    Stopping on a wall-clock delay raced the fake staging under CI load: no
+    unit was started yet, the worktree was dropped, and the test proved
+    nothing about a live unit.
+    """
+
+    state = None
+
+    def check(self, now=None):
+        if not Path(str(self.state) + ".pids").exists() or not self.state.read_text():
+            return None
+        return self.reason
+
+
 @unittest.skipUnless(platform.is_linux(), "unités systemd et état /proc : Linux")
 class StagingTimeoutUnitsTest(unittest.TestCase):
     """#3049: a timed-out staging never drops the worktree under a live unit."""
@@ -1495,7 +1511,9 @@ class StagingTimeoutUnitsTest(unittest.TestCase):
                                return_value=(str(self.root), str(self.worktree))), \
              mock.patch.object(release_cutoff, "_drop_worktree",
                                side_effect=lambda *a: at_drop.append(self.live())), \
-             mock.patch.object(release_cutoff.staging_watch, "Monitor", StagedStop):
+             mock.patch.object(StopOnceUnitStarted, "state", self.state), \
+             mock.patch.object(release_cutoff.staging_watch, "Monitor",
+                               StopOnceUnitStarted):
             with self.assertRaises(release_cutoff.TransientReleaseError) as caught:
                 release_cutoff.run_staging(project, "a" * 40, [],
                                            state_dir=str(self.root), timeout_s=0.5)
@@ -1510,7 +1528,7 @@ class StagingTimeoutUnitsTest(unittest.TestCase):
         """pids of the fake units still alive"""
         pids = Path(str(self.state) + ".pids")
         alive = []
-        for pid in pids.read_text().split():
+        for pid in (pids.read_text().split() if pids.exists() else ()):
             try:
                 stat = Path("/proc/%s/stat" % pid).read_text()
             except OSError:
