@@ -316,6 +316,50 @@ class _BorneModule:
         # hors d'une zone gardée : l'étape suivante voit `expire` et saute
 
 
+class _GardeUmask:
+    """#11478 : l'umask du lanceur, rétabli entre deux modules.
+
+    Un module (ou ce qu'il importe : `patroni.config` pose 077) qui change
+    l'umask du processus le laissait aux modules suivants de la part
+    (test_653 rouge le 29/12). La garde relit l'umask après l'import de la
+    part, puis après le tearDownModule de chaque module, avant le
+    setUpModule du suivant ; tout écart est rétabli et le témoin, une ligne
+    sur la sortie d'erreur, nomme le module qui l'a laissé."""
+
+    def __init__(self):
+        self.base = os.umask(0o022)
+        os.umask(self.base)
+        self.temoins: list[tuple[str, int]] = []
+        self._origine = None
+
+    def retablir(self, laisse_par: str) -> None:
+        courant = os.umask(self.base)
+        if courant == self.base:
+            return
+        self.temoins.append((laisse_par, courant))
+        print(f"#11478 : umask {courant:04o} laissé par {laisse_par}, "
+              f"rétabli à {self.base:04o}", file=sys.stderr, flush=True)
+
+    def installer(self) -> None:
+        garde = self
+        origine = self._origine = unittest.suite.TestSuite._handleModuleTearDown
+
+        def _handleModuleTearDown(suite, result):
+            precedent = suite._get_previous_module(result)
+            try:
+                origine(suite, result)
+            finally:
+                if precedent is not None:
+                    garde.retablir(precedent.removeprefix("tests."))
+        _handleModuleTearDown.origine_11478 = origine
+        unittest.suite.TestSuite._handleModuleTearDown = _handleModuleTearDown
+
+    def retirer(self) -> None:
+        if self._origine is not None:
+            unittest.suite.TestSuite._handleModuleTearDown = self._origine
+            self._origine = None
+
+
 def _artefact_de_coupure(exc: BaseException | None) -> bool:
     """#8533 : `exc` vient-elle de l'alarme (elle-même, ou dans sa chaîne) ?"""
     vus = set()
@@ -1779,6 +1823,7 @@ def run(args) -> int:
     os.chdir(REPO)
     measure = _Measure(args.measure) if args.measure else None
     prepare_python_path()
+    garde_umask = _GardeUmask()
     # #8533 : la part par module, hors mesure (la borne par test y règne)
     borne_module = _BorneModule(args.module_timeout) \
         if getattr(args, "module_timeout", None) and measure is None \
@@ -1788,6 +1833,7 @@ def run(args) -> int:
         suite = _load_borne(part, tests_du_plan, borne_module)
     else:
         suite = _load(part, measure, tests_du_plan)
+    garde_umask.retablir("l'import de la part")
     impactes = None if entree is None else tuple(
         m for m in part if classes.get(m, ("P3", ""))[0] in ("P0", "P1"))
     borne = args.test_timeout if measure is not None and hasattr(signal, "SIGALRM") else None
@@ -1795,9 +1841,11 @@ def run(args) -> int:
     runner = unittest.TextTestRunner(verbosity=2, resultclass=resultat_cls)
     ancien_gestionnaire = armer_borne(borne) if borne else None
     debut, resultat = time.monotonic(), None
+    garde_umask.installer()
     try:
         resultat = runner.run(suite)
     finally:
+        garde_umask.retirer()
         if borne:
             signal.setitimer(signal.ITIMER_REAL, 0)
             if ancien_gestionnaire is not None:
