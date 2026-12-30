@@ -86,6 +86,7 @@ _grep_cache.ENABLED = False
 # publication vit sous l'état de l'utilisateur ; la suite le garde en mémoire.
 from ameesh import github_publication as _github_publication  # noqa: E402
 _github_publication.DISK_CACHE = False
+_github_publication.INCONCLUSIVE_DELAY_S = 0.0
 
 # #5804 : le banc garde le HOME du poste (L142), pas son état d'exploitation.
 # Une attestation de fixture matérialisée dans

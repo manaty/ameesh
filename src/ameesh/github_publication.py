@@ -25,6 +25,11 @@ Une cible de visibilité inconnue est traitée comme publique ; la cible est lue
 d'abord, hors borne et sans se fier à un « inconnu » en cache (#10971). Le refus est
 bruyant : il nomme la référence fautive, ne publie rien et ne tronque jamais le
 texte en silence.
+
+#11484 : un index que GitHub n'a pas rendu en entier (quota, panne, budget) n'est
+pas un contenu privé : la garde relit une fois (`INCONCLUSIVE_RETRIES`), puis rend
+un refus « non concluant » (`Inconclusive`, code 75 du `gh` des tours) qui nomme
+chaque élément non lu et sa cause ; rien n'est publié.
 """
 from __future__ import annotations
 
@@ -54,6 +59,13 @@ TITLES_TTL = 3600.0
 #: refuse la publication publique au lieu de la laisser passer
 MAX_LOOKUPS = 8
 REFRESH_BUDGET_S = 120.0
+#: #11484 : relectures d'un index incomplet avant le refus non concluant, et
+#: l'attente entre deux (la suite la met à zéro)
+INCONCLUSIVE_RETRIES = 1
+INCONCLUSIVE_DELAY_S = 5.0
+#: le code de sortie du `gh` des tours pour un refus non concluant (EX_TEMPFAIL,
+#: comme la réserve de quota) : à relancer, pas à reformuler
+INCONCLUSIVE_EXIT = 75
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$")
 #: `owner/repo`, `owner/repo#12`, les URL github.com, les URL d'API
@@ -72,6 +84,11 @@ _API_TICKET_PARTS = frozenset(("issues", "pulls", "comments", "commits", "releas
 
 #: un drapeau de module, pas une variable : la suite le coupe (tests/__init__)
 DISK_CACHE = True
+
+
+class Inconclusive(str):
+    """#11484 : un refus faute de lecture GitHub, pas faute de contenu privé."""
+    inconclusive = True
 
 
 def _norm_repo(owner: str, name: str) -> str:
@@ -442,6 +459,10 @@ class Index:
         #: ce qui n'a pas pu être vérifié en entier (titres, visibilité, canon) :
         #: un doute refuse la cible publique (`refusal`)
         self.incomplete: list[str] = []
+        #: #11484 : la cause de chaque doute (`incomplete`), quand elle est connue
+        self.causes: dict[str, str] = {}
+        #: la dernière lecture ratée de `_api` (première ligne de l'erreur)
+        self.last_error = ""
         self._titles = None
         #: #10259 : les titres privés normalisés, une fois par liste lue
         self._title_keys = None
@@ -452,10 +473,13 @@ class Index:
         for doubt in doubts:
             self._doubt(doubt)
 
-    def _doubt(self, label):
+    def _doubt(self, label, cause=None):
         if label not in self.incomplete:
             self.incomplete.append(label)
-            self.warnings.append("%s: not checked" % label)
+            if cause:
+                self.causes[label] = cause
+            self.warnings.append("%s: not checked%s" % (label, " (%s)" % cause
+                                                         if cause else ""))
 
     # cache disque (0600 : il contient des titres privés)
     def _path(self):
@@ -493,12 +517,18 @@ class Index:
     def _api(self, argv, *, budget=True):
         if budget and time.monotonic() - self._started > REFRESH_BUDGET_S:
             self._out_of_budget = True
+            self.last_error = "refresh budget spent"
             return None
         try:
-            code, out, _err = self.read(argv)
-        except Exception:  # noqa: BLE001 - une lecture impossible est un doute
+            code, out, err = self.read(argv)
+        except Exception as exc:  # noqa: BLE001 - une lecture impossible est un doute
+            self.last_error = "read error: %s" % exc.__class__.__name__
             return None
-        return out if code == 0 else None
+        if code != 0:
+            first = ((err or "").strip().splitlines() or [""])[0][:120]
+            self.last_error = "gh exit %s%s" % (code, ": " + first if first else "")
+            return None
+        return out
 
     def _declared(self, repo):
         owner = repo.split("/", 1)[0]
@@ -554,10 +584,11 @@ class Index:
         hit = cache.get(key)
         if isinstance(hit, dict) and self.now < float(hit.get("until", 0)):
             return [tuple(t) for t in hit.get("titles") or []]
+        self.last_error = ""
         rows = fetch()
         if rows is None:
             # un doute ne publie pas : la cible publique est refusée (`refusal`)
-            self._doubt("titles of %s" % label)
+            self._doubt("titles of %s" % label, self.last_error or "unexpected answer")
             return [tuple(t) for t in (hit or {}).get("titles") or []] \
                 if isinstance(hit, dict) else []
         cache[key] = {"until": self.now + TITLES_TTL, "titles": rows}
@@ -600,7 +631,7 @@ class Index:
         if since:
             stamp = datetime.fromtimestamp(max(0, float(since) - 60), timezone.utc)
             path += "&since=" + stamp.strftime("%Y-%m-%dT%H:%M:%SZ")
-        complete = False
+        complete, cause = False, "unexpected answer"
         try:
             if self._issue_reader is None:
                 from . import plan_github
@@ -610,11 +641,16 @@ class Index:
             known = set(rows)
             for page in range(1, 1001):
                 if time.monotonic() - self._started > REFRESH_BUDGET_S:
+                    cause = "refresh budget spent at page %d" % page
                     break
                 chunk = self._issue_reader.get(
                     "%s&per_page=100&page=%d" % (path, page), ttl=0)
                 meta = self._issue_reader.last_read
-                if (meta is not None and meta.stale) or not isinstance(chunk, list):
+                if meta is not None and meta.stale:
+                    cause = "GitHub quota: stale answer at page %d" % page
+                    break
+                if not isinstance(chunk, list):
+                    cause = "unexpected answer at page %d" % page
                     break
                 for item in chunk:
                     row = (repo, int(item["number"]), str(item["title"]))
@@ -624,14 +660,14 @@ class Index:
                 if len(chunk) < 100:
                     complete = True
                     break
-        except Exception:  # noqa: BLE001 - une lecture impossible est un doute
-            pass
+        except Exception as exc:  # noqa: BLE001 - une lecture impossible est un doute
+            cause = "read error: %s" % exc.__class__.__name__
         # Une lecture partielle est conservée mais ne permet pas de publier.
         cache[repo] = {"until": self.now + TITLES_TTL if complete else 0,
                        "titles": rows, "since": self.now if complete else since}
         self._save()
         if not complete:
-            self._doubt("titles of %s" % repo)
+            self._doubt("titles of %s" % repo, cause)
         return rows
 
     def owner_repos(self, owner):
@@ -667,6 +703,7 @@ class Index:
                 before = len(self.incomplete)
                 titles = self.titles(repo)
                 if len(self.incomplete) != before:
+                    self.last_error = "titles of %s not read" % repo
                     return None
                 rows.extend(titles)
             return rows
@@ -744,26 +781,34 @@ class Index:
 def refusal(argv, stdin=None, *, env=None, read=None, index=None, cwd=None, issue_gh=None):
     """Le message de refus d'une commande `gh`, ou None si elle peut partir.
 
-    Une cible de visibilité inconnue est publique (#9865)."""
+    Une cible de visibilité inconnue est publique (#9865). Un index incomplet
+    est relu `INCONCLUSIVE_RETRIES` fois (garde construite ici seulement), puis
+    rend un `Inconclusive` qui nomme chaque élément non lu et sa cause (#11484)."""
     pub = publication(argv, stdin)
     if pub is None or not (pub.texts or pub.unchecked):
         return None
+    own = index is None
     index = index or Index(env=env, read=read, issue_gh=issue_gh)
     target = pub.repo or _cwd_repo(cwd)
     # #10971 : la cible d'abord, hors borne : une cible privée publie sans
     # attendre l'index des titres (qui pouvait épuiser le budget de la lecture)
     if target and index.visibility(target, bounded=False) == "private":
         return None
-    found = []
-    for text in pub.texts:
-        for ref in index.findings(text, target=target):
-            if ref not in found:
-                found.append(ref)
+    found = _scan(index, pub, target)
+    attempts = 0
+    while own and not found and index.incomplete and not pub.unchecked \
+            and attempts < INCONCLUSIVE_RETRIES:
+        # #11484 : une lecture GitHub ratée n'est pas un contenu privé : une
+        # relecture bornée, sur un index neuf (la lecture partielle est gardée)
+        attempts += 1
+        for warning in index.warnings:
+            _warn("%s (retry %d/%d)" % (warning, attempts, INCONCLUSIVE_RETRIES))
+        if INCONCLUSIVE_DELAY_S > 0:
+            time.sleep(INCONCLUSIVE_DELAY_S)
+        index = Index(env=env, read=read, issue_gh=issue_gh)
+        found = _scan(index, pub, target)
     for warning in index.warnings:
-        try:  # stderr peut être fermé
-            sys.stderr.write("ameesh #9865: publication guard: %s\n" % warning)
-        except Exception:  # noqa: BLE001
-            pass
+        _warn(warning)
     # inconnue = publique
     if not found and not index.incomplete and not pub.unchecked:
         return None
@@ -781,11 +826,32 @@ def refusal(argv, stdin=None, *, env=None, read=None, index=None, cwd=None, issu
                 "could not be checked for private content. Nothing was published. Pass "
                 "the text with --title and --body or --body-file instead."
                 % (where, ", ".join(pub.unchecked)))
-    return ("ameesh #9865: publication refused on %s (public or unknown visibility): "
-            "%s could not be checked in full, so the text could not be checked for "
-            "private content. Nothing was published. Retry once GitHub answers, or put "
-            "the details in the internal lot note (`ameesh work note <lot> -`)."
-            % (where, ", ".join(index.incomplete)))
+    unread = ["%s (%s)" % (label, index.causes[label]) if label in index.causes
+              else label for label in index.incomplete]
+    return Inconclusive(
+        "ameesh #9865: publication inconclusive on %s (public or unknown visibility): "
+        "%s could not be checked in full%s, so the text could not be checked for "
+        "private content; no private content was found in what was read. Nothing was "
+        "published. Retry once GitHub answers (exit %d), or put the details in the "
+        "internal lot note (`ameesh work note <lot> -`)."
+        % (where, ", ".join(unread),
+           " after %d retry" % attempts if attempts else "", INCONCLUSIVE_EXIT))
+
+
+def _scan(index, pub, target):
+    found = []
+    for text in pub.texts:
+        for ref in index.findings(text, target=target):
+            if ref not in found:
+                found.append(ref)
+    return found
+
+
+def _warn(warning):
+    try:  # stderr peut être fermé
+        sys.stderr.write("ameesh #9865: publication guard: %s\n" % warning)
+    except Exception:  # noqa: BLE001
+        pass
 
 def _cwd_repo(cwd):
     try:
