@@ -26,10 +26,18 @@ import unittest
 from ameesh import platform
 from pathlib import Path
 
+from .support import scaled
+
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = ROOT / 'deploy/mise-a-jour'
 SCRIPT = DEPLOY / 'vm.sh'
 BAIL = DEPLOY / 'bail.sh'
+# #11495 : borne haute d'un `vm.sh agents …`. Un appel coûte ~13 s sur un poste
+# au repos (une cinquantaine de ssh factices, chacun un python) ; la CI de
+# paquet du 29/12 l'a vu dépasser 300 s sous charge (module de 414 à 1330 s
+# selon la part, `scaled` = 1 sous psycopg). Une borne haute ne coûte rien au
+# vert ; un vrai blocage reste rouge, avec la sortie partielle du script.
+BORNE_VM = 600
 
 SSH = r'''#!/usr/bin/env python3
 import os, re, subprocess, sys
@@ -609,9 +617,16 @@ class VmAgentsHarness(unittest.TestCase):
         # Le script est celui du poste de travail : son dépôt (DEPOT, déduit de
         # son chemin) est le dépôt d'origine du harnais, donc les SHA visés y
         # sont résolubles sans dépendre du checkout.
-        return subprocess.run(['bash', str(self.origin / 'deploy/mise-a-jour/vm.sh'),
-                               'agents', action, *args],
-                              env=self.env, capture_output=True, text=True, timeout=300)
+        try:
+            return subprocess.run(['bash', str(self.origin / 'deploy/mise-a-jour/vm.sh'),
+                                   'agents', action, *args], env=self.env,
+                                  capture_output=True, text=True, timeout=scaled(BORNE_VM))
+        except subprocess.TimeoutExpired as exc:
+            # la sortie capturée est en octets, quel que soit text=True
+            sortie = (exc.stdout or b'').decode(errors='replace')[-3000:]
+            erreur = (exc.stderr or b'').decode(errors='replace')[-3000:]
+            self.fail('vm.sh agents %s bloqué au-delà de %.0f s\n--- stdout\n%s\n--- stderr\n%s'
+                      % (action, exc.timeout, sortie, erreur))
 
     def pip_calls(self):
         log = self.state / 'pip.log'
