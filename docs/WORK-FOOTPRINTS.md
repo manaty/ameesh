@@ -314,8 +314,8 @@ prerequisite does not hold either.
   and the replayed tree is the sub-lot's own reviewed tree (the target
   brings nothing but the base). Only its PR base (`gh pr edit --base`) and
   `branch_target` move; head, freeze and reviews stay. Otherwise (conflict,
-  other tree such as an independent commit in the target, squashed base, no
-  clone, PR not editable) its agent is woken with the `git rebase --onto`
+  other tree such as an independent commit in the target, branch moved after
+  the sub-lot's freeze, squashed base, no clone, PR not editable) its agent is woken with the `git rebase --onto`
   and retarget commands. A sub-lot that
   holds migration reservations also keeps the #7535 pilot alert.
 

@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import re
 
-from . import feature_chain, mail, plan_git, storage, work
+from . import feature_chain, freeze_gate, mail, plan_git, storage, work
 
 #: commits propres d'un sous-lot rejoués au plus pour la preuve (borne de coût)
 MAX_COMMITS = 50
@@ -191,6 +191,12 @@ def _retarget(db, base: dict, row: dict, target: str, repo: str) -> tuple[bool, 
     tip, head, error = _fetch(repo, ident, target, branch)
     if error or not tip or not head:
         return False, error or "target or branch unreadable", ""
+    # Les avis ne se gardent que sur l'arbre gelé : une branche avancée
+    # après son gel porte un contenu non relu, son agent la replace.
+    frozen = freeze_gate.frozen_head(db, ident)
+    if frozen and not head.lower().startswith(frozen):
+        return False, ("the branch head %s is not the sub-lot's frozen head %s"
+                       " (moved after its freeze)" % (head[:12], frozen[:12])), ""
     result = proof(repo, tip=tip, head=head,
                    bases=feature_chain.previous_heads(db, int(base["id"]), ""))
     if not result["ok"]:
@@ -202,8 +208,9 @@ def _retarget(db, base: dict, row: dict, target: str, repo: str) -> tuple[bool, 
             return False, ("gh pr edit failed: %s" % (proc.stderr or proc.stdout
                                                       or "").strip()[:200]), result["base"]
     note = ("#11419: base lot #%d merged; %s, retargeted to %s without a pilot gesture"
-            " (head %s unchanged, freeze and reviews kept)%s"
+            " (head %s unchanged, %s)%s"
             % (int(base["id"]), result["why"], target, head[:12],
+               "freeze and reviews kept" if frozen else "not frozen yet",
                "; PR %s base moved" % row["pr_ref"] if pr else "; no PR recorded"))
     # La branche ne change pas : seule la cible bouge (la garde de
     # `work.set_branch` protège l'association branche-gel, intacte ici).

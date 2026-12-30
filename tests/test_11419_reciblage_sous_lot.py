@@ -131,6 +131,36 @@ class ReciblageTest(_Chaine):
         self.assertIn("differs from the sub-lot's reviewed tree", body)
         self.assertIn("git rebase --onto origin/main", body)
 
+    def freeze(self, lot, sha):
+        from ameesh import storage
+        storage.of(self.db).work.add_milestone(int(lot["id"]), "frozen", sha=sha,
+                                              actor="test", verdict=None, note="")
+
+    def test_reciblage_garde_le_gel(self):
+        self.chained("nexlink")
+        base, suite = self.chain()
+        self.freeze(suite, git(self.repo, "rev-parse", "lot/b"))
+        self.land()
+        self.deliver(base)
+        self.assertEqual(work.get(self.db, suite["id"])["branch_target"], "main")
+        self.assertTrue(any("freeze and reviews kept" in e["note"]
+                            for e in work.events(self.db, suite["id"])))
+
+    def test_branche_avancee_apres_gel_reveille_l_agent(self):
+        # contenu non relu : ni reciblage ni avis conservés
+        self.chained("nexlink")
+        base, suite = self.chain()
+        self.freeze(suite, git(self.repo, "rev-parse", "lot/b"))
+        git(self.repo, "switch", "-q", "lot/b")
+        self.commit("d.txt", "non relu\n", "après gel")
+        git(self.repo, "push", "-q", "origin", "lot/b")
+        self.land()
+        self.deliver(base)
+        self.assertEqual(work.get(self.db, suite["id"])["branch_target"], "lot/a")
+        self.assertEqual(self.gh_calls, [])
+        [body] = self.mails("claude1")
+        self.assertIn("is not the sub-lot's frozen head", body)
+
     def test_conflit_reveille_l_agent(self):
         self.chained("nexlink")
         base, suite = self.chain()
