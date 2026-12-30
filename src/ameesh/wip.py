@@ -99,10 +99,12 @@ def sweep(cfg, db: Db, *, dry_run: bool = False, limit: int = DEFAULT_MAX_RETURN
 
     Chaque retour est REVALIDÉ sous le verrou de l'agent (`unassign_surplus`) :
     état `build`, assigné inchangé, aucune exception pilote, et l'agent dépasse
-    encore le plafond en lots sans exception. Un lot qui a bougé, une exception
-    posée entre la lecture et l'écriture ou un agent redescendu au plafond par
-    un balayage concurrent ne rendent donc rien ; un lot déjà rendu (ou repris
-    entre-temps) ne compte pas.
+    encore le plafond en unités sans exception — sous `chained_sublots`, seuls
+    les lots dont le retrait retire une unité sont rendables, en `dry_run`
+    comme en `apply`. Un lot qui a bougé, une exception posée entre la lecture
+    et l'écriture ou un agent redescendu au plafond par un balayage concurrent
+    ne rendent donc rien ; un lot déjà rendu (ou repris entre-temps) ne compte
+    pas.
 
     Le plafond vient du canon compilé (`work.build_limit`) ; sans document
     lisible, `mechanics.MechanicsError` remonte avant toute lecture ou
@@ -112,7 +114,22 @@ def sweep(cfg, db: Db, *, dry_run: bool = False, limit: int = DEFAULT_MAX_RETURN
     out: list = []
     if limit is not None and int(limit) <= 0:
         return out
+    from . import feature_chain
+
     cap = work.build_limit(cfg)
+    # #11503 : sous `chained_sublots`, le plafond se compte en unités (les
+    # sous-lots d'une fonctionnalité pour un), comme à la prise (#11418)
+    chain_kw = feature_chain.kwargs(cfg)
+    chain = feature_chain.of_apps(chain_kw.get("chain_apps"))
+
+    def units(ids) -> int:
+        """Les unités §4 parmi les lots `ids` (même SQL que la revalidation)."""
+        if not ids:
+            return 0
+        rows = db.query("SELECT " + feature_chain.units_sql(
+            feature_chain.ids_sql(ids), chain) + "::int AS n")
+        return int(rows[0]["n"]) if rows else 0
+
     st = storage.of(db)
     builds: dict = {}
     for row in st.operations.build_lots_activity(None):
@@ -127,12 +144,26 @@ def sweep(cfg, db: Db, *, dry_run: bool = False, limit: int = DEFAULT_MAX_RETURN
         excepted = set(st.work.wip_exceptions([int(l["id"]) for l in lots],
                                               work.WIP_EXCEPTION_MARK, work.ASSIGN_NOTES))
         free = [l for l in lots if int(l["id"]) not in excepted]
-        excess = len(free) - cap
-        if excess <= 0:
+        if len(free) <= cap:
             continue
         free.sort(key=lambda l: (_activity(l), int(l["id"])))
+        if chain is None:
+            excess = len(free) - cap
+            candidates = free
+        else:
+            ids = [int(l["id"]) for l in free]
+            total = units(ids)
+            if total <= cap:
+                continue                # les sous-lots d'une unité ne dépassent pas
+            excess = total - cap
+            # #11503 : seuls les lots dont le retrait retire une unité sont
+            # rendables ; le dry-run partage cette sélection par unités avec la
+            # revalidation (`unassign_surplus`), sans mutation
+            candidates = [
+                row for row in free
+                if units([i for i in ids if i != int(row["id"])]) < total]
         rendus = 0
-        for row in free:
+        for row in candidates:
             if limit is not None and len(out) >= int(limit):
                 break
             if rendus >= excess:        # le surplus lu est rendu pour ce passage
@@ -151,10 +182,8 @@ def sweep(cfg, db: Db, *, dry_run: bool = False, limit: int = DEFAULT_MAX_RETURN
                                             marker=work.WIP_EXCEPTION_MARK,
                                             prefixes=work.ASSIGN_NOTES,
                                             max_build=cap,
-                                            note=note, actor=actor)
+                                            note=note, actor=actor, **chain_kw)
             if done is None:            # lot bougé, exception, ou plus de surplus
-                if st.work.count_builds(agent) <= cap:
-                    break               # l'agent est redescendu au plafond
                 continue
             rendus += 1
             message_id = mail.send(

@@ -2152,6 +2152,65 @@ def _manual_seats(manual: Sequence[str], listing: Sequence[Mapping],
     return seats
 
 
+def _completion_seats(inputs: Inputs, rows: Sequence[Mapping],
+                      excluded: Iterable = ()) -> list:
+    """#11521 : les sièges qui couvrent déjà un avis lors d'une complétion.
+
+    La même règle que la sélection (`rd.select`) : par delta d'auteur quand
+    la tête porte sa lecture (#7745, #10671), sinon la règle historique
+    (`rd.manual_seats`). Sans cela, un auteur à familles agrégées (claude et
+    deepseek) faisait écarter un siège deepseek pourtant éligible sur une
+    tête d'un seul delta claude : la complétion le remplaçait par un autre
+    relecteur et laissait sa demande sans siège.
+    """
+    deltas = _input_deltas(inputs)
+    if deltas is None:
+        return rd.manual_seats(rows, authors=inputs.authors,
+                               fixers=inputs.correctors,
+                               families=inputs.policy.families,
+                               excluded_families=excluded)
+    if rd.unknown_families(inputs.authors):
+        return []
+    # seule une famille qui a écrit **tous** les deltas ne couvre rien ; les
+    # noms des auteurs et des correcteurs restent exclus partout (#2888)
+    common = set(deltas[0]) if deltas else set()
+    for delta in deltas[1:]:
+        common &= set(delta)
+    names = rd.names_of(inputs.authors) | rd.names_of(inputs.correctors)
+    declared = {str(value or "").strip().lower()
+                for value in inputs.policy.families or () if str(value or "").strip()}
+    covered = common | {str(value or "").strip().lower()
+                        for value in excluded or () if str(value or "").strip()}
+    seats: list = []
+    seen: set = set()
+    for row in rows or ():
+        row = dict(row or {})
+        name = str(row.get("name") or "").strip()
+        family = str(row.get("family") or "").strip().lower()
+        if (not name or name in seen or name in names
+                or family in rd.PLACEHOLDER_FAMILIES
+                or family not in declared or family in covered):
+            continue
+        seen.add(name)
+        covered.add(family)
+        seats.append({"name": name, "family": family})
+    return seats
+
+
+def _completion_covers(inputs: Inputs, seats: Sequence[Mapping]) -> bool:
+    """#11521 : la couverture des sièges gardés, jugée comme `_manual_covers`."""
+    required = int(inputs.policy.required)
+    deltas = _input_deltas(inputs)
+    if deltas is None:
+        return len(seats) >= required
+    from . import review_deltas
+    return review_deltas.covered(
+        deltas, [seat["family"] for seat in seats], required,
+        policy_families=inputs.policy.families,
+        carried_families=(() if exit_applies(inputs)
+                          else getattr(inputs, "global_families", ()) or ()))
+
+
 def _manual_covers(inputs: Inputs) -> bool:
     """Whether the manual reviewers alone prove every required opinion (#2627).
 
@@ -5496,16 +5555,17 @@ def _designate_impl(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
             removed = mark_names - live_names
             if inputs.policy.production_floor and _waiver(item):
                 removed = set()
-            seats = rd.manual_seats(
-                list(inputs.manual_seats) + live_seats,
-                authors=inputs.authors, fixers=inputs.correctors,
-                families=inputs.policy.families,
-                excluded_families=excluded_now)
+            # #11521 : la règle de la sélection (par delta si la tête la
+            # porte), jamais la règle historique seule : un siège encore
+            # éligible n'est pas remplacé.
+            seats = _completion_seats(
+                inputs, list(inputs.manual_seats) + live_seats,
+                excluded=excluded_now)
             kept = [seat for seat in seats if seat["name"] in live_names]
             retired_families = {
                 str((row or {}).get("family") or "").strip().lower()
                 for row in (completion["shape"] or {}).get("reviewers") or ()}
-            if len(seats) >= int(inputs.policy.required) \
+            if _completion_covers(inputs, seats) \
                     and not (retired_families & excluded_now):
                 # the live seats already cover the raised floor: nothing to
                 # designate, no mail, no new mark. #9939: a mark that still

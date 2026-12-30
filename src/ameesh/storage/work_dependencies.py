@@ -156,6 +156,15 @@ class WorkDependencies(abc.ABC):
         """
 
     @abc.abstractmethod
+    def chained_on_base(self, blocker_id: int, item_ids: Sequence[int], *,
+                        chain_apps: Sequence[str]) -> list[int]:
+        """#11419 : among `item_ids`, the lots that depend on `blocker_id` as
+        sub-lots of the same feature under the `chained_sublots` setting
+        (`feature_chain.same_unit_sql`: same project, set, `part_of` proof).
+        Ascending ids; empty without a setting.
+        """
+
+    @abc.abstractmethod
     def lock(self) -> None:
         """Take the schema-wide dependency-graph lock in the current transaction.
 
