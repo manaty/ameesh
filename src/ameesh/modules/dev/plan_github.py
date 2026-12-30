@@ -1658,6 +1658,57 @@ def _digest(value) -> str:
                           .encode("utf-8")).hexdigest()[:8]
 
 
+TITLE_REFUSALS = "github-title-refusals.json"
+
+
+class _TitleRefusals:
+    """#11492 : les titres refusés déjà signalés, par (dépôt, lot), d'un
+    passage `--once` à l'autre ; seule l'empreinte du titre et ses raisons
+    sont gardées, jamais le texte. Sans état d'hôte lisible, chaque refus
+    reste « premier » (le repli en mémoire du processus, `said`, suffit)."""
+
+    def __init__(self, cfg, repo: str, *, dry_run: bool):
+        state_dir = str(getattr(cfg, "state_dir", "") or "").strip()
+        self.path = os.path.join(state_dir, TITLE_REFUSALS) if state_dir else None
+        self.repo, self.dry_run = repo.casefold(), dry_run
+        self.data: dict = {}
+        self.changed = False
+        if self.path:
+            loaded = _projection_state_read(self.path)
+            entries = loaded.get("entries") if loaded.get("schema") == 1 else None
+            self.data = entries if isinstance(entries, dict) else {}
+
+    def _key(self, lot) -> str:
+        return "%s#%s" % (self.repo, int(lot))
+
+    @staticmethod
+    def _mark(row) -> str:
+        return "%s|%s" % (row["title_digest"], _digest(list(row["reasons"])))
+
+    def first(self, row: dict) -> bool:
+        key, mark = self._key(row["work_item"]), self._mark(row)
+        if self.data.get(key) == mark:
+            return False
+        self.data[key] = mark
+        self.changed = True
+        return True
+
+    def settle(self, report: dict) -> None:
+        """Oublie les lots du dépôt dont le titre passe désormais, puis écrit."""
+        refused = {self._key(r["work_item"]) for r in report["refused"]}
+        for entry in report["issues"]:
+            key = self._key(entry["work_item"])
+            if key not in refused and self.data.pop(key, None) is not None:
+                self.changed = True
+        if not (self.changed and self.path) or self.dry_run:
+            return
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            _atomic_write(self.path, {"schema": 1, "entries": self.data})
+        except OSError:
+            pass  # l'état local ne fait jamais échouer la projection
+
+
 class _ProjectionRefusals:
     """Remember only hashes of deterministic refusals, never the rejected text.
 
@@ -2992,6 +3043,32 @@ class Guard:
                 add(PRIVATE_UNVERIFIED)
         return found
 
+    def scrub(self, text: str | None) -> str | None:
+        """#11492 : le titre proposé quand seul un nom d'hôte le fait refuser.
+
+        Les noms d'hôtes connus deviennent « un hôte », une URL hors forge
+        « (lien retiré) ». Rend None si le texte nettoyé reste refusé (secret,
+        terme exclu, chemin…) : rien n'est alors proposé."""
+        text = text or ""
+        for name in sorted(self.host_names, key=len, reverse=True):
+            # le mot entier qui le porte (`atelier` dans `atelier-7`)
+            text = re.sub(r"(?i)(?<![^\W_])%s(?:[-.]?[^\W_]+)*(?![^\W_])"
+                          % re.escape(name.strip()), "un hôte", text)
+
+        def link(match):
+            url = match.group(0)
+            host = _URL_HOST_RE.match(url)
+            host = host.group(1).casefold().rstrip(".") if host else ""
+            if host and any(host == ok or host.endswith("." + ok) for ok in self.url_hosts):
+                return url
+            return "(lien retiré)"
+
+        text = re.sub(r"(?i)\b[a-z][a-z0-9+.-]*://\S+", link, text)
+        text = " ".join(text.split())
+        if not text or self.problems(text, public=True):
+            return None
+        return text
+
 
 def make_guard(settings: Settings, *, hosts: Iterable = (), forge_hosts: Iterable = (),
                private=None, target: str = "") -> Guard:
@@ -3544,7 +3621,10 @@ def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
             report["refused"].append({"work_item": lot_id, "field": "title",
                                       "reasons": view.refused,
                                       "number": int(issue["number"]) if issue else None,
-                                      "title_digest": _digest(item.get("title") or "")})
+                                      "title_digest": _digest(item.get("title") or ""),
+                                      "suggestion": (guard.scrub(view.title)
+                                                     if view.refused == ["host name"]
+                                                     else None)})
         if PRIVATE_UNVERIFIED in view.refused or any(
                 PRIVATE_UNVERIFIED in part["reasons"] for part in view.withheld):
             # #9865 : un doute de lecture n'efface rien ; l'issue garde son
@@ -4025,6 +4105,8 @@ class Projector:
         self.failures: dict = {}
         #: #8195 : {id du sujet: empreinte de la section écrite dans son épique}
         self.subjects_written: dict = {}
+        #: #11492 : la base du passage en cours, pour la note d'un refus
+        self._db = None
         #: #10259 : l'horloge du budget d'un passage (injectable par les bancs)
         self.monotonic = time.monotonic
 
@@ -4239,6 +4321,7 @@ class Projector:
                 # une écriture refusée n'est pas retentée à chaque passage
                 self.backoff[name] = now + settings.interval
                 self._save_cadence(name, backoff=self.backoff[name])
+            self._db = db
             self._journal(report)
             reports.append(report)
         if not self.dry_run and reports:
@@ -4267,6 +4350,24 @@ class Projector:
                        "GitHub subject epic %s (subject %s): %s"
                        % (row["ref"], row["subject"], row["detail"]))
 
+    def _refusal_note(self, row: dict) -> None:
+        """#11492 : le refus noté au lot, une fois par titre, avec le titre
+        nettoyé proposé quand seul un nom d'hôte le retient. Jamais fatal."""
+        text = ("titre refusé à la publication GitHub (%s, titre %s) : "
+                % (", ".join(row["reasons"]), row["title_digest"]))
+        if row.get("suggestion"):
+            text += ("titre proposé : « %s » (ameesh work set-title %d -)"
+                     % (row["suggestion"], row["work_item"]))
+        else:
+            text += "corriger le titre du lot (ameesh work set-title %d -)" % row["work_item"]
+        try:
+            work_mod.note(self._db, row["work_item"], text, actor=work_mod.SYSTEM_SENDER,
+                          once=True)
+        except Exception as exc:  # noqa: BLE001 - une note manquée ne coupe pas la passe
+            self._once(("refusal-note", row["work_item"], _one_line(exc)),
+                       "GitHub issues: work item %d, refusal note failed: %s"
+                       % (row["work_item"], _one_line(exc)))
+
     def _journal(self, report: dict) -> None:
         where = "%s (%s)" % (report["repo"], report["project"])
         counts = report["counts"]
@@ -4284,14 +4385,24 @@ class Projector:
                 self._once(("dry", line), line)
             else:
                 self.log(line)
+        refusals = _TitleRefusals(self.cfg, report["repo"], dry_run=dry)
         for row in report["refused"]:
             self.skip.add((row["work_item"], row["title_digest"]))
-            self._once(("refused", row["work_item"], row["title_digest"], tuple(row["reasons"])),
+            key = ("refused", row["work_item"], row["title_digest"], tuple(row["reasons"]))
+            if key in self.said or not refusals.first(row):
+                # #11492 : un refus déjà dit, par ce processus ou un passage
+                # `--once` précédent (#11414 : 15 fois la même ligne en 3 h)
+                self.said.add(key)
+                continue
+            self._once(key,
                        "GitHub issues %s: work item %d, %s refused (%s): %s; fix the work item "
                        "title" % (where, row["work_item"], row["field"],
                                   ", ".join(row["reasons"]),
                                   "title of #%d kept as is" % row["number"] if row["number"]
                                   else "not published"))
+            if not dry:
+                self._refusal_note(row)
+        refusals.settle(report)
         for row in report["projection_refused"]:
             self._once(("proj", report["repo"], row["work_item"], tuple(row["codes"])),
                        "GitHub issues %s: work item %d pinned on %s@%s refused (%s): %s "
