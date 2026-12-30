@@ -76,9 +76,12 @@ class RefusalNoticeTests(unittest.TestCase):
         self.slot = {}
         self.announcements = []
         self.delivery = {"bureau": True}
+        self.calls = []
 
         def announce(*args, **kwargs):
             self.announcements.append(args[3])
+            only = kwargs.get("only")
+            self.calls.append(tuple(only) if only is not None else None)
             return self.delivery
 
         for patcher in (
@@ -115,25 +118,68 @@ class RefusalNoticeTests(unittest.TestCase):
         self.refuse(100)
         self.delivery = {"bureau": False}
         self.refuse(200)
-        self.assertNotIn("notices", self.slot)
+        self.assertEqual(self.slot["notices"]["refused-preflight"],
+                         {"key": ["11bo", "inventaire incomplet"], "delivered": []})
         self.delivery = {"bureau": True}
         self.refuse(300)
         self.refuse(400)
         self.assertEqual(len(self.announcements), 3)
         self.assertEqual(self.slot["notices"]["refused-preflight"],
-                         ["11bo", "inventaire incomplet"])
+                         {"key": ["11bo", "inventaire incomplet"],
+                          "delivered": ["bureau"]})
 
-    def test_the_required_report_recipient_must_receive_the_notice(self):
+    def test_a_partial_delivery_retries_only_the_missing_recipients(self):
+        with mock.patch.object(rc, "report_recipients",
+                               return_value=["orchestrateur", "pilote"]):
+            self.delivery = {"orchestrateur": True, "pilote": False,
+                             "bureau": False}
+            self.refuse(100)
+            self.assertEqual(self.slot["notices"]["refused-preflight"]["delivered"],
+                             ["orchestrateur"])
+            self.delivery = {"pilote": True, "bureau": True}
+            self.refuse(200)
+            self.delivery = {"orchestrateur": True}
+            self.refuse(300)
+            self.refuse(400)
+        self.assertEqual(self.calls, [None, ("pilote", "bureau")])
+        self.assertEqual(len(self.announcements), 2)
+        self.assertEqual(self.slot["notices"]["refused-preflight"],
+                         {"key": ["11bo", "inventaire incomplet"],
+                          "delivered": ["orchestrateur", "pilote", "bureau"]})
+
+    def test_a_partial_delivery_keeps_a_missing_configured_recipient(self):
         self.project = dataclasses.replace(self.project, report="orchestrateur")
         self.delivery = {"orchestrateur": False, "bureau": True}
         self.refuse(100)
-        self.assertNotIn("notices", self.slot)
-        self.delivery = {"orchestrateur": True, "bureau": False}
+        self.assertEqual(self.slot["notices"]["refused-preflight"]["delivered"],
+                         ["bureau"])
+        self.delivery = {"orchestrateur": True}
         self.refuse(200)
+        self.assertEqual(self.calls[-1], ("orchestrateur",))
         self.refuse(300)
         self.assertEqual(len(self.announcements), 2)
         self.assertEqual(self.slot["notices"]["refused-preflight"],
-                         ["11bo", "inventaire incomplet"])
+                         {"key": ["11bo", "inventaire incomplet"],
+                          "delivered": ["orchestrateur", "bureau"]})
+
+
+class SendReportOnlyTests(unittest.TestCase):
+    def test_only_restricts_delivery_to_the_named_recipients(self):
+        cfg = types.SimpleNamespace(state_dir="/unused", host="test-host")
+        project = rc.ProjectRelease(
+            "nexlink", "/unused", target="develop", github="acme/nexlink",
+            model="nexlink", staging_handoff="bureau")
+        sent = []
+        with mock.patch.object(rc, "report_recipients",
+                               return_value=["orchestrateur", "pilote"]), \
+                mock.patch.object(rc.mail, "send",
+                                  side_effect=lambda db, sender, recipient, *a, **k:
+                                  (sent.append(recipient), 7)[1]), \
+                mock.patch("ameesh.fil.record"):
+            delivery = rc.send_report(cfg, object(), project, "corps", {},
+                                      also=("bureau",), only=("pilote", "bureau"))
+        self.assertEqual(sent, ["pilote", "bureau"])
+        self.assertEqual(delivery, {"pilote": True, "bureau": True})
 
 
 if __name__ == "__main__":

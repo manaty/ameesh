@@ -4606,7 +4606,8 @@ def report_recipients(cfg, db, project: ProjectRelease) -> list[str]:
 
 def send_report(cfg, db, project: ProjectRelease, body: str, payload: dict,
                 *, urgent: bool = False, info: bool = False,
-                also: tuple = (), also_info: bool = False) -> dict[str, bool]:
+                also: tuple = (), also_info: bool = False,
+                only=None) -> dict[str, bool]:
     """Mail a release report and write it in the project's own thread.
 
     #6014: the mailbox alone left a missed cutoff invisible in the project's
@@ -4627,14 +4628,20 @@ def send_report(cfg, db, project: ProjectRelease, body: str, payload: dict,
     #10957: `info` applies to the project's report recipients (report + pilot);
     # a recipient in `also` is woken (the staging handoff asks that agent a
     # gesture) unless `also_info=True` keeps that copy passive too.
+    #11488: `only`, when given, restricts delivery to the named recipients so
+    # a partially delivered notice retries the missing ones alone.
     """
     from . import fil
     payload = dict(payload or {})
     normal = report_recipients(cfg, db, project)
     also_set = {name for name in also if name}
     extra = [name for name in also_set if name not in normal]
+    targets = normal + extra
+    if only is not None:
+        allowed = {name for name in only if name}
+        targets = [name for name in targets if name in allowed]
     delivered: dict[str, bool] = {}
-    for recipient in normal + extra:
+    for recipient in targets:
         # #10957 (relecture ameesh-cx2) : le rôle actif de `also` prime sur le
         # rapport quand les deux listes se recouvrent (bureau aussi pilote ou
         # rapport configuré) ; `also_info=True` rend la copie passive à part.
