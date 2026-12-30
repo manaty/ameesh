@@ -84,8 +84,10 @@ class SloNoActionTest(unittest.TestCase):
     def test_copy_mode_names_the_woken_recipient(self):
         alert = dict(type="slo_breach", level=2, agent="dev1", lot=42)
         modes = alert_briefs.quiet_modes(alert, ["dev1", "pilot"], self.BY_NAME)
-        self.assertEqual(modes["pilot"], {"payload": {"cc": "dev1"},
-                                          "reason": "copy: dev1 wakes for this SLO"})
+        # #11490 : le gardien non relanceur lit en `info`, le relanceur nommé.
+        self.assertEqual(modes["pilot"], {
+            "payload": {"info": True, "urgent": False, "relauncher": "dev1"},
+            "reason": "info: dev1 relaunches this SLO"})
 
 
 class CiVerdictPilotTest(unittest.TestCase):

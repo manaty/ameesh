@@ -6337,6 +6337,8 @@ class Notifier:
                     continue
                 decision = quiet.get(name) or {"payload": {}, "reason": ""}
                 meta = dict(payload, reminder=name in reminders, **decision["payload"])
+                # #11490 : un gardien en copie lit qui relance et jusqu'à quand.
+                text = alert_briefs.with_relauncher(text, decision["payload"])
                 mode = mail.passive_reason({"payload": meta}) or "wake"
                 reason = decision["reason"] if mode != "wake" \
                     else alert_briefs.wake_reason(alert, name, meta)
