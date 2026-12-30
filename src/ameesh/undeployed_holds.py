@@ -54,6 +54,9 @@ assigné au pilote) en `hold: attente owner`, que le débit range dans les
 attentes externes. La retenue revient sur le lot livré, même au-delà de la
 borne, quand la décision échoit (au plus `DEFERRAL_MAX_DAYS` jours) ou quand
 la version posée régresse par rapport à celle relevée à la décision.
+#11479 : c'est la seule levée que le passage retient ; une levée libre
+(`unhold: …`) lève la retenue, que le passage suivant repose aussitôt. Chaque
+note de pose rappelle donc la forme datée (`LIFT_HINT`).
 """
 from __future__ import annotations
 
@@ -99,6 +102,11 @@ _OBSERVED = re.compile(r"\[observé (?P<observed>[^\]]+)\]")
 #: échéance) : elle rend la décision caduque jusqu'à une décision plus
 #: récente du pilote (B de docs-01 : la référence levée ne doit pas faire
 #: oublier la régression au passage suivant).
+#: #11479 : la forme de levée durable, rappelée par chaque pose mécanique ;
+#: une levée libre n'est pas retenue, le passage suivant repose la retenue.
+LIFT_HINT = (" ; une levée libre est reposée au passage suivant : pour "
+             "différer, `unhold: pose différée — %s jusqu'au AAAA-MM-JJ : "
+             "<motif>`")
 _RELEASED = re.compile(r"^unhold:\s*différé sans effet\b", re.I)
 _VERSION = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 
@@ -516,6 +524,10 @@ def assess(lots, *, report: cr.Report, bounds, registry: dc.Registry,
                                                        for pair in pairs)),
                                     " ; pose différée par %s sans effet (%s)"
                                     % (deferral.by, breach) if breach else ""))
+                # #11479 : une levée libre du pilote (`unhold: …`) est reposée
+                # au passage suivant (#11324, 1 min) ; la note dit la seule
+                # forme que le passage retient.
+                note += LIFT_HINT % name
                 plans.append(Plan(
                     int(lot.id), name, component.placement, "pose",
                     "composant hors staging non posé sur tous les hôtes requis",

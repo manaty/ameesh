@@ -84,6 +84,7 @@ jamais dans le dépôt des agents.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -94,7 +95,7 @@ CODE_REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CODE_REPO / "src"))
 
 from ameesh import (config, db, identity, merge_queue, packet_candidates,  # noqa: E402
-                    plan_git, work)
+                    mail, plan_git, work)
 
 HoldOverrideError = packet_candidates.HoldOverrideError
 
@@ -341,6 +342,37 @@ def _waiting_note_text(lot: int, cause: dict) -> str:
     return text
 
 
+#: #11479 : causes que seul l'auteur lève (regel, rebase). La note du journal
+#: ne réveille personne : #11411 est resté 8 h hors paquet, gelé sur une tête
+#: dépassée, avec cette seule note. L'assigné reçoit un courrier `event` par
+#: situation (lot, code, constat) : la clé change avec la tête citée.
+WAKE_AUTHOR_CODES = ("freeze-not-head", "conflict")
+
+
+def wake_author(conn, lot: int, cause: dict, *, actor: str = "ameesh") -> str:
+    """#11479 : réveille l'assigné d'un lot validé écarté pour une cause
+    d'auteur ; rend le destinataire, vide si rien n'est envoyé. Le courrier
+    est dédoublonné par sa clé : un tic qui retrouve le même constat ne
+    redépose rien."""
+    code = str(cause.get("code") or "").strip()
+    if code not in WAKE_AUTHOR_CODES:
+        return ""
+    item = work.get(conn, lot) or {}
+    assignee = str(item.get("assignee") or "").strip()
+    if (not assignee or assignee == (actor or "")
+            or assignee.startswith(work.HUMAN_PREFIX)):
+        return ""
+    detail = " ".join(str(cause.get("detail") or "").split())
+    key = "paquet-attente-wake:%d:%s:%s" % (
+        lot, code, hashlib.sha256(detail.encode("utf-8")).hexdigest()[:24])
+    body = ("Lot #%d validé, écarté du paquet (%s) : %s.%s"
+            % (lot, code, packet_candidates.waiting_gesture(cause, lot)
+               or "motif calculé", (" Constat : " + detail[:400]) if detail else ""))
+    mail.send(conn, work.SYSTEM_SENDER, assignee, body, kind="event",
+              work_item_id=str(lot), idempotency_key=key)
+    return assignee
+
+
 def journal_waiting_notes(conn, payload: dict, *, actor: str = "ameesh") -> list[dict]:
     """#7989 : une note par (lot validé, cause) au premier paquet qui l'écarte.
 
@@ -361,6 +393,14 @@ def journal_waiting_notes(conn, payload: dict, *, actor: str = "ameesh") -> list
             code = str(cause.get("code") or "").strip()
             if not code:
                 continue
+            if code in WAKE_AUTHOR_CODES:
+                # #11479 : le réveil ne dépend pas de la note, écrite une
+                # seule fois par cause ; un nouveau constat réveille à nouveau.
+                try:
+                    wake_author(conn, lot, cause, actor=actor)
+                except Exception as exc:  # noqa: BLE001 - un réveil n'arrête rien
+                    print("paquet-candidats: réveil de l'auteur #%d non envoyé : %s"
+                          % (lot, exc), file=sys.stderr)
             marker = "%s%s:" % (WAITING_PREFIX, code)
             try:
                 seen = conn.query(
