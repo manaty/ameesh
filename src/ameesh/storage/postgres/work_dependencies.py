@@ -581,6 +581,23 @@ class WorkDependencies(Contract):
             "                      AND NOT " + exempt("w", "ob", chain) + ")"
             " ORDER BY w.id", (int(blocker_id), chain.taker))
 
+    def chained_on_base(self, blocker_id, item_ids, *, chain_apps):
+        """#11419 : voir le contrat. Même preuve de fonctionnalité que la
+        prise et les plafonds (`same_unit_sql`), plus l'arête de dépendance."""
+        from ... import feature_chain
+        chain = feature_chain.of_apps(chain_apps)
+        ids = sorted({int(i) for i in item_ids or ()})
+        if chain is None or not ids:
+            return []
+        rows = self.db.query(
+            "SELECT w.id FROM work_items w"
+            " JOIN work_item_dependencies d ON d.work_item_id = w.id"
+            " JOIN work_items b ON b.id = d.blocker_id"
+            " WHERE d.blocker_id = %s AND w.id = ANY(%s::bigint[])"
+            "   AND " + feature_chain.same_unit_sql("w", "b", chain) +
+            " ORDER BY w.id", (int(blocker_id), ids))
+        return [int(row["id"]) for row in rows]
+
     def release_unassigned(self, item_ids, *, actor):
         """#1668 : un dépendant NON ASSIGNÉ dont la dernière attente vient de
         tomber repasse `blocked` → `intake` dans la transaction de fermeture.

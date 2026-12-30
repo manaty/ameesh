@@ -307,6 +307,17 @@ prerequisite does not hold either.
   its single taker's (busy, asleep, cap…).
 - The **merge gate does not change**: each sub-lot keeps its own reviews on
   its own delta, and nothing merges before its base.
+- When the base lands on the project target (#11419), each sub-lot of the
+  feature stacked on it is **retargeted without a pilot gesture** when its
+  rebase onto the target is at identical tree: the base's frozen head is in
+  the target, its own commits (no merge, at most 50) replay without conflict,
+  and the replayed tree is the sub-lot's own reviewed tree (the target
+  brings nothing but the base). Only its PR base (`gh pr edit --base`) and
+  `branch_target` move; head, freeze and reviews stay. Otherwise (conflict,
+  other tree such as an independent commit in the target, branch moved after
+  the sub-lot's freeze, squashed base, no clone, PR not editable) its agent is woken with the `git rebase --onto`
+  and retarget commands. A sub-lot that
+  holds migration reservations also keeps the #7535 pilot alert.
 
 A project without the setting keeps the previous rule (merged only, #2252).
 
