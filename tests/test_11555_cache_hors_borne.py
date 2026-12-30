@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -227,6 +228,41 @@ class ClientPrepareTest(unittest.TestCase):
             paquet_auto.OFFLOAD_PREPARE_WAIT_S
             + paquet_auto.OFFLOAD_WALL_GRACE_S)
 
+    def test_offload_call_transmet_l_horloge_de_preparation(self) -> None:
+        captured: dict = {}
+
+        def fake_run_walled(cmd, **kwargs):
+            captured["kwargs"] = kwargs
+            return subprocess.CompletedProcess(cmd, 0, b"ok", b"")
+
+        clock = paquet_auto.PassDeadline(time.monotonic() + 60)
+        with mock.patch.object(
+                paquet_auto, "_TOOLING",
+                paquet_auto.Tooling(project="ameesh", hosts=("vm",))), \
+                mock.patch.object(paquet_auto, "run_walled",
+                                  side_effect=fake_run_walled), \
+                paquet_auto._prepare_clock(clock):
+            paquet_auto._offload_call(
+                self.tmp, "vm", "echo ok", timeout=30, wall=40,
+                snapshot="a" * 40, ready_file="/x/pret",
+                prepare_file="/x/prep", deadline=time.monotonic() + 60)
+        self.assertIs(captured["kwargs"].get("prepare_clock"), clock)
+
+    def test_run_walled_signale_la_preparation_a_l_horloge_partagee(self) -> None:
+        ready = self.tmp / "pret"
+        prepare = self.tmp / "prep"
+        clock = paquet_auto.PassDeadline(time.monotonic() + 30)
+        script = ": > \"$1\"; sleep 0.5; : > \"$2\"; sleep 0.05; echo OK"
+        proc = paquet_auto.run_walled(
+            ["sh", "-c", script, "sh", str(prepare), str(ready)],
+            cwd=self.tmp, env=dict(os.environ), wall=5, ready_file=ready,
+            deadline=time.monotonic() + 30, prepare_file=prepare,
+            prepare_timeout=5, prepare_clock=clock)
+        self.assertIsNotNone(proc)
+        self.assertEqual(proc.returncode, 0)
+        self.assertGreaterEqual(clock.excluded(), 0.35)
+        self.assertLess(clock.excluded(), 2.0)
+
     def test_run_walled_donne_sa_propre_borne_a_la_preparation(self) -> None:
         ready = self.tmp / "pret"
         prepare = self.tmp / "prep"
@@ -268,6 +304,103 @@ class ClientPrepareTest(unittest.TestCase):
             saved = paquet_auto._save_test_log(run)
         text = pathlib.Path(saved.log_path).read_text(encoding="utf-8")
         self.assertIn("preparation_seconds: 4.250", text)
+
+
+class PassDeadlineTest(unittest.TestCase):
+    def test_preparations_concurrentes_ne_pesent_qu_une_fois(self) -> None:
+        now = [1000.0]
+        with mock.patch.object(paquet_auto.time, "monotonic",
+                               side_effect=lambda: now[0]):
+            clock = paquet_auto.PassDeadline(1060.0)
+            clock.prepare_started()          # série A à 1000
+            now[0] = 1020.0
+            clock.prepare_started()          # série B à 1020, chevauchement
+            self.assertEqual(clock.current(), 1080.0)
+            self.assertEqual(clock.current() - now[0], 60.0)
+            now[0] = 1120.0
+            self.assertEqual(clock.current(), 1180.0)
+            clock.prepare_ended()            # A finit, B prépare encore
+            self.assertEqual(clock.current(), 1180.0)
+            self.assertEqual(clock.excluded(), 120.0)
+            clock.prepare_ended()            # B finit
+            self.assertEqual(clock.excluded(), 120.0)
+            self.assertEqual(clock.current(), 1180.0)
+            now[0] = 1200.0
+            self.assertEqual(clock.current(), 1180.0)
+
+
+class PasseLocalePrepareTest(unittest.TestCase):
+    """#11555 : la préparation de la première série ne coupe ni les séries
+    suivantes ni les contrats de la passe locale."""
+
+    def test_preparation_hors_borne_laisse_partir_la_suite_et_les_contrats(self) -> None:
+        now = [1000.0]
+        deadline = 1000.0 + 60
+        prep_done = threading.Event()
+        calls: list[tuple[str, int | None]] = []
+        lock = threading.Lock()
+
+        def green(label, modules):
+            return paquet_auto.TestRun(label, list(modules), 0,
+                                       "Ran 1 test in 0.1s\n\nOK\n", 0.1)
+
+        def fake_run(_tree, label, modules, *, timeout, heavy=False,
+                     wall=None, deadline=None, **_kwargs):
+            with lock:
+                calls.append((label, wall))
+            if label == "unité #1":
+                shared = paquet_auto._PREPARE_CLOCK.get()
+                self.assertIsNotNone(shared)
+                shared.prepare_started()
+                now[0] += 90.0       # la préparation dépasse la borne de 60 s
+                shared.prepare_ended()
+                prep_done.set()
+                return paquet_auto.TestRun(
+                    label, list(modules), 0,
+                    "Ran 1 test in 0.1s\n\nOK\n", 0.1, prepare_seconds=90.0)
+            if label == "unité #2":
+                self.assertTrue(prep_done.wait(timeout=5))
+            return green(label, modules)
+
+        composition = paquet_auto.Composition(
+            units=[paquet_auto.Unit(lot, "%040x" % lot, "%040x" % (lot + 10))
+                   for lot in (1, 2, 3)],
+            discarded=[], head="e" * 40)
+        real_which = shutil.which
+        with mock.patch.object(
+                paquet_auto, "unit_test_modules",
+                side_effect=lambda _w, unit: ["tests.test_u%d" % unit.lot]), \
+                mock.patch.object(paquet_auto, "local_commits",
+                                  return_value=set()), \
+                mock.patch.object(paquet_auto, "contract_modules",
+                                  return_value=["tests.test_contrat"]), \
+                mock.patch.object(paquet_auto, "contention_witness",
+                                  return_value="banc"), \
+                mock.patch.object(paquet_auto, "run_tests",
+                                  side_effect=fake_run), \
+                mock.patch.object(
+                    paquet_auto.shutil, "which",
+                    side_effect=lambda name, *a, **kw: (
+                        "/bin/ameesh" if name == "ameesh"
+                        else real_which(name, *a, **kw))), \
+                mock.patch.object(paquet_auto.time, "monotonic",
+                                  side_effect=lambda: now[0]):
+            runs, faulty, removals = paquet_auto.check_local_tests(
+                pathlib.Path("."), composition, timeout=900, parallel=2,
+                deadline=deadline, select=lambda *_: ({}, ""),
+                log=lambda _line: None)
+        self.assertEqual((faulty, removals), ([], []))
+        self.assertEqual([run.label for run in runs],
+                         ["unité #1", "unité #2", "unité #3", "contrats"])
+        self.assertTrue(all(run.green for run in runs),
+                        [(run.label, run.output) for run in runs])
+        walls = dict(calls)
+        self.assertIn("unité #3", walls)
+        self.assertIn("contrats", walls)
+        self.assertIsNotNone(walls["unité #3"])
+        self.assertGreater(walls["unité #3"], 0)
+        self.assertIsNotNone(walls["contrats"])
+        self.assertGreater(walls["contrats"], 0)
 
 
 if __name__ == "__main__":
