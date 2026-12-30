@@ -1823,6 +1823,22 @@ def _notice_sent(slot, kind, key):
         slot.setdefault("notices", {})[kind] = key
 
 
+def _notice_delivered(delivery, cfg, db, project) -> bool:
+    """#11488 B: record a notice only after an effective delivery.
+
+    `send_report` returns one flag per recipient (#6039 N5); an empty map
+    (no database, no recipient) or a failed send is not a delivery. The
+    required recipients are the project's report recipients (configured
+    recipient and pilot); the staging-handoff copy alone does not count.
+    A bare profile without report recipients falls back to any recipient
+    the delivery map names."""
+    if not isinstance(delivery, dict) or not delivery:
+        return False
+    required = [name for name in rc.report_recipients(cfg, db, project) if name]
+    names = required or list(delivery)
+    return any(bool(delivery.get(name)) for name in names)
+
+
 def acquire_inventory_proof(cfg, db, project, pending, *, now, save, slot=None):
     """Request or read the cutoff's complete staging inventory proof (#11044).
 
@@ -2947,12 +2963,13 @@ def _preflight_refused(cfg, db, project, slot, pending, exc, save, now):
         print("release: %s" % dropped)
     notice = [pending["version"], reason]
     if _notice_due(slot, "refused-preflight", notice):
-        _announce(cfg, db, project,
-                  "Nexlink %s : coupure refusée avant le tag (préflight de remise : %s). "
-                  "Aucun tag posé ; après correction, `ameesh release cutoff --project %s "
-                  "--force`." % (pending["version"], reason, project.name),
-                  dict(pending, result="refused-preflight", error=reason))
-        _notice_sent(slot, "refused-preflight", notice)
+        delivery = _announce(cfg, db, project,
+                             "Nexlink %s : coupure refusée avant le tag (préflight de remise : %s). "
+                             "Aucun tag posé ; après correction, `ameesh release cutoff --project %s "
+                             "--force`." % (pending["version"], reason, project.name),
+                             dict(pending, result="refused-preflight", error=reason))
+        if _notice_delivered(delivery, cfg, db, project):
+            _notice_sent(slot, "refused-preflight", notice)
     text = "Nexlink staging handoff preflight: %s" % reason
     slot.update(last_error=text, last_error_cutoff=pending["cutoff_at"],
                 last_error_at=now)

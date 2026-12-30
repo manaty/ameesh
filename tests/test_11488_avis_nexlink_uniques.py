@@ -5,6 +5,7 @@ Each cutoff builds a fresh pending: the inventory request and the preflight
 refusal were mailed again at every cutoff while nothing had changed (24 and
 22 identical notices in a night). The slot remembers the last notice sent.
 """
+import dataclasses
 import types
 import unittest
 from unittest import mock
@@ -74,9 +75,14 @@ class RefusalNoticeTests(unittest.TestCase):
             model="nexlink", staging_handoff="bureau")
         self.slot = {}
         self.announcements = []
+        self.delivery = {"bureau": True}
+
+        def announce(*args, **kwargs):
+            self.announcements.append(args[3])
+            return self.delivery
+
         for patcher in (
-                mock.patch.object(nx, "_announce", side_effect=lambda *a, **k:
-                                  self.announcements.append(a[3])),
+                mock.patch.object(nx, "_announce", side_effect=announce),
                 mock.patch.object(nx, "drop_abandoned", return_value="absent"),
                 mock.patch.object(nx, "_close_preflight_lot"),
                 mock.patch.object(nx, "_remember_abandoned_integration")):
@@ -103,6 +109,31 @@ class RefusalNoticeTests(unittest.TestCase):
         self.refuse(200, reason="décision en attente")
         self.refuse(300, reason="décision en attente", version="11bp")
         self.assertEqual(len(self.announcements), 3)
+
+    def test_a_failed_delivery_is_retried_then_recorded(self):
+        self.delivery = {}
+        self.refuse(100)
+        self.delivery = {"bureau": False}
+        self.refuse(200)
+        self.assertNotIn("notices", self.slot)
+        self.delivery = {"bureau": True}
+        self.refuse(300)
+        self.refuse(400)
+        self.assertEqual(len(self.announcements), 3)
+        self.assertEqual(self.slot["notices"]["refused-preflight"],
+                         ["11bo", "inventaire incomplet"])
+
+    def test_the_required_report_recipient_must_receive_the_notice(self):
+        self.project = dataclasses.replace(self.project, report="orchestrateur")
+        self.delivery = {"orchestrateur": False, "bureau": True}
+        self.refuse(100)
+        self.assertNotIn("notices", self.slot)
+        self.delivery = {"orchestrateur": True, "bureau": False}
+        self.refuse(200)
+        self.refuse(300)
+        self.assertEqual(len(self.announcements), 2)
+        self.assertEqual(self.slot["notices"]["refused-preflight"],
+                         ["11bo", "inventaire incomplet"])
 
 
 if __name__ == "__main__":
