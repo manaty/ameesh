@@ -127,11 +127,10 @@ class ClientPrepareTest(unittest.TestCase):
             "sys.stderr.write('%s%s session\\n' % (prefix, nonce))\n"
             "sys.stderr.write('%s%s job j-1\\n' % (prefix, nonce))\n"
             "sys.stderr.flush()\n"
-            "time.sleep(0.4)\n"
             "sys.stderr.write('%s%s prepare {\"job\": \"j-1\"}\\n'"
             " % (prefix, nonce))\n"
             "sys.stderr.flush()\n"
-            "time.sleep(0.4)\n"
+            "time.sleep(2.5)\n"
             "sys.stderr.write('%s%s start %s\\n' % (prefix, nonce,"
             " json.dumps({\"job\": \"j-1\", \"prepare_s\": 4.2,"
             " \"setup_s\": 4.0})))\n"
@@ -153,11 +152,14 @@ class ClientPrepareTest(unittest.TestCase):
             def cancel(self, *_args, **_kwargs):
                 return True
 
+        # marge CI (#11559) : l'échéance de 2 s couvre le démarrage de
+        # l'interpréteur sur un runner chargé ; la préparation (2,5 s) la
+        # dépasse, seul le `prepare` la repousse.
         start = time.monotonic()
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             rc, got, job = offload.run_remote(
-                Remote(), ["run"], deadline=start + 0.5,
+                Remote(), ["run"], deadline=start + 2.0,
                 wait_budget=0.5, ready_file=str(ready_file),
                 prepare_file=str(prepare_file), prepare_timeout=5.0)
         self.assertEqual(job, "j-1")
