@@ -289,9 +289,22 @@ class CreneauxSaturesTest(unittest.TestCase):
         tmp = tempfile.mkdtemp(prefix="paquet-4463-", dir=os.environ.get("TMPDIR"))
         self.addCleanup(__import__("shutil").rmtree, tmp, True)
         self.tmp = pathlib.Path(tmp)
-        # un faux `ameesh heavy` dont tous les créneaux sont pris
+        # un faux `ameesh heavy` dont tous les créneaux sont pris ; il écrit
+        # `--ready-file` après 2 s d'attente simulée (#11540)
         self.heavy = self.tmp / "ameesh"
-        self.heavy.write_text("#!/bin/sh\ntrap '' TERM\nsleep 60 &\nwait\nsleep 60\n")
+        self.heavy.write_text(
+            "#!/bin/sh\n"
+            "ready=\"\"\n"
+            "prev=\"\"\n"
+            "for arg in \"$@\"; do\n"
+            "  if [ \"$prev\" = \"--ready-file\" ]; then ready=\"$arg\"; fi\n"
+            "  prev=\"$arg\"\n"
+            "done\n"
+            "if [ -n \"$ready\" ]; then sleep 2; : > \"$ready\"; fi\n"
+            "trap '' TERM\n"
+            "sleep 60 &\n"
+            "wait\n"
+            "sleep 60\n")
         self.heavy.chmod(self.heavy.stat().st_mode | stat.S_IEXEC)
         grace = mock.patch.object(paquet_auto, "WALL_GRACE_S", 1)
         grace.start()
@@ -304,16 +317,21 @@ class CreneauxSaturesTest(unittest.TestCase):
         self.assertIsNone(proc)
         self.assertLess(time.monotonic() - start, 10)
 
-    def test_run_tests_heavy_borne_attente_comprise(self) -> None:
+    def test_run_tests_heavy_compte_le_mur_apres_le_creneau(self) -> None:
+        # #11540 : l'attente du créneau (2 s) ne consomme pas la borne murale
+        # (1 s) ; la série est tout de même arrêtée à l'échéance après le
+        # créneau.
         start = time.monotonic()
         with mock.patch.object(paquet_auto.shutil, "which", return_value=str(self.heavy)), \
                 mock.patch.object(paquet_auto, "project_python", return_value="python3"), \
                 mock.patch.object(paquet_auto, "save_test_log", side_effect=lambda run: run):
             run = paquet_auto.run_tests(self.tmp, "unité #1", ["tests.test_x"],
                                         timeout=900, heavy=True, wall=1)
-        self.assertLess(time.monotonic() - start, 10)
+        took = time.monotonic() - start
+        self.assertGreaterEqual(took, 2)
+        self.assertLess(took, 10)
         self.assertTrue(run.inconclusive)
-        self.assertIn("attente du créneau comprise", run.output)
+        self.assertIn("attente du créneau exclue", run.output)
 
     def test_run_walled_rend_la_sortie_dans_la_borne(self) -> None:
         proc = paquet_auto.run_walled(["sh", "-c", "echo OK; exit 1"], cwd=self.tmp,

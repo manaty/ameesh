@@ -1262,7 +1262,8 @@ def _q(value: str) -> str:
 def offload_argv(host: str, command: str, *, timeout: int | None = None,
                  wait_timeout: int | None = None, snapshot: str = "",
                  profile: str = "",
-                 executable: str = "ameesh") -> list[str]:
+                 executable: str = "ameesh",
+                 ready_file: str = "") -> list[str]:
     """L'appel d'offload, toujours `--fallback none` : pas de repli local.
 
     `--snapshot` fige le contenu envoyé (arbre construit du SHA + plan) ; sans
@@ -1270,7 +1271,9 @@ def offload_argv(host: str, command: str, *, timeout: int | None = None,
     profil du guest L159b (dépendances et base du projet) ; absent, le profil
     par défaut de l'hôte s'applique. `--wait-timeout` borne l'attente locale du
     client (slot, transport, push), `--timeout` le job distant à partir de son
-    slot (#2665)."""
+    slot (#2665). `ready_file` (#11540) fait écrire au client ce fichier au
+    `start` du guest : l'attente du créneau n'entre pas dans la borne murale
+    de l'appelant."""
     argv = [executable, "offload", "run", "--host", host]
     if profile:
         argv += ["--profile", str(profile)]
@@ -1281,6 +1284,8 @@ def offload_argv(host: str, command: str, *, timeout: int | None = None,
         argv += ["--wait-timeout", str(int(wait_timeout))]
     if snapshot:
         argv += ["--snapshot", str(snapshot)]
+    if ready_file:
+        argv += ["--ready-file", str(ready_file)]
     return argv + ["--", "bash", "-lc", command]
 
 

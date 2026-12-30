@@ -325,7 +325,9 @@ class OffloadedSeriesTest(unittest.TestCase):
         down.assert_called_once()
         offload, heavy = self.calls_made()
         self.assertTrue(offload.startswith("offload run"))
-        self.assertTrue(heavy.startswith("heavy --max-duration 300s -- true -m unittest"))
+        self.assertTrue(heavy.startswith(
+            "heavy --max-duration 300s --ready-file "))
+        self.assertIn(" -- true -m unittest -q tests.test_a", heavy)
         self.assertEqual(run.returncode, 0)
 
     def test_a_guest_excluded_module_keeps_the_series_here(self):

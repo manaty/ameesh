@@ -4574,7 +4574,9 @@ def _group_alive(pgid: int) -> bool:
 
 
 def run_walled(cmd: list[str], *, cwd: Path, env: dict,
-               wall: int) -> subprocess.CompletedProcess | None:
+               wall: int,
+               ready_file: Path | str | None = None
+               ) -> subprocess.CompletedProcess | None:
     """#4463 : `cmd` borné en temps mural (attente d'un créneau comprise).
 
     La commande a sa propre session, dont elle mène le groupe. À l'échéance,
@@ -4583,7 +4585,50 @@ def run_walled(cmd: list[str], *, cwd: Path, env: dict,
     SIGKILL et arrête ses autres descendants avant de rendre le créneau. Ce
     qui reste du groupe reçoit SIGKILL au plus `WALL_GRACE_S` après, même si
     le meneur est déjà sorti ; None si la borne a été atteinte. La lecture des
-    sorties reste bornée."""
+    sorties reste bornée.
+
+    #11540 : avec `ready_file`, le temps mural ne court qu'à partir du moment
+    où ce fichier apparaît (`ameesh heavy --ready-file` l'écrit dès qu'il tient
+    un créneau) : l'attente du créneau lourd ne consomme pas la borne de la
+    série. La sortie passe par des fichiers temporaires pour que l'attente ne
+    bloque jamais un tube. Si la commande sort avant le fichier, elle rend
+    simplement son résultat."""
+    if ready_file is not None:
+        ready = Path(ready_file)
+        with tempfile.TemporaryFile() as out_fh, tempfile.TemporaryFile() as err_fh:
+            proc = subprocess.Popen(cmd, cwd=str(cwd), env=env,
+                                    stdin=subprocess.DEVNULL,
+                                    stdout=out_fh, stderr=err_fh,
+                                    start_new_session=True)
+            try:
+                while proc.poll() is None and not ready.exists():
+                    time.sleep(0.05)
+                try:
+                    proc.wait(timeout=wall)
+                    out_fh.seek(0)
+                    err_fh.seek(0)
+                    return subprocess.CompletedProcess(
+                        cmd, proc.returncode, out_fh.read(), err_fh.read())
+                except subprocess.TimeoutExpired:
+                    pass
+                stop_by = time.monotonic() + WALL_GRACE_S
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(proc.pid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=WALL_GRACE_S)
+                    while time.monotonic() < stop_by and _group_alive(proc.pid):
+                        time.sleep(0.1)
+                except subprocess.TimeoutExpired:
+                    pass
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=max(1.0, stop_by - time.monotonic()))
+                return None
+            finally:
+                if proc.poll() is None:
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(proc.pid, signal.SIGKILL)
     proc = subprocess.Popen(cmd, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             start_new_session=True)
@@ -4679,14 +4724,15 @@ def run_tests(worktree: Path, label: str, modules: list[str], *,
     est tenue par `heavy`, qui arrête tout le groupe de la série ; l'attente
     d'un créneau a la même borne en plus.
 
-    #4463 : avec `wall` (le temps restant de l'échéance totale), attente du
-    créneau et exécution tiennent ensemble dans `wall` secondes (`run_walled`) ;
-    au-delà, la série est non concluante. #7195 : `timeout` reste le plafond
-    d'exécution (`ameesh heavy --max-duration`), l'attente du créneau ne le
-    consomme donc pas.
+    #4463 : avec `wall` (le temps restant de l'échéance totale), exécution
+    # et attente tiennent dans `wall` secondes (`run_walled`) ; au-delà, la
+    # série est non concluante. #7195 : `timeout` reste le plafond d'exécution
+    # (`ameesh heavy --max-duration`), l'attente du créneau ne le consomme donc
+    # pas. #11540 : l'attente du créneau ne consomme pas non plus `wall` :
+    # `--ready-file` tient `ameesh heavy` d'écrire dès qu'il a son créneau.
 
     #8437 : une série `heavy` (sauf `offload=False`) est jouée par le guest de
-    l'hôte admis le moins chargé (`offload_host`) ; ici sinon."""
+    # l'hôte admis le moins chargé (`offload_host`) ; ici sinon."""
     if not modules:
         return TestRun(label=label, modules=[], returncode=0, output="",
                        seconds=0.0)
@@ -4724,9 +4770,21 @@ def run_tests(worktree: Path, label: str, modules: list[str], *,
     with tempfile.TemporaryDirectory(prefix="serie-", dir=str(temporary_parent())) as scratch:
         for variable in ("TMPDIR", "TMP", "TEMP", "AMEESH_TMPDIR"):
             env[variable] = scratch
+        ready = None
+        if wrapper and wall is not None:
+            ready = Path(scratch) / "creneau-pret"
+            if "--" in cmd:
+                cut = cmd.index("--")
+                cmd = cmd[:cut] + ["--ready-file", str(ready)] + cmd[cut:]
+            else:
+                cmd = [*cmd[:1], "--ready-file", str(ready), *cmd[1:]]
         limit = wall if wall is not None else timeout + wait
         try:
-            proc = run_walled(cmd, cwd=worktree, env=env, wall=limit)
+            if ready is None:
+                proc = run_walled(cmd, cwd=worktree, env=env, wall=limit)
+            else:
+                proc = run_walled(cmd, cwd=worktree, env=env, wall=limit,
+                                  ready_file=ready)
         except FileNotFoundError:
             return save_test_log(TestRun(
                 label=label, modules=list(modules), returncode=None,
@@ -4735,7 +4793,9 @@ def run_tests(worktree: Path, label: str, modules: list[str], *,
         if proc is None:
             if wall is not None:
                 output = ("borne totale des tests par unité atteinte après %d s "
-                          "(attente du créneau comprise) : série arrêtée (#4463)" % wall)
+                          "(%s) : série arrêtée (#4463)"
+                          % (wall, "attente du créneau exclue" if ready
+                             else "attente du créneau comprise"))
             else:
                 output = "commande %s : délai de %s s dépassé" % (cmd[0], limit)
             return save_test_log(TestRun(
@@ -4942,14 +5002,22 @@ def _offload_snapshot(worktree: Path, files: dict | None = None) -> str:
 
 
 def _offload_call(worktree: Path, host: str, script: str, *, timeout: int,
-                  wall: int, snapshot: str):
-    """Le job sur `host` borné en temps mural : (proc ou None, sort)."""
+                  wall: int, snapshot: str, ready_file: str = ""):
+    """Le job sur `host` borné en temps mural : (proc ou None, sort).
+
+    #11540 : avec `ready_file`, l'offload l'écrit au `start` du guest et son
+    attente de créneau sort de la borne murale."""
     from ameesh import prevalidation
     cmd = prevalidation.offload_argv(
         host, script, timeout=max(1, timeout),
         wait_timeout=max(1, wall - OFFLOAD_WALL_GRACE_S), snapshot=snapshot,
-        profile=_TOOLING.project, executable=shutil.which("ameesh") or "ameesh")
-    proc = run_walled(cmd, cwd=worktree, env=dict(os.environ), wall=wall)
+        profile=_TOOLING.project, executable=shutil.which("ameesh") or "ameesh",
+        ready_file=ready_file)
+    if ready_file:
+        proc = run_walled(cmd, cwd=worktree, env=dict(os.environ), wall=wall,
+                          ready_file=ready_file)
+    else:
+        proc = run_walled(cmd, cwd=worktree, env=dict(os.environ), wall=wall)
     if proc is None:
         return None, "run-incomplete"
     return proc, prevalidation.classify(proc.returncode, _output(proc))
@@ -5105,15 +5173,33 @@ def run_tests_offloaded(worktree: Path, label: str, modules: list[str], *,
         return None
     script = offload_tests_script(modules, failfast=failfast)
     bound = wall if wall is not None else timeout + 60
-    proc, outcome = _offload_call(worktree, host, script,
-                                  timeout=offload_series_limit(timeout, bound),
-                                  wall=bound, snapshot=snapshot)
+    ready_dir = None
+    ready_file = ""
+    if wall is not None:
+        ready_dir = tempfile.TemporaryDirectory(
+            prefix="serie-", dir=str(temporary_parent()))
+        ready_file = str(Path(ready_dir.name) / "creneau-pret")
+    try:
+        if ready_file:
+            proc, outcome = _offload_call(
+                worktree, host, script,
+                timeout=offload_series_limit(timeout, bound),
+                wall=bound, snapshot=snapshot, ready_file=ready_file)
+        else:
+            proc, outcome = _offload_call(
+                worktree, host, script,
+                timeout=offload_series_limit(timeout, bound),
+                wall=bound, snapshot=snapshot)
+    finally:
+        if ready_dir is not None:
+            ready_dir.cleanup()
     seconds = time.monotonic() - start
     if proc is None:
         return save_test_log(TestRun(
             label=label, modules=list(modules), returncode=None,
             output="borne totale des tests par unité atteinte après %d s sur %s "
-                   "(déport, attente du créneau comprise) : série arrêtée" % (bound, host),
+                   "(déport, attente du créneau %s) : série arrêtée"
+                   % (bound, host, "exclue" if ready_file else "comprise"),
             seconds=seconds, timed_out=True,
             deadline_cut=bound if wall is not None else None))
     output = "déport sur %s (#8437)\n%s" % (host, _output(proc))
@@ -7755,12 +7841,15 @@ def check_local_tests(worktree: Path, composition: Composition, *,
     (canon §3), l'unité reste et le test est consigné non concluant ; la
     ci-full tranche.
 
-    #4025 : la série d'une unité joue aussi ses modules voisins
-    (`neighbor_modules`, injectable par `select`). Dans le geste antérieur,
-    un rouge d'un module `carte` ne désigne l'unité que si aucune autre ne
-    l'a sélectionné ; un rouge partagé reste à l'attribution et à la ci-full.
-    Un rouge de module voisin aussi rouge sur la base (`base_failures`,
-    injectable par `on_base`) ne compte pas : environnement ou préexistant.
+    #4025 : la série d'une unité peut jouer ses modules voisins
+    (`neighbor_modules`, injectable par `select`). #11540 : ce n'est plus le
+    défaut — sans `select`, la série locale ne joue que les modules directs
+    de l'unité (`unit_test_candidates`), ce qui conclut dans la borne. Dans
+    le geste antérieur, un rouge d'un module `carte` ne désigne l'unité que
+    si aucune autre ne l'a sélectionné ; un rouge partagé reste à
+    l'attribution et à la ci-full. Un rouge de module voisin aussi rouge sur
+    la base (`base_failures`, injectable par `on_base`) ne compte pas :
+    environnement ou préexistant.
 
     #8262 : un rouge **propre** ou de **contrat** est rejoué de même sur la
     base exacte du paquet avant tout retrait (`base_failure_kinds`,
@@ -7776,10 +7865,11 @@ def check_local_tests(worktree: Path, composition: Composition, *,
     (`unit_tree`, injectable), et non sur la tête finale : un conflit de sens
     avec une unité antérieure est vu à l'unité qui le crée. La série reçoit
     `timeout` et non une part de `deadline` ; `deadline` ne la coupe qu'en
-    temps mural, à la borne totale. Les témoins globaux de l'empreinte
-    (`footprint_witnesses` : migration, stockage, alertes de pause)
-    rejoignent ses modules. Une série sans module, ou dont le préfixe est
-    indisponible, est un non-concluant nommé, jamais un vert.
+    temps mural, à la borne totale. Avec `select` explicite, les témoins
+    globaux de l'empreinte (`footprint_witnesses` : migration, stockage,
+    alertes de pause) rejoignent ses modules ; #11540 ne les ajoute plus par
+    défaut. Une série sans module, ou dont le préfixe est indisponible, est
+    un non-concluant nommé, jamais un vert.
 
     #4271 : avec `parallel` > 1, les séries des unités et celle des contrats
     sont indépendantes et jouées en même temps (au plus `parallel`), chacune
@@ -7789,10 +7879,12 @@ def check_local_tests(worktree: Path, composition: Composition, *,
     #4463 : `deadline` (horloge monotone) borne la durée totale : chaque série
     est bornée au temps restant ; une série qui n'est pas partie à l'échéance
     est non concluante sans être jouée. L'attente d'un créneau `ameesh heavy`
-    compte dans ce temps (`run_tests(wall=…)`) : à l'échéance la série est
-    arrêtée, au plus `WALL_GRACE_S` après. #7195 : pour une série `heavy`,
-    cette attente ne consomme pas sa borne d'exécution (`timeout`, passée à
-    `ameesh heavy --max-duration`). #7740 : la série directe n'a pas de part
+    ne consomme pas le temps mural de la série (#11540 : `run_tests` arme
+    `run_walled` sur `--ready-file`, écrit dès que le créneau est tenu) : à
+    l'échéance la série est arrêtée, au plus `WALL_GRACE_S` après. #7195 :
+    pour une série `heavy`, cette attente ne consomme pas non plus sa borne
+    d'exécution (`timeout`, passée à `ameesh heavy --max-duration`). #7740 :
+    la série directe n'a pas de part
     de `deadline` ; `timeout` borne son exécution et le temps restant son
     temps mural. #9820 : ce temps mural laisse `UNIT_SERIES_FLOOR_S` à chaque
     unité encore à partir (`direct_series_wall`), pour qu'aucune ne sorte
@@ -7815,8 +7907,15 @@ def check_local_tests(worktree: Path, composition: Composition, *,
     runs: list[TestRun] = []
     red: list[tuple[TestRun, list[dict]]] = []
     own: dict[int, list[dict]] = {}
-    neighbors, composition.selection = (select or neighbor_modules)(
-        worktree, composition, base_sha)
+    # #11540 : la passe locale ne joue par défaut que les modules directs des
+    # unités ; voisins et témoins d'empreinte (`neighbor_modules`,
+    # `footprint_witnesses`) ne s'ajoutent que sur demande explicite
+    # (`select`), pour les témoins et l'ancien geste. h-10 : 162 modules dont
+    # 1 seul conclu.
+    if select is not None:
+        neighbors, composition.selection = select(worktree, composition, base_sha)
+    else:
+        neighbors, composition.selection = {}, ""
     shared: dict[str, int] = {}
     for rows in neighbors.values():
         for module in {row["module"] for row in rows}:
@@ -7849,7 +7948,8 @@ def check_local_tests(worktree: Path, composition: Composition, *,
             if unit.commit in local:
                 paths = unit_delta_paths(worktree, unit)
                 proper_candidates = unit_test_candidates(worktree, unit, paths)
-                witness_rows = footprint_witnesses(worktree, unit, paths=paths)
+                witness_rows = (footprint_witnesses(worktree, unit, paths=paths)
+                                if select is not None else [])
                 rows = neighbors.get(unit.lot, [])
                 if proper_candidates or rows or witness_rows:
                     try:

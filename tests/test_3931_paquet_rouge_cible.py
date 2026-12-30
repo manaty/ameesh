@@ -354,6 +354,8 @@ class RealCompositionTest(unittest.TestCase):
                                 {"AGENT_MESH_STATE": str(self.state)}):
             runs, faulty, removals = paquet_auto.check_local_tests(
                 self.repo, self.composition, timeout=60,
+                # #11540 : les témoins d'empreinte sont sur demande explicite
+                select=lambda *_: ({}, ""),
                 log=lambda _line: None)
         # #7740 : l'unité 1 (docs) n'a aucun module direct et reste un
         # non-concluant nommé ; l'unité 2 joue le témoin de sa migration sur

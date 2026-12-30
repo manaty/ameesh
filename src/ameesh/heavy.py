@@ -423,11 +423,15 @@ def _foreground_tty() -> int | None:
     return None
 
 
-def run(cfg, argv: list, *, nice: int = DEFAULT_NICE, max_s: float | None = None) -> int:
+def run(cfg, argv: list, *, nice: int = DEFAULT_NICE, max_s: float | None = None,
+        ready_file: str | None = None) -> int:
     """Runs `argv` holding a heavy slot; its exit code (127 if not found,
     128 + n if killed by signal n, `CAPPED_EXIT` if stopped by the duration
     cap `max_s`, #453: SIGTERM to its group with a message, SIGKILL after
-    `GROUP_GRACE_S`). A relayed stop signal is escalated the same way."""
+    `GROUP_GRACE_S`). A relayed stop signal is escalated the same way.
+
+    #11540: `ready_file` is written as soon as the slot is held, before the
+    command starts, so a caller can exclude the queue wait from its wall."""
     import threading
 
     command = shlex.join(argv)
@@ -437,6 +441,13 @@ def run(cfg, argv: list, *, nice: int = DEFAULT_NICE, max_s: float | None = None
     held = acquire(cfg, command=command,
                    log=lambda text: print(text, file=sys.stderr, flush=True))
     slot, fh = held
+    if ready_file:
+        try:
+            with open(ready_file, "w", encoding="utf-8") as handle:
+                handle.write("%d\n" % slot)
+        except OSError as exc:
+            print("ameesh heavy: ready file %s not written: %s"
+                  % (ready_file, exc), file=sys.stderr, flush=True)
     child = None
     pending: list = []
     stopping: list = []
@@ -588,7 +599,8 @@ def cmd_heavy(cfg, args) -> int:
             print("ameesh heavy: invalid --max-duration %r (e.g. 90m, 2h, 0 = no cap)"
                   % args.max_duration, file=sys.stderr)
             return 2
-    return run(cfg, argv, nice=args.nice, max_s=max_duration(cfg, args.max_duration))
+    return run(cfg, argv, nice=args.nice, max_s=max_duration(cfg, args.max_duration),
+               ready_file=getattr(args, "ready_file", None))
 
 
 def _human(seconds: float) -> str:
@@ -611,5 +623,7 @@ def add_parser(sub) -> None:
                    help="duration cap (90m, 2h; 0: none); default AMEESH_HEAVY_MAX_S, "
                         "then heavy_max_seconds of the configuration, then %d min (#453)"
                         % int(DEFAULT_MAX_S // 60))
+    p.add_argument("--ready-file", default=None,
+                   help="write this file as soon as a heavy slot is held (#11540)")
     p.add_argument("command", nargs="...", help="-- then the command")
     p.set_defaults(func=cmd_heavy)
