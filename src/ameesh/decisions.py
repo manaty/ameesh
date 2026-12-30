@@ -1927,19 +1927,20 @@ def check_free_delegable(cfg, db, view: dict, item: dict | None) -> None:
                                " (doubt: %s)" % reading.get("why") if reading.get("doubt") else ""))
 
 
-def require_canonical_pilot(cfg, db, binding, project: str) -> None:
-    """#11513 : the session is the project's declared pilot (orchestrator role
-    of its canon, never the history of assigned lots), under its canonical
-    name and member of the decision's project."""
+def require_canonical_pilot(cfg, db, name: str, project: str) -> None:
+    """#11513 : `name` is the project's declared pilot (orchestrator role of
+    its canon, never the history of assigned lots), under its canonical name
+    and member of the decision's project. Read at the mark and again at the
+    signature (#272788): a mark does not survive a change of pilot."""
     from . import assignments, projects
     try:
-        declared = assignments.is_orchestrator(cfg, db, binding.name, history=False,
-                                               strict=True)
-        row = registry.get(db, binding.name) or {}
+        declared = bool(name) and assignments.is_orchestrator(cfg, db, name, history=False,
+                                                              strict=True)
+        row = registry.get(db, name) or {}
     except Exception as exc:  # noqa: BLE001 - an unreadable authority refuses
         raise DecisionError("pilot authority unreadable: %s"
                             % " ".join(str(exc).split())[:160]) from exc
-    if (not declared or row.get("name") != binding.name or not project
+    if (not declared or row.get("name") != name or not project
             or project not in projects.agent_projects(row)):
         raise DecisionError("only the canonical pilot of project %s marks a decision "
                             "delegable" % (project or "?"))
@@ -1978,7 +1979,7 @@ def mark_delegable(cfg: Config, db, decision_id: int, *, note: str | None = None
     if view is None:
         raise DecisionError("decision #%s not found (ameesh decisions)" % decision_id)
     project = str(view.get("project") or "")
-    require_canonical_pilot(cfg, db, binding, project)
+    require_canonical_pilot(cfg, db, binding.name, project)
     role, delegation = delegated_signer_policy(cfg)
     if binding.name in (view.get("requester"), role):
         raise DecisionError("the requester or the delegated signer cannot mark their "
@@ -2011,8 +2012,9 @@ def check_free_delegation(cfg, db, view: dict, signer: dict, text: str,
                           key_path: str | None, *, item=None, option=None,
                           mark: dict) -> None:
     """#11513 : the delegate signs a marked free decision: the recommended
-    option only, with the owner key, the mark's signer and neither the
-    requester nor the delegate as its author."""
+    option only, with the owner key, the mark's signer, neither the requester
+    nor the delegate as its author, who is still the project's canonical
+    pilot."""
     agent = signer.get("agent")
     mention = "%s — saisi par le %s, délégation §10, #%s" % (option, agent, signer.get("decision"))
     if not key_path or not option or option != view.get("recommend") or text != mention:
@@ -2020,6 +2022,7 @@ def check_free_delegation(cfg, db, view: dict, signer: dict, text: str,
     if (mark.get("signer") != agent or mark.get("delegation") != signer.get("decision")
             or mark.get("agent") in (None, "", agent, view.get("requester"))):
         raise DecisionError("delegation mark does not cover this signer")
+    require_canonical_pilot(cfg, db, mark["agent"], str(view.get("project") or ""))
     check_free_delegable(cfg, db, view, item)
 
 

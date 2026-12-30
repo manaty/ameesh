@@ -165,6 +165,16 @@ class SignMarkedDecisionTest(_Fixture):
         with self.assertRaisesRegex(decisions.DecisionError, "review-class"):
             self.check()
 
+    def test_pilot_is_read_again_at_signature(self):
+        self.mark()
+        self.orchestrator = False
+        with self.assertRaisesRegex(decisions.DecisionError, "canonical pilot"):
+            self.check()
+        self.orchestrator = True
+        registry.get.side_effect = lambda db, name: {"name": name, "projects": ["nexlink"]}
+        with self.assertRaisesRegex(decisions.DecisionError, "canonical pilot"):
+            self.check()
+
     def test_mark_from_requester_does_not_cover(self):
         self.events.record(decisions.DELEGABLE_EVENT, "decision:5", "ameesh", {
             "agent": "dev", "digest": decisions.delegable_digest(self.view),
