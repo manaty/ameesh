@@ -200,3 +200,155 @@ def may_take(item: dict, agent_name: str) -> bool:
     """Un sous-lot réservé (`chain_owner`) n'est pris que par son agent."""
     owner = (item.get("chain_owner") or "").strip()
     return not owner or owner == str(agent_name or "").strip()
+
+
+def stacked_branch(lot: dict, blocker: int) -> str:
+    """La branche du sous-lot : la sienne si elle est déjà déclarée, sinon
+    `lot/<id>-sur-<prérequis>` (le motif `lot/<id>-…` du relevé des
+    branches)."""
+    branch = str(lot.get("branch") or "").strip()
+    return branch or "lot/%d-sur-%d" % (int(lot["id"]), int(blocker))
+
+
+#: les gels antérieurs du prérequis essayés comme ancienne base, au plus
+MAX_PREVIOUS = 5
+_SHA = re.compile(r"^[0-9a-f]{7,64}$")
+#: un nom de branche sûr à écrire dans la commande du courrier
+_BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./-]*$")
+
+
+def branch_commands(lot: dict, blocker: int, head: str,
+                    previous: list[str] | tuple = ()) -> list[str]:
+    """Les commandes Git qui posent le sous-lot sur la tête gelée `head`.
+
+    Revues B de mty-amh-impl-11 et mty-amh-docs-01 (29965a6688f1) : un regel
+    peut réécrire la base (A amendé en B, B ne descend pas de A) ; un simple
+    `git rebase B` rejouerait A. Seul le delta du sous-lot est transplanté,
+    depuis l'ancienne base connue : `previous`, les têtes gelées antérieures
+    du prérequis, la plus récente d'abord. Branche absente : créée sur la
+    tête ; déjà sur la tête : reprise ; empilée sur un gel antérieur :
+    `git rebase --onto <tête> <ce gel>` ; sinon arrêt explicite, sans rien
+    toucher — la base est inconnue."""
+    branch = stacked_branch(lot, blocker)
+    olds = [sha for sha in (str(s or "").strip() for s in previous or ())
+            if _SHA.match(sha) and sha != head][:MAX_PREVIOUS]
+    if (not _SHA.match(str(head or "")) or not _BRANCH.match(branch)
+            or ".." in branch or branch.endswith((".", "/", ".lock"))):
+        return []
+    ref = "refs/heads/" + branch
+    script = ("if ! git rev-parse --verify -q %s >/dev/null; then git switch -c %s %s;"
+              " elif git merge-base --is-ancestor %s %s; then git switch %s;"
+              % (ref, branch, head, head, ref, branch))
+    for old in olds:
+        script += (" elif git merge-base --is-ancestor %s %s; then git switch %s"
+                   " && git rebase --onto %s %s;" % (old, ref, branch, head, old))
+    script += (" else echo 'stop: %s is not stacked on a frozen head of lot #%d;"
+               " move only its own commits onto %s by hand (git rebase --onto)' >&2;"
+               " false; fi" % (branch, int(blocker), head))
+    return [script]
+
+
+def previous_heads(db, blocker: int, head: str) -> list[str]:
+    """Les têtes gelées antérieures du prérequis (jalons `frozen`), la plus
+    récente d'abord, sans la tête courante."""
+    from . import storage
+    rows = storage.of(db).progress.lot_milestones([int(blocker)])
+    out: list[str] = []
+    for row in reversed(rows):
+        sha = str(row.get("sha") or "").strip()
+        if row.get("kind") == "frozen" and sha and sha != head and sha not in out:
+            out.append(sha)
+    return out
+
+
+def wake_body(blocker: int, head: str, lot: dict, *, reserved: bool = False,
+              previous: list[str] | tuple = ()) -> str:
+    """Le corps court du réveil : la tête gelée et les commandes à jouer.
+
+    Revue B de mty-amh-docs-01 (#272378) : aucune commande de prise n'est
+    prescrite — `work assign` n'a pas l'exemption d'enchaînement. Le sous-lot
+    est déjà pris par le réveil (`reserved` faux), ou, prise refusée sous
+    verrou (plafond §4, hold), réservé à l'agent : la passe de prise le lui
+    offrira, rien n'est à jouer avant."""
+    ident = int(lot["id"])
+    title = str(lot.get("title") or "").strip()[:60]
+    title = " \"%s\"" % title if title else ""
+    branch = stacked_branch(lot, blocker)
+    git = ", then ".join(branch_commands(lot, blocker, head, previous))
+    if not git:
+        git = ("place branch %s on that head by hand (no safe command could be "
+               "built)" % branch)
+    if reserved:
+        start = ("is reserved to you; the take pass assigns it when you have room "
+                 "(§4). Once it is yours, start it on top of that head:")
+    else:
+        start = ("is yours and can start now on top of that head, without waiting "
+                 "for review or merge:")
+    return ("Chained sub-lot (#11407): lot #%d is frozen at %s; lot #%d%s, same "
+            "feature, %s %s, then ameesh work branch %d %s. "
+            "Its own review covers its delta only; it merges after lot #%d."
+            % (int(blocker), head, ident, title, start, git, ident, branch,
+               int(blocker)))
+
+
+def _take(db, row: dict, agent: str, chain: Chain) -> dict | None:
+    """La prise gardée de la passe (`backlog._assign_ready` : `assign_capped`
+    sous `ready_only`, plafond §4, holds relus sous verrou, exemption
+    d'enchaînement) ; None quand elle refuse ou que l'agent n'est pas
+    réveillable."""
+    from . import backlog, work
+    cfg = getattr(db, "cfg", None)
+    try:
+        check = work.check_assignee(db, agent, cfg=cfg)
+        item = work.get(db, int(row["id"]))
+        if item is None:
+            return None
+        return backlog._assign_ready(
+            db, item, check["assignee"], "chained sub-lot taken at freeze (#11417)",
+            work.takes_rule(check), work.build_limit(cfg), cfg=cfg,
+            hold_guard=True, chain_kw={"chain_apps": list(chain.apps)})
+    except Exception:  # noqa: BLE001 - prise refusée : le sous-lot reste réservé
+        return None
+
+
+def wake_at_freeze(db, item: dict, head: str) -> list[dict]:
+    """#11417 : au gel de `item`, réveille son agent sur chaque sous-lot de la
+    même fonctionnalité que ce gel rend prenable pour lui ; un sous-lot non
+    assigné lui est pris d'abord, par la prise gardée de la passe.
+
+    Sous réglage seulement (`chained_sublots` du projet) ; un assigné humain
+    ou absent n'est pas réveillé. Un courrier `event` par (sous-lot, tête) —
+    `idempotency_key` : un regel de la même tête ne redépose rien, une tête
+    nouvelle redonne la commande à jour. Au mieux : l'appelant n'en fait
+    jamais un échec du gel. Rend une ligne par courrier (`lot`, `to`,
+    `message_id`)."""
+    from . import mail, storage, work
+    lot = int((item or {}).get("id") or 0)
+    head = str(head or "").strip()
+    agent = str((item or {}).get("assignee") or "").strip()
+    if not lot or not head or not agent or agent.startswith(work.HUMAN_PREFIX) \
+            or agent == work.SYSTEM_SENDER or not _SAFE.match(agent):
+        return []
+    chain = from_config(getattr(db, "cfg", None))
+    app = str((item or {}).get("app") or "").strip().casefold()
+    if chain is None or app not in chain.apps:
+        return []
+    rows = storage.of(db).work_dependencies.chained_after_freeze(
+        lot, chain_apps=list(chain.apps), taker=agent)
+    out: list[dict] = []
+    previous = previous_heads(db, lot, head) if rows else []
+    for row in rows:
+        dependent = int(row["id"])
+        reserved = False
+        if not str(row.get("assignee") or "").strip():
+            reserved = _take(db, row, agent, chain) is None
+        message_id = mail.send(
+            db, work.SYSTEM_SENDER, agent, wake_body(lot, head, row, reserved=reserved,
+                                            previous=previous),
+            kind="event", work_item_id=str(dependent),
+            payload={"chained_sublot": {
+                "dependent": dependent, "blocker": lot, "head": head,
+                "branch": stacked_branch(row, lot), "reserved": reserved}},
+            idempotency_key="chained-sublot:%d:%d:%s" % (dependent, lot, head))
+        out.append({"lot": dependent, "to": agent, "message_id": message_id})
+    return out

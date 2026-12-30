@@ -553,6 +553,34 @@ class WorkDependencies(Contract):
             return []
         return self._landings.for_items(ids)
 
+    def chained_after_freeze(self, blocker_id, *, chain_apps, taker):
+        """#11417 : voir le contrat. Même prédicat que la prise (`exempt_sql`
+        sous le preneur) : le réveil n'annonce que ce que la garde laissera
+        prendre."""
+        from ... import feature_chain
+        chain = feature_chain.of_apps(chain_apps)
+        if chain is None:
+            return []
+        chain = chain.for_taker(taker)
+        if chain.taker is None:
+            return []
+        exempt = feature_chain.exempt_sql
+        return self.db.query(
+            "SELECT w.id, w.title, w.app, w.assignee, w.branch FROM work_items w"
+            " JOIN work_item_dependencies d ON d.work_item_id = w.id"
+            " JOIN work_items b ON b.id = d.blocker_id"
+            " WHERE d.blocker_id = %s"
+            f"   AND w.state = '{lifecycle.REQUESTED}'"
+            "   AND (w.assignee IS NULL OR btrim(w.assignee) = %s)"
+            "   AND to_jsonb(w)->>'external_executor' IS NULL"
+            "   AND " + exempt("w", "b", chain) +
+            "   AND NOT EXISTS (SELECT 1 FROM work_item_dependencies od"
+            "                     JOIN work_items ob ON ob.id = od.blocker_id"
+            "                    WHERE od.work_item_id = w.id"
+            "                      AND NOT " + not_blocking("ob") +
+            "                      AND NOT " + exempt("w", "ob", chain) + ")"
+            " ORDER BY w.id", (int(blocker_id), chain.taker))
+
     def release_unassigned(self, item_ids, *, actor):
         """#1668 : un dépendant NON ASSIGNÉ dont la dernière attente vient de
         tomber repasse `blocked` → `intake` dans la transaction de fermeture.
