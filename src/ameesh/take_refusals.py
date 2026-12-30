@@ -344,7 +344,9 @@ def _reason(ctx: _Context, item: dict, kind: str, holds, waits, footprint) -> tu
             sorted(row["name"] for row in cands), [])
     try:
         cap = ctx.cap()
-        if all(ctx.st.work.count_builds(row["name"]) >= cap for row in ready):
+        # #11418 : sous réglage, les sous-lots d'une fonctionnalité comptent pour un
+        chain = getattr(ctx, "chain_kw", None) or {}
+        if all(ctx.st.work.count_builds(row["name"], **chain) >= cap for row in ready):
             return ("cap", "plafond de %d lots en vol atteint par %s" % (
                 cap, ", ".join(sorted(row["name"] for row in ready))),
                 sorted(row["name"] for row in cands), [])
@@ -411,10 +413,13 @@ def explain(cfg, db, *, now: float | None = None, listing: list | None = None,
     st = storage.of(db)
     if listing is None:
         listing = st.operations.listing()
+    from . import feature_chain
+    chain_kw = feature_chain.resolve(cfg, chain_kw)
     entries = _unassigned(db, cfg, chain_kw)
     if not entries:
         return []
     ctx = _Context(cfg, db, listing, now)
+    ctx.chain_kw = chain_kw
     items = [entry["item"] for entry in entries]
     holds = ctx.holds(items)
     waits = ctx.waits(items)

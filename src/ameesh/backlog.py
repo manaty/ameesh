@@ -1268,7 +1268,11 @@ def roadmap_waiting(db: Db, project: str, *, now: float | None = None) -> list:
     # candidats du projet sont lus. La file elle-même (`unassigned_lots(None)`)
     # couvre tous les projets, sans borne : c'est le coût réel de ce passage,
     # revu au panier #4250.
-    candidates = [item for item in storage.of(db).work.unassigned_lots(None)
+    # #11418 : sous `chained_sublots`, la file offre aussi le sous-lot suivant
+    # d'une fonctionnalité (même lecture que la prise)
+    from . import feature_chain
+    chain_kw = feature_chain.kwargs(getattr(db, "cfg", None))
+    candidates = [item for item in storage.of(db).work.unassigned_lots(None, **chain_kw)
                   if _lot_project(item) == project]
     holds = _take_holds(db, candidates)
     out = [item for item in candidates
@@ -1284,7 +1288,8 @@ def roadmap_waiting(db: Db, project: str, *, now: float | None = None) -> list:
         if not out:
             return []
     from . import project_plan
-    out = project_plan.eligible(db, out, cfg=getattr(db, "cfg", None), now=stamp)
+    out = project_plan.eligible(db, out, cfg=getattr(db, "cfg", None), now=stamp,
+                                chain_kw=chain_kw)
     return sous_utilisation.waiting_project_lots(out, db=db, now=stamp)
 
 
@@ -1737,7 +1742,7 @@ def _still_free(st, item_id) -> bool:
             and item.get("state") in lifecycle.ACTIVE)
 
 
-def _cap_reached(st, agent: str, cap: int) -> bool:
+def _cap_reached(st, agent: str, cap: int, chain_kw: dict | None = None) -> bool:
     """§4 : l'agent est-il au plafond d'en-cours ?
 
     Distingue, après un refus `None` de `assign_capped` sur un lot encore
@@ -1745,8 +1750,9 @@ def _cap_reached(st, agent: str, cap: int) -> bool:
     refus sous verrou — dépendance apparue (L165) : passer au lot suivant.
     Relecture hors du verrou de la prise : un agent redescendu entre-temps fait
     seulement retenter la prise, un agent remonté au plafond est refusé de
-    nouveau par `assign_capped`."""
-    return st.work.count_builds(agent) >= cap
+    nouveau par `assign_capped`. #11418 : `chain_kw`, le réglage lu par la
+    passe — les sous-lots d'une fonctionnalité y comptent pour un."""
+    return st.work.count_builds(agent, **(chain_kw or {})) >= cap
 
 
 def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE_IDLE_S,
@@ -2071,7 +2077,7 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
             # §4 canon : plafond de lots en build par agent — la prise
             # automatique refuse au-delà (le témoin concurrent est dans
             # le stockage : `assign_capped` recompte sous le verrou de l'agent)
-            if st.work.count_builds(row["name"]) >= cap():
+            if st.work.count_builds(row["name"], **chain_kw()) >= cap():
                 continue
             agent = registry.get(db, row["name"])
             if agent is None:
@@ -2145,7 +2151,7 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
                         lots.remove(item)
                         project_plan.mark_taken(plan_snapshots, item["id"])
                         continue        # pris entre-temps : lot suivant
-                    if _cap_reached(st, check["assignee"], cap()):
+                    if _cap_reached(st, check["assignee"], cap(), chain_kw()):
                         break           # agent au plafond : au suivant
                     continue            # refus sous verrou : lot suivant
                 lots.remove(item)
@@ -2234,7 +2240,7 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
         if not take_allowed(row):
             continue
         # §4 : le plafond de lots en build vaut aussi pour la file
-        if st.work.count_builds(row["name"]) >= cap():
+        if st.work.count_builds(row["name"], **chain_kw()) >= cap():
             continue
         agent = registry.get(db, row["name"])
         if agent is None:
@@ -2279,7 +2285,7 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
                 if not _still_free(st, item["id"]):
                     queue.remove(item)
                     continue                # pris entre-temps : élément suivant
-                if _cap_reached(st, check["assignee"], cap()):
+                if _cap_reached(st, check["assignee"], cap(), chain_kw()):
                     break                   # agent au plafond : au suivant
                 continue                    # refus sous verrou : élément suivant
             queue.remove(item)

@@ -134,7 +134,12 @@ def evaluate(rows, *, project, rule=None, holds=None, now=None, can_take=None, p
                 reasons.append("%s: %s" % (kind, ", ".join("#%s" % i for i in row[key])))
         if not reasons and can_take is not None and not can_take(row):
             reasons.append("not takeable by this dispatcher")
-        entries.append(dict(row, ready=not reasons, waiting=reasons))
+        entry = dict(row, ready=not reasons, waiting=reasons)
+        # #11418 : prêt, mais pour le seul agent de sa fonctionnalité
+        owner = str(row.get("chain_owner") or "").strip()
+        if owner:
+            entry["reserved_to"] = owner
+        entries.append(entry)
     bugs = sorted(int(r["id"]) for r in entries if r["ready"] and r["type"] == "bug")
     if bugs and phase:
         for row in entries:
