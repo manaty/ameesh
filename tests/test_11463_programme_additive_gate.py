@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import subprocess
 import unittest
 from unittest import mock
 
@@ -148,19 +150,20 @@ class FrozenBindingTests(unittest.TestCase):
     def setUp(self):
         self.repo = _Repo(self)
 
-    def commit(self, sql, *, rejects=False, restore="DROP TABLE public.fresh;\n"):
-        entry = {"checksum": hashlib.sha256(sql.encode()).hexdigest(), "lot": LOT,
-                 "restore": RESTORE}
+    def commit(self, sql, *, rejects=False, restore="DROP TABLE public.fresh;\n",
+               lot=LOT, restore_path=RESTORE):
+        entry = {"checksum": hashlib.sha256(sql.encode()).hexdigest(), "lot": lot,
+                 "restore": restore_path}
         if rejects is not None:
             entry["rejects_previous_writes"] = rejects
-        self.repo.put(RESTORE, restore)
+        self.repo.put(restore_path, restore)
         self.repo.put(PATH, sql)
         self.repo.put(sm.POLICY_PATH, json.dumps({
             "schema": "ameesh-staging-migrations/1", "sign_at_freeze": True,
             "declarations": {PATH: entry}}))
         return self.repo.commit()
 
-    def gate(self, reviewed, gated):
+    def gate(self, reviewed, gated, path=PATH):
         searched = []
 
         def covers(lot):
@@ -171,7 +174,7 @@ class FrozenBindingTests(unittest.TestCase):
             searched.append(lot)
             return [], []
 
-        report = sm.inventory(sm.GitTree(str(self.repo.path), gated), [PATH],
+        report = sm.inventory(sm.GitTree(str(self.repo.path), gated), [path],
                               signed_decision=lambda *a, **k: False,
                               find_candidates=find, programme_covers=covers)
         return report["files"][0]
@@ -208,6 +211,77 @@ class FrozenBindingTests(unittest.TestCase):
         row = self.gate(reviewed, gated)
         self.assertFalse(row["allowed"])
         self.assertIn("declaration differs from the one reviewed", row["reason"])
+
+    def test_restore_modified_after_review_is_not_covered(self):
+        reviewed = self.commit(ADDITIVE, restore="DROP TABLE public.fresh;\n")
+        gated = self.commit(
+            ADDITIVE, restore="DROP TABLE public.fresh; DROP TABLE public.legacy;\n")
+        row = self.gate(reviewed, gated)
+        self.assertFalse(row["allowed"])
+        self.assertIn("restore file", row["reason"])
+
+    def test_restore_reference_changed_after_review_is_not_covered(self):
+        reviewed = self.commit(ADDITIVE)
+        other = "supabase/rollbacks/901_other_restore.sql"
+        gated = self.commit(ADDITIVE, restore="-- other restore\n",
+                            restore_path=other)
+        row = self.gate(reviewed, gated)
+        self.assertFalse(row["allowed"])
+        self.assertIn("declaration differs from the one reviewed", row["reason"])
+        self.assertIn("restore reference differs", row["reason"])
+
+    def test_frozen_declaration_lot_is_the_controlled_carrier_lot(self):
+        reviewed = self.commit(ADDITIVE, lot=LOT + 1)
+        gated = self.commit(ADDITIVE)
+        row = self.gate(reviewed, gated)
+        self.assertFalse(row["allowed"])
+        self.assertIn("frozen carrier lot", row["reason"])
+
+    def test_legitimate_renumbering_with_restore_passes(self):
+        base = self.repo.commit()
+        old_sql = "-- 901 fresh\n" + ADDITIVE
+        old_restore = "-- 901 restore\nDROP TABLE public.fresh;\n"
+        reviewed = self.commit(old_sql, restore=old_restore)
+        new_path = "supabase/migrations/850_fresh.sql"
+        new_restore = "supabase/rollbacks/850_fresh_restore.sql"
+        new_sql = "-- 850 fresh\n" + ADDITIVE
+        new_restore_text = "-- 850 restore\nDROP TABLE public.fresh;\n"
+        (self.repo.path / PATH).unlink()
+        (self.repo.path / RESTORE).unlink()
+        self.repo.put(new_path, new_sql)
+        self.repo.put(new_restore, new_restore_text)
+        entry = {"checksum": hashlib.sha256(new_sql.encode()).hexdigest(),
+                 "lot": LOT, "restore": new_restore,
+                 "rejects_previous_writes": False}
+        self.repo.put(sm.POLICY_PATH, json.dumps({
+            "schema": "ameesh-staging-migrations/1", "sign_at_freeze": True,
+            "declarations": {new_path: entry}}))
+        self.repo.git("add", "-A")
+        tree = self.repo.git("write-tree")
+        message = "\n".join([
+            "Integration train",
+            "",
+            json.dumps({"source": "github.com/o/r", "target": "main",
+                        "base": base, "nonce": "n",
+                        "members": [[LOT, 1, "main", 1, reviewed,
+                                     "github.com/o/r"]]}, sort_keys=True),
+            "",
+            "ameesh-migration: %d 901 850" % LOT,
+            sm.trace_line(PATH, new_path, LOT),
+            sm.trace_line(RESTORE, new_restore, LOT),
+            "ameesh-work: %d" % LOT,
+        ]) + "\n"
+        env = dict(os.environ, GIT_AUTHOR_NAME="ameesh train",
+                   GIT_AUTHOR_EMAIL="train@ameesh.invalid",
+                   GIT_COMMITTER_NAME="ameesh train",
+                   GIT_COMMITTER_EMAIL="train@ameesh.invalid")
+        proc = subprocess.run(
+            ["git", "-C", str(self.repo.path), "commit-tree", tree,
+             "-p", base, "-p", reviewed],
+            input=message, text=True, capture_output=True, check=True, env=env)
+        gated = proc.stdout.strip()
+        row = self.gate(reviewed, gated, new_path)
+        self.assertTrue(row["allowed"], row)
 
 
 class GateVerdictTests(unittest.TestCase):

@@ -1433,6 +1433,46 @@ def _declaration_for(path, declarations, checksum, renumbered):
     return {}, path
 
 
+def _call_programme_covers(callback, lot, path, checksum, *, declaration,
+                           read_file, renumbered):
+    """Pass the effective declaration and gated tree reader to a programme
+    coverage callback that accepts them; legacy three-argument callbacks keep
+    working."""
+    try:
+        parameters = inspect.signature(callback).parameters
+    except (TypeError, ValueError):
+        return callback(lot, path, checksum)
+    values = {"declaration": declaration, "read_file": read_file,
+              "renumbered": renumbered}
+    if any(parameter.kind == inspect.Parameter.VAR_KEYWORD
+           for parameter in parameters.values()):
+        kwargs = values
+    else:
+        kwargs = {name: value for name, value in values.items()
+                  if name in parameters and parameters[name].kind in
+                  (inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                   inspect.Parameter.KEYWORD_ONLY)}
+    return callback(lot, path, checksum, **kwargs)
+
+
+def _call_frozen_bind(binder, path, checksum, verdict, **context):
+    """Call a frozen binding with the gate context it accepts; a legacy
+    three-argument binder keeps working."""
+    try:
+        parameters = inspect.signature(binder).parameters
+    except (TypeError, ValueError):
+        return binder(path, checksum, verdict)
+    if any(parameter.kind == inspect.Parameter.VAR_KEYWORD
+           for parameter in parameters.values()):
+        kwargs = context
+    else:
+        kwargs = {name: value for name, value in context.items()
+                  if name in parameters and parameters[name].kind in
+                  (inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                   inspect.Parameter.KEYWORD_ONLY)}
+    return binder(path, checksum, verdict, **kwargs)
+
+
 def _restore_present(declaration, read_file):
     """The declaration names a nonempty frozen ``*_restore.sql`` file."""
     restore = declaration.get("restore")
@@ -1511,7 +1551,10 @@ def check(path, data, policy, *, read_file, signed_decision, proves_new=None,
             if not restore_ok:
                 programme_why = "programme/1 not applicable: nonempty frozen *_restore.sql required"
             else:
-                covered = programme_covers(lot, path, checksum)
+                covered = _call_programme_covers(
+                    programme_covers, lot, path, checksum,
+                    declaration=declaration, read_file=read_file,
+                    renumbered=renumbered)
                 if covered:
                     return Classification(
                         result.kind, result.reasons + (
@@ -1557,26 +1600,190 @@ class _ProgrammeVerdict:
         return self.covered
 
 
-def _frozen_binding(repo, frozen):
-    """#11463 (B mty-amh-impl-11): the gated file and its declaration must be
-    those of the carrier lot's frozen head whose reviews were checked: a
-    migration of the same logical name with this exact sum, declared there
-    with this checksum, ``rejects_previous_writes: false`` and a nonempty
-    restore. A later edit (new sum, re-declared) is not covered."""
+def _frozen_binding(repo, frozen, carrier_lot=None, *, lot=None):
+    """#11463 (B mty-amh-impl-11): the gated file, the declaration it uses and
+    the restore file it actually uses must be those of the carrier lot's
+    frozen head whose reviews were checked: a migration of the same logical
+    name with this exact sum (or its authenticated deterministic train
+    renumbering), declared for the controlled carrier lot with this checksum,
+    ``rejects_previous_writes: false``, a restore reference and nonempty
+    restore bytes that match the reviewed freeze (or its authenticated
+    deterministic renumbering). A later edit of the SQL, declaration, restore
+    reference or restore bytes is not covered."""
+    if carrier_lot is None:
+        carrier_lot = lot
     tree = GitTree(repo, frozen)
 
-    def bind(path, checksum, verdict):
-        frozen_paths = [p for p, digest in tree.logical_sums(logical_name(path)).items()
-                        if digest == checksum]
-        if len(frozen_paths) != 1:
-            return _ProgrammeVerdict(False, "%s with this sum is not the file reviewed at "
-                                     "the lot's frozen head %s" % (path, frozen[:12]))
-        entry = (tree.policy().get("declarations") or {}).get(frozen_paths[0])
-        if (not isinstance(entry, dict) or entry.get("checksum") != checksum
-                or entry.get("rejects_previous_writes", True) is not False
-                or not _restore_present(entry, tree.read)):
-            return _ProgrammeVerdict(False, "%s: declaration differs from the one reviewed "
-                                     "at the lot's frozen head %s" % (path, frozen[:12]))
+    def refusal(path, text):
+        return _ProgrammeVerdict(False, text)
+
+    def bind(path, checksum, verdict, declaration=None, read_file=None,
+             lot=None, renumberings=None):
+        expected_lot = carrier_lot if carrier_lot is not None else lot
+        if expected_lot is None and isinstance(declaration, dict):
+            expected_lot = declaration.get("lot")
+        records = list(renumberings or ())
+        frozen_paths = tree.logical_sums(logical_name(path))
+        exact = [p for p, digest in frozen_paths.items() if digest == checksum]
+        matched_path, migration_record = None, None
+        if len(exact) == 1:
+            matched_path = exact[0]
+        elif not exact:
+            current_bytes = None
+            if read_file is not None:
+                try:
+                    current_bytes = read_file(path)
+                except Exception:  # noqa: BLE001 - unreadable: not covered
+                    current_bytes = None
+            if (current_bytes is not None
+                    and hashlib.sha256(current_bytes).hexdigest() == checksum):
+                matches = []
+                for frozen_path in sorted(frozen_paths):
+                    candidates = [item for item in records
+                                  if getattr(item, "old", None) == frozen_path
+                                  and getattr(item, "new", None) == path]
+                    identities = {(item.old, item.new, item.lot, item.commit,
+                                   item.frozen) for item in candidates}
+                    if len(identities) != 1:
+                        continue
+                    record = candidates[0]
+                    if expected_lot is not None and record.lot != expected_lot:
+                        continue
+                    same_train = [item for item in records
+                                  if item.commit == record.commit
+                                  and item.lot == record.lot]
+                    names = migrations.renumber_basenames(sorted(
+                        (item.old, item.new) for item in same_train))
+                    old_number = migrations.numbered_basename_number(record.old)
+                    new_number = migrations.numbered_basename_number(record.new)
+                    if (old_number is not None and new_number is not None
+                            and migrations.renumber_equivalent(
+                                tree.read(frozen_path), current_bytes,
+                                old_number, new_number, names)):
+                        matches.append((frozen_path, record))
+                if len(matches) == 1:
+                    matched_path, migration_record = matches[0]
+        if matched_path is None:
+            return refusal(path, "%s with this sum is not the file reviewed at "
+                           "the lot's frozen head %s" % (path, frozen[:12]))
+        frozen_sum = hashlib.sha256(tree.read(matched_path)).hexdigest()
+        declarations = tree.policy().get("declarations") or {}
+        entry = declarations.get(matched_path) if isinstance(declarations, dict) else None
+        if (not isinstance(entry, dict) or entry.get("checksum") != frozen_sum
+                or entry.get("rejects_previous_writes") is not False):
+            return refusal(path, "%s: declaration differs from the one reviewed "
+                           "at the lot's frozen head %s" % (path, frozen[:12]))
+        if type(expected_lot) is not int or expected_lot <= 0:
+            return refusal(path, "%s: declaration differs from the one reviewed "
+                           "at the lot's frozen head %s: carrier lot required"
+                           % (path, frozen[:12]))
+        entry_lot = entry.get("lot")
+        if type(entry_lot) is not int or entry_lot != expected_lot:
+            return refusal(path, "%s: declaration differs from the one reviewed "
+                           "at the lot's frozen head %s: frozen carrier lot %r is "
+                           "not the controlled lot %s"
+                           % (path, frozen[:12], entry_lot, expected_lot))
+        try:
+            frozen_restore_ok = _restore_present(entry, tree.read)
+        except Refused:
+            frozen_restore_ok = False
+        if not frozen_restore_ok:
+            return refusal(path, "%s: declaration differs from the one reviewed "
+                           "at the lot's frozen head %s" % (path, frozen[:12]))
+        if declaration is None:
+            return _ProgrammeVerdict(
+                True, "%s, file and declaration reviewed at %s"
+                % (verdict.reason, frozen[:12]), verdict.decision)
+        if not isinstance(declaration, dict):
+            return refusal(path, "%s: declaration differs from the one reviewed "
+                           "at the lot's frozen head %s" % (path, frozen[:12]))
+        current_lot = declaration.get("lot")
+        if type(current_lot) is not int or current_lot != expected_lot:
+            return refusal(path, "%s: declaration differs from the one reviewed "
+                           "at the lot's frozen head %s: carrier lot %r is not "
+                           "the controlled lot %s"
+                           % (path, frozen[:12], current_lot, expected_lot))
+        if (declaration.get("checksum") != checksum
+                or declaration.get("rejects_previous_writes") is not False):
+            return refusal(path, "%s: declaration differs from the one reviewed "
+                           "at the lot's frozen head %s" % (path, frozen[:12]))
+        if read_file is None:
+            return refusal(path, "%s: current restore unreadable" % path)
+        try:
+            current_restore_ok = _restore_present(declaration, read_file)
+        except Refused:
+            current_restore_ok = False
+        if not current_restore_ok:
+            return refusal(path, "%s: declaration differs from the one reviewed "
+                           "at the lot's frozen head %s: restore required"
+                           % (path, frozen[:12]))
+        frozen_restore = entry["restore"]
+        current_restore = declaration["restore"]
+        selected = [item for item in (migration_record,) if item is not None]
+        restore_record = None
+        if current_restore != frozen_restore:
+            candidates = [item for item in records
+                          if getattr(item, "old", None) == frozen_restore
+                          and getattr(item, "new", None) == current_restore
+                          and (expected_lot is None or item.lot == expected_lot)]
+            identities = {(item.old, item.new, item.lot, item.commit,
+                           item.frozen) for item in candidates}
+            if len(identities) != 1:
+                return refusal(path, "%s: declaration differs from the one "
+                               "reviewed at the lot's frozen head %s: restore "
+                               "reference differs" % (path, frozen[:12]))
+            restore_record = candidates[0]
+            selected.append(restore_record)
+        names = {}
+        seen = set()
+        for record in selected:
+            key = (record.commit, record.lot)
+            if key in seen:
+                continue
+            seen.add(key)
+            same_train = [item for item in records
+                          if item.commit == record.commit
+                          and item.lot == record.lot]
+            names.update(migrations.renumber_basenames(sorted(
+                (item.old, item.new) for item in same_train)))
+        pattern = None
+        if names:
+            pattern = re.compile("|".join(re.escape(name) for name in
+                                          sorted(names, key=len, reverse=True)))
+        normalized_entry = _substitute_declaration(entry, pattern, names)
+
+        def core(value):
+            return {key: item for key, item in value.items()
+                    if key not in ("decision", "approval_option", "checksum")}
+
+        if core(normalized_entry) != core(declaration):
+            detail = ""
+            if normalized_entry.get("restore") != declaration.get("restore"):
+                detail = ": restore reference differs"
+            return refusal(path, "%s: declaration differs from the one reviewed "
+                           "at the lot's frozen head %s%s"
+                           % (path, frozen[:12], detail))
+        frozen_restore_bytes = tree.read(frozen_restore)
+        current_restore_bytes = read_file(current_restore)
+        old_number = migrations.numbered_basename_number(frozen_restore)
+        new_number = migrations.numbered_basename_number(current_restore)
+        restore_ok = False
+        if current_restore == frozen_restore:
+            if frozen_restore_bytes == current_restore_bytes:
+                restore_ok = True
+            elif old_number is not None and new_number is not None:
+                restore_ok = migrations.renumber_equivalent(
+                    frozen_restore_bytes, current_restore_bytes,
+                    old_number, new_number, names)
+        elif (restore_record is not None and old_number is not None
+                and new_number is not None):
+            restore_ok = migrations.renumber_equivalent(
+                frozen_restore_bytes, current_restore_bytes,
+                old_number, new_number, names)
+        if not restore_ok:
+            return refusal(path, "%s: declaration differs from the one reviewed "
+                           "at the lot's frozen head %s: restore file %s differs"
+                           % (path, frozen[:12], current_restore))
         return _ProgrammeVerdict(True, "%s, file and declaration reviewed at %s"
                                  % (verdict.reason, frozen[:12]), verdict.decision)
     return bind
@@ -2970,7 +3177,8 @@ def inventory(tree, paths, *, signed_decision, allow_deferrals=False,
     # #11463: one programme coverage read per carrier lot.
     covers, probe = {}, {}
 
-    def covered(lot, path, checksum):
+    def covered(lot, path, checksum, declaration=None, read_file=None,
+                renumbered=None):
         # The lot's coverage is read once; its binding to the reviewed frozen
         # head (`bind`, B mty-amh-impl-11) is checked for each file.
         if lot not in covers:
@@ -2982,7 +3190,9 @@ def inventory(tree, paths, *, signed_decision, allow_deferrals=False,
         bind = getattr(verdict, "bind", None)
         if verdict and bind is not None:
             try:
-                verdict = bind(path, checksum, verdict)
+                verdict = _call_frozen_bind(
+                    bind, path, checksum, verdict, declaration=declaration,
+                    read_file=read_file, lot=lot, renumberings=renumberings)
             except Exception as exc:  # noqa: BLE001 - doubt: not covered
                 verdict = _ProgrammeVerdict(False, "frozen binding unreadable: %s" % exc)
         probe["verdict"] = verdict
@@ -3144,7 +3354,7 @@ def check_inventory(repo, sha, project, paths, *, cfg=None, connection=None, all
             if local is None:
                 return _ProgrammeVerdict(False, "frozen head %s of #%s not readable here"
                                          % (frozen[:12] or "?", lot))
-            bind = _frozen_binding(local, frozen)
+            bind = _frozen_binding(local, frozen, lot)
         return _ProgrammeVerdict(True, out.get("reason") or "", out.get("decision"), bind)
 
     try:
