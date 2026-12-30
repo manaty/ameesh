@@ -1993,7 +1993,7 @@ def _sign(db, view: dict, text: str, option: str | None, human: str, *,
           standing: bool = False) -> dict:
     """La preuve d'une réponse signée : approbation `mesh_approvals` (clé de
     rôle `owner`) sur l'empreinte de la réponse, CONSOMMÉE par la décision.
-    #7631 : `meta.signed_by` (owner | avatar) et `meta.accord` disent qui a
+    #7631 : `meta.signed_by` (owner | avatar | delegated) et les métadonnées associées disent qui a
     tenu la clé et sur quel accord. #7684 : avec `standing`, la signature
     passe d'abord la porte (`journal decision-sign`, action liée à la
     décision et à l'empreinte de la réponse) et y réserve le grant ; la
@@ -2053,6 +2053,9 @@ def _sign(db, view: dict, text: str, option: str | None, human: str, *,
                  "operation": decision_operation(view)},
                 **({"agent": signer["agent"], "accord": signer["accord"]}
                    if signer["by"] == SIGNED_BY_AVATAR else {}),
+                **({"agent": signer["agent"], "delegation": signer["delegation"],
+                    "delegation_decision": signer["decision"]}
+                   if signer["by"] == SIGNED_BY_DELEGATED else {}),
                 **({"standing": reservation} if reservation else {}))
     if key_path:
         try:

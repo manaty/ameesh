@@ -174,6 +174,8 @@ def journal(db: Db, *, since_ts: float, until_ts: float) -> dict:
             "decision": int(decision) if decision.isdigit() else None,
             "approval_id": int(row["id"]), "approver": row.get("approver"),
             "signed_by": signed_by, "agent": meta.get("agent"),
+            "delegation": meta.get("delegation"),
+            "delegation_decision": meta.get("delegation_decision"),
             "accord": meta.get("accord") or ({"grant": standing["grant"]}
                                              if standing.get("grant") else None),
             "grant": standing.get("grant"), "reservation": standing.get("reservation"),
@@ -182,13 +184,15 @@ def journal(db: Db, *, since_ts: float, until_ts: float) -> dict:
             "proof": None, "ts": row.get("consumed_ts"),
         }
         gestures.append(entry)
-        if signed_by not in ("owner", "avatar"):
+        if (signed_by not in ("owner", "avatar", "delegated")
+                or (signed_by == "delegated" and not (meta.get("agent")
+                    and meta.get("delegation") and meta.get("delegation_decision")))):
             signals.append({
                 "code": UNRECORDED_SIGNER, "decision": entry["decision"],
                 "approval_id": entry["approval_id"], "approver": entry["approver"],
                 "ts": entry["ts"],
                 "reason": "decision signed with the key of %s without saying who held "
-                          "it (owner or avatar)" % entry["approver"]})
+                          "it (owner, avatar or delegate)" % entry["approver"]})
     recorded = _recorded_tokens(gestures)
     for deploy in _detected_prod_deploys(since_ts, until_ts):
         if _deploy_tokens(deploy) & recorded:

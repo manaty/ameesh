@@ -124,12 +124,18 @@ def delegable_additive_sums(repo: str, sha: str, paths) -> dict[str, str]:
             declaration = declarations.get(path)
             if not isinstance(declaration, dict) or declaration.get("checksum") != digest:
                 raise SignatureError("%s: frozen declaration checksum mismatch" % path)
+            if type(declaration.get("lot")) is not int or declaration["lot"] <= 0:
+                raise SignatureError("%s: carrier lot required" % path)
             proves_new, proves_revoke = staging_migrations._history_prover(tree, path)
             classification = staging_migrations.classify(
                 data.decode("utf-8"), policy, proves_new=proves_new, proves_revoke=proves_revoke)
             if (declaration.get("rejects_previous_writes", False) is not False
                     or (classification.creates_trigger and "rejects_previous_writes" not in declaration)):
                 raise SignatureError("%s: previous writes must be accepted" % path)
+            if classification.creates_trigger and (
+                    not isinstance(declaration.get("previous_writes_justification"), str)
+                    or not declaration["previous_writes_justification"].strip()):
+                raise SignatureError("%s: trigger justification required" % path)
             if classification.kind != "additive":
                 raise SignatureError("%s: migration is not proven additive" % path)
             restore = declaration.get("restore")

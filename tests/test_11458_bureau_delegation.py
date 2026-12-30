@@ -117,7 +117,7 @@ class DelegableMigrationTest(unittest.TestCase):
         repo.put(restore, "DROP TABLE public.fresh;\n")
         repo.put(migration_signature.staging_migrations.POLICY_PATH, json.dumps({
             "schema": "ameesh-staging-migrations/1", "sign_at_freeze": True,
-            "declarations": {path: {"checksum": digest, "rejects_previous_writes": False,
+            "declarations": {path: {"checksum": digest, "lot": 10, "rejects_previous_writes": False,
                                     "restore": restore}}}))
         sha = repo.commit()
         sums = migration_signature.logical_sums({path: digest})
@@ -144,7 +144,7 @@ class DelegableMigrationTest(unittest.TestCase):
         repo.put(restore, "DROP FUNCTION public.fresh();\n")
         repo.put(migration_signature.staging_migrations.POLICY_PATH, json.dumps({
             "schema": "ameesh-staging-migrations/1",
-            "declarations": {path: {"checksum": digest, "restore": restore}}}))
+            "declarations": {path: {"checksum": digest, "lot": 10, "restore": restore}}}))
         sha = repo.commit()
         self.assertTrue(migration_signature.delegable_additive_sums(str(repo.path), sha, [path]))
 
@@ -178,7 +178,7 @@ class DelegableMigrationTest(unittest.TestCase):
     def test_requires_frozen_additive_file_checksum_and_restore(self):
         path = "migrations/123_add.sql"
         data = b"CREATE TABLE sample (id integer);"
-        declaration = {"checksum": hashlib.sha256(data).hexdigest(),
+        declaration = {"checksum": hashlib.sha256(data).hexdigest(), "lot": 10,
                        "rejects_previous_writes": False, "restore": "migrations/123_restore.sql"}
         tree = mock.Mock()
         tree.policy.return_value = dict(migration_signature.staging_migrations.load_policy(),
@@ -189,7 +189,7 @@ class DelegableMigrationTest(unittest.TestCase):
             del declaration["rejects_previous_writes"]
             self.assertTrue(migration_signature.delegable_additive_sums("repo", "sha", [path]))
             declaration["rejects_previous_writes"] = False
-            for change in ({"checksum": "wrong"}, {"rejects_previous_writes": True},
+            for change in ({"lot": 0}, {"checksum": "wrong"}, {"rejects_previous_writes": True},
                            {"rejects_previous_writes": None}, {"restore": "../123_restore.sql"}):
                 with self.subTest(change=change), mock.patch.dict(declaration, change), \
                      self.assertRaises(migration_signature.SignatureError):
@@ -234,6 +234,13 @@ class BureauSignedIntegrationTest(_Base):
         self.assertNotIn("delegated", guard[0]["body"])
         self.assertEqual(signed["answer"]["signer"], {"by": "owner"})
         self.assertTrue(decisions.verify_proof(self.db, signed)[0])
+        from ameesh import reserved_gestures
+        import time
+        journal = reserved_gestures.journal(self.db, since_ts=0, until_ts=time.time() + 1)
+        entry = next(g for g in journal["gestures"] if g.get("decision") == view["id"])
+        self.assertEqual((entry["signed_by"], entry["agent"], entry["delegation"],
+                          entry["delegation_decision"]), ("delegated", "bureau", "§10", 272525))
+        self.assertFalse(any(s.get("approval_id") == entry["approval_id"] for s in journal["signals"]))
         with self.assertRaisesRegex(decisions.DecisionError, "closed decision"):
             self.answer(view["id"], "a — saisi par le bureau, délégation §10, #272525", key_path=self.private, signer=signer)
         self.assertTrue(decisions.verify_proof(self.db, dict(signed, category="prod"))[0])

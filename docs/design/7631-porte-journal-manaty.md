@@ -107,8 +107,10 @@ Accord d'une décision (point 4, validé par le bureau le 17/11) : forme (a)
   reclassement par un humain ou un avatar (`decide reclassify <id>
   key-provenance`, jamais l'inverse), ou au doute le texte (clé owner,
   provenance). Elle ne sera jamais couverte par un grant.
-- En base : `mesh_approvals.meta.signed_by` (`owner` | `avatar`), avec `agent`
-  et `accord` pour l'avatar ; la réponse gardée porte `signer`. Pour l'avatar,
+- En base : `mesh_approvals.meta.signed_by` (`owner` | `avatar` | `delegated`), avec `agent`
+  et `accord` pour l'avatar ; pour la délégation, `agent`, `delegation` et
+  `delegation_decision` identifient le signataire et sa décision. La réponse
+  déléguée garde le document compatible owner. Pour l'avatar,
   `signer` entre dans l'empreinte signée (le changer casse la preuve) ; les
   réponses d'avant et celles de l'owner gardent leur document signé.
 - La vue `ameesh_decision_proofs` n'est pas modifiée : le contrat du rôle
@@ -122,8 +124,8 @@ Accord d'une décision (point 4, validé par le bureau le 17/11) : forme (a)
 (`reserved_gestures.journal`) : pour la période, les actions des opérations
 `prod-deploy`, `spend`, `publish`, `decision-sign(-key)` — proposant,
 approbateur, accord (go cité par le reçu, ou grant), reçu, issue — et les
-décisions signées avec une clé owner, par l'owner ou par son avatar (agent,
-accord).
+décisions signées avec une clé owner, par l'owner, son avatar (agent,
+accord), ou un délégué (agent et décision de délégation).
 
 Signalé : une décision signée dont la preuve ne dit pas qui a tenu la clé
 (`decision_signer_unrecorded` : avant #7631, ou hors de `ameesh decide`).
