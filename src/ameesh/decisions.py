@@ -1569,8 +1569,10 @@ def answer_document(view: dict, text: str, option: str | None, human: str,
                                               "digest": plan["digest"]}
     # #7631 : seule une signature d'avatar entre dans le document (agent et
     # accord) ; une réponse de l'owner, ou d'avant, garde son document
-    if signer and signer.get("by") == SIGNED_BY_AVATAR:
+    if signer and signer.get("by") in (SIGNED_BY_AVATAR, SIGNED_BY_BUREAU):
         document["signer"] = signer
+        if signer.get("by") == SIGNED_BY_BUREAU:
+            document["request"]["category"] = view.get("category")
     return document
 
 
@@ -1663,6 +1665,7 @@ def validate_signed_deposit(view: dict, record: dict | None) -> None:
 #: #7631 : qui a tenu la clé owner pour une réponse signée
 SIGNED_BY_OWNER = "owner"
 SIGNED_BY_AVATAR = "avatar"
+SIGNED_BY_BUREAU = "bureau"
 #: opérations du mode journal (#7631) : une décision qui porte sur la clé
 #: owner ou une attestation de provenance n'est jamais couverte par un grant
 OP_DECISION_SIGN = "decision-sign"
@@ -1790,6 +1793,34 @@ def avatar_answerer(cfg: Config, db, accord: dict) -> tuple[Answerer, dict]:
                             "(section `avatar` of its card); only a human answers a "
                             "decision request" % (name or "?"))
     return Answerer(human, "cli"), {"by": SIGNED_BY_AVATAR, "agent": name, "accord": accord}
+
+
+def bureau_answerer(cfg: Config, db) -> tuple[Answerer, dict]:
+    """Explicit section 10 delegation: only a bound bureau session."""
+    try:
+        binding = identity.require_bound(cfg, db, what="bureau delegation")
+    except ValueError as exc:
+        raise DecisionError(str(exc)) from exc
+    if binding.name != "bureau":
+        raise DecisionError("bureau delegation is reserved for the bureau session")
+    human = avatar_human(cfg, binding.name)
+    if not human:
+        raise DecisionError("bureau has no declared human avatar")
+    return Answerer(human, "cli"), {"by": SIGNED_BY_BUREAU, "agent": binding.name,
+                                    "delegation": "§10", "decision": 272525}
+
+
+def check_bureau_delegation(view: dict, signer: dict, text: str, key_path: str | None) -> None:
+    """Fail closed for undeclared categories and structured reserved requests."""
+    if signer.get("agent") != "bureau" or not key_path:
+        raise DecisionError("bureau delegation requires the bureau and an owner key")
+    if view.get("category") != "courante":
+        raise DecisionError("bureau delegation requires category courante")
+    question = str(view.get("question") or "")
+    if any(marker in question for marker in ("prod-go/", "prod-op/", "programme/")) or view.get("key_provenance"):
+        raise DecisionError("bureau delegation refuses production, programme and key decisions")
+    if not text.endswith(" — saisi par le bureau, délégation §10"):
+        raise DecisionError("bureau delegation requires its signed mention")
 
 
 def batch_avatar(cfg: Config, db) -> tuple[str, str]:
@@ -2807,7 +2838,12 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
                             "withdraw it and ask again with the question itself"
                             % (view["id"], view.get("question") or ""))
     standing_signature = False
-    if signer is not None:
+    if signer is not None and signer.get("by") == SIGNED_BY_BUREAU:
+        who, expected_signer = bureau_answerer(cfg, db)
+        if signer != expected_signer or human != who.human:
+            raise DecisionError("bureau delegation identity mismatch")
+        check_bureau_delegation(view, signer, text, key_path)
+    elif signer is not None:
         if not key_path:
             raise DecisionError("an avatar signs with the owner key (--key), on an accord "
                                 "(--accord)")
@@ -3572,7 +3608,7 @@ def cmd_ask(cfg: Config, argv: list[str]) -> int:
     parser.add_argument("--domain", default="decision", help="configured validation authority domain")
     parser.add_argument("--category", default=None,
                         help="#11408: on a lot covered by a signed programme, the owner "
-                             "category (prod, depense, publication, donnees, securite, "
+                             "category (courante, prod, depense, publication, donnees, securite, "
                              "vie-privee); any other question goes to the pilot")
     parser.add_argument("--issue", action="append", default=[], help="related issue URL (repeatable)")
     parser.add_argument("--key-provenance", action="store_true",
@@ -3674,6 +3710,8 @@ def cmd_answer(cfg: Config, argv: list[str]) -> int:
                         help="#7631: the human's avatar signs with --key on this accord "
                              "(the go in the journal, or grant:ID for a standing "
                              "approval of decision-sign; #7684)")
+    parser.add_argument("--bureau-delegation", action="store_true",
+                        help="sign a courante decision under the bureau delegation")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     decision_id = _decision_id(args.id)
@@ -3687,7 +3725,11 @@ def cmd_answer(cfg: Config, argv: list[str]) -> int:
     try:
         accord = parse_accord(args.accord)
         signer = None
-        if accord is not None:
+        if args.bureau_delegation:
+            if accord is not None or not args.key:
+                raise DecisionError("--bureau-delegation requires --key and excludes --accord")
+            who, signer = bureau_answerer(cfg, db)
+        elif accord is not None:
             who, signer = avatar_answerer(cfg, db, accord)
         else:
             who = answering_human(cfg, db)
