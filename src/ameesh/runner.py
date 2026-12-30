@@ -21540,8 +21540,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--take-lot-max-per-hour", type=int,
                         default=int(exploitation._env_float(
                             "AMEESH_TAKE_LOT_MAX_PER_HOUR", backlog.DEFAULT_LOT_MAX_PER_HOUR)),
-                        help="maximum team lots taken per rolling hour, for the whole mesh "
-                             "(default 6)")
+                        help="maximum team lots taken in one take pass, for the whole "
+                             "mesh; the pass cap grows to one lot per taker agent "
+                             "(default 6; 0 turns team-lot take off)")
     # #1738 (N3) : l'interrupteur des propositions de relecture/correction,
     # le même qu'`ameesh notify` ; l'exécuteur est le preneur actif (#804).
     parser.add_argument("--take-review-max-per-hour", type=int,

@@ -40,8 +40,7 @@ TAKE_DEADLINE_S = 3600.0
 #: une note de refus par élément et par heure au plus
 JOURNAL_WINDOW_S = 3600.0
 #: raisons qui disent l'élément lui-même démarrable : seul le preneur manquait
-STARTABLE_REASONS = ("asleep", "busy", "cap", "budget", "host", "rate", "ready",
-                     "unknown")
+STARTABLE_REASONS = ("asleep", "busy", "cap", "budget", "host", "ready", "unknown")
 #: raisons qui nomment un blocage du lot, pas un manque de preneur
 BLOCKED_REASONS = ("external", "hold", "prerequisite", "scheduled", "footprint",
                    "decision", "reserved", "returned", "team", "capability", "family",
@@ -68,7 +67,6 @@ _LABELS = {
     "cap": "plafond de lots en vol atteint",
     "budget": "plafond de budget atteint",
     "host": "hôte fermé",
-    "rate": "plafond horaire de la prise automatique atteint",
     "ready": "prêt mais non pris (cas anormal)",
     "unknown": "motif non déterminé",
 }
@@ -224,19 +222,6 @@ class _Context:
         from . import work
         return work.build_limit(self.cfg)
 
-    def lot_rate(self) -> tuple[int, int]:
-        """#11506 : `(prises L165 de l'heure glissante, plafond du mesh)`, le
-        plafond lu comme l'exécuteur le lit (réglage d'environnement, sinon
-        défaut du produit, élargi par agent preneur)."""
-        from . import exploitation
-        fixed = int(exploitation._env_float("AMEESH_TAKE_LOT_MAX_PER_HOUR",
-                                            self.backlog.DEFAULT_LOT_MAX_PER_HOUR))
-        cap = self.backlog.lot_cap_for(fixed, self.backlog.DEFAULT_LOT_PER_AGENT_PER_HOUR,
-                                       self.listing)
-        taken = self.st.work.auto_takes_since(self.backlog.TAKE_WINDOW_S,
-                                              self.backlog.LOT_TAKE_NOTE)
-        return int(taken), int(cap)
-
     def holds(self, items):
         try:
             return self.backlog._take_holds(self.db, items, cfg=self.cfg)
@@ -375,15 +360,6 @@ def _reason(ctx: _Context, item: dict, kind: str, holds, waits, footprint) -> tu
         return ("budget", "plafond de budget atteint par %s" % ", ".join(
             sorted(row["name"] for row in over)),
             sorted(row["name"] for row in cands), [])
-    if kind == "lot":
-        try:
-            taken, cap = ctx.lot_rate()
-        except Exception:  # noqa: BLE001 - compteur illisible : le motif suivant
-            taken, cap = 0, 1
-        if cap > 0 and taken >= cap:
-            return ("rate", "%d prises de lots sur l'heure glissante, plafond %d du "
-                    "cycle de prise automatique (L165)" % (taken, cap),
-                    sorted(row["name"] for row in cands), [])
     return ("ready", "des agents au repos sont éligibles", sorted(
         row["name"] for row in cands), [])
 

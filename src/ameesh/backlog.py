@@ -131,10 +131,13 @@ l'attend, forfait d'abord, budget, hôte), et en plus :
   vide), aucun repli : son orchestrateur reste exclu (L804) ; ceux de
   l'équipe (sinon tous) reçoivent un courrier `event` lié au lot et peuvent
   le réassigner (`ameesh work assign`) ;
-* au plus `lot_max_per_hour` prises par heure glissante, comptées à part de
-  la file — ou une prise par agent preneur du mesh et par heure
-  (`lot_per_agent_per_hour`) si c'est plus (#11506 : un plafond fixe de 6
-  laissait 11 lots démarrables une heure sans preneur, 11 agents au repos).
+* au plus `lot_max_per_hour` prises par passage, comptées à part de la file
+  — ou une prise par agent preneur du mesh et par passage (`lot_per_agent`)
+  si c'est plus (#11506 : un plafond global de 6 par heure glissante a étalé
+  les prises de 11 lots sur 1 h 20 avec 11 agents au repos, puis aurait
+  bloqué un second arrivage jusqu'à l'expiration des prises ; le plafond
+  borne un passage, jamais l'heure, et ne retarde donc pas un lot démarrable
+  qu'un agent libre peut prendre).
 * **L165b** (constat du 12/10 : 13 agents au repos, 10 lots sans agent, aucun
   pris) : un lot de l'agent qui attend un autre que lui (`qa`,
   `waiting_human`, `blocked`), ou dont le début prévu est après aujourd'hui,
@@ -180,15 +183,17 @@ DEFAULT_TAKE_MAX_PER_HOUR = 2
 #: pilote §4 antérieure)
 AUTO_TAKE_NOTE = interface.AUTO_TAKE_NOTE
 #: L165 : un lot non assigné de l'équipe est pris après 15 min de repos, au
-#: plus 6 par heure pour tout le mesh ; débit compté à part de la file
+#: plus 6 par passage pour tout le mesh (élargi aux preneurs, #11506) ; débit
+#: compté à part de la file
 DEFAULT_LOT_IDLE_S = 900.0
 DEFAULT_LOT_MAX_PER_HOUR = 6
-#: #11506 : le plafond du mesh grandit avec le nombre d'agents preneurs —
-#: chacun peut prendre ce nombre de lots par heure glissante. Le constat du
-#: 30/12 : 11 agents au repos, 11 lots démarrables, un plafond fixe de 6 par
-#: heure a étalé les prises sur 1 h 20 et l'alerte SLO de prise est partie
-#: avant. 0 rend au plafond fixe seul.
-DEFAULT_LOT_PER_AGENT_PER_HOUR = 1.0
+#: #11506 : le plafond d'un passage grandit avec le nombre d'agents preneurs —
+#: une prise par agent preneur et par passage. Constat du 30/12 : 11 agents au
+#: repos, 11 lots démarrables, un plafond global de 6 par heure glissante a
+#: étalé les prises sur 1 h 20, et un second arrivage après la fin des lots
+#: aurait attendu l'expiration des prises près d'une heure. 0 rend au plafond
+#: fixe du passage seul.
+DEFAULT_LOT_PER_AGENT = 1.0
 LOT_TAKE_NOTE = interface.LOT_TAKE_NOTE
 #: âge minimal d'un lot pris : l'orchestrateur qui vient de le créer le confie
 LOT_MIN_AGE_S = 300.0
@@ -1758,10 +1763,10 @@ def _cap_reached(st, agent: str, cap: int) -> bool:
 
 
 def lot_takers(listing, *, skip=()) -> int:
-    """#11506 : les agents du mesh qui peuvent prendre un lot d'équipe au
-    repos (mode `execute`, ni éphémère, ni retiré, ni orchestrateur), qu'ils
-    soient au repos ou non : le plafond ne rétrécit pas à mesure qu'ils
-    prennent."""
+    """#11506 : les agents du mesh qui peuvent prendre un lot d'équipe
+    (mode `execute`, ni éphémère, ni retiré), qu'ils soient au repos ou non et
+    orchestrateur compris (repli #1739) : le plafond ne rétrécit pas à mesure
+    qu'ils prennent ni quand un orchestrateur libre peut prendre le lot."""
     skip = set(skip)
     return sum(1 for row in listing or ()
                if (row.get("mode") or "execute") == "execute"
@@ -1769,13 +1774,17 @@ def lot_takers(listing, *, skip=()) -> int:
                and row.get("name") not in skip)
 
 
-def lot_cap_for(lot_max_per_hour: int, per_agent: float, listing, *, skip=()) -> int:
-    """#11506 : plafond horaire des prises L165 pour tout le mesh — le plafond
-    fixe, ou `per_agent` prises par agent preneur s'il est plus grand."""
+def lot_cap_for(lot_max_per_pass: int, per_agent: float, listing, *,
+                skip=()) -> int:
+    """#11506 : plafond des prises L165 d'un passage pour tout le mesh — le
+    plafond fixe, ou `per_agent` prises par agent preneur s'il est plus grand.
+    Un compteur de passage ne se traîne pas d'une heure à l'autre : un lot
+    démarrable qu'un agent libre peut prendre n'attend jamais l'expiration
+    d'une prise précédente."""
     import math
     scaled = math.ceil(float(per_agent) * lot_takers(listing, skip=skip)) \
         if per_agent > 0 else 0
-    return max(int(lot_max_per_hour), int(scaled))
+    return max(int(lot_max_per_pass), int(scaled))
 
 
 def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE_IDLE_S,
@@ -1784,7 +1793,7 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
               budget_check=None, dry_run: bool = False,
               lot_idle_s: float = DEFAULT_LOT_IDLE_S,
               lot_max_per_hour: int = DEFAULT_LOT_MAX_PER_HOUR,
-              lot_per_agent_per_hour: float = DEFAULT_LOT_PER_AGENT_PER_HOUR,
+              lot_per_agent: float = DEFAULT_LOT_PER_AGENT,
               review_max_per_hour: int = REVIEW_PROPOSAL_MAX_PER_HOUR,
               orchestras=None,
               agents: set[str] | None = None) -> list:
@@ -1825,32 +1834,23 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
             caps.append(work.build_limit(cfg))
         return caps[0]
 
-    # #804 : la place restante est relue avant **chaque** prise, pas une fois
-    # par passe. Les compteurs sont en base et partagés par tous les
-    # exécuteurs ; avec plusieurs passes simultanées (un exécuteur par hôte),
-    # une lecture unique laissait chacune consommer la même place. La relecture
-    # ramène la fenêtre à la durée d'une attribution ; la place reste une
-    # lecture hors de la transaction d'écriture, donc deux passes strictement
-    # simultanées peuvent encore se dépasser de leur nombre — les passes
-    # suivantes, elles, voient le compteur à jour.
-    lot_cap = [int(lot_max_per_hour)]
-
-    def lot_place() -> int:
-        return lot_cap[0] - st.work.auto_takes_since(TAKE_WINDOW_S, LOT_TAKE_NOTE)
-
+    # #804 : la place de la file d'amélioration est relue avant **chaque**
+    # prise ; son compteur reste horaire et partagé en base. Les lots
+    # d'équipe (L165), eux, ont un plafond de **passage** (#11506) : un
+    # compteur horaire global retardait un second arrivage jusqu'à
+    # l'expiration des prises précédentes, alors qu'un agent capable était
+    # libre. Le plafond du passage grandit avec le nombre de preneurs (une
+    # prise par agent) : chaque agent libre peut prendre au passage.
     def place() -> int:
         return int(max_per_hour) - st.work.auto_takes_since(TAKE_WINDOW_S,
                                                             AUTO_TAKE_NOTE)
 
     lot_room = 0
     if lot_idle_s > 0 and lot_max_per_hour > 0:
-        if lot_per_agent_per_hour > 0:
-            # #11506 : le relevé entier (pas les seuls agents de l'exécuteur),
-            # puisque le compteur est celui du mesh entier.
-            listing = st.operations.listing() if listing is None else listing
-            lot_cap[0] = lot_cap_for(lot_max_per_hour, lot_per_agent_per_hour,
-                                     listing, skip=orchestras or ())
-        lot_room = lot_place()
+        # #11506 : le relevé entier (pas les seuls agents de l'exécuteur),
+        # puisque le plafond vaut pour le mesh entier.
+        listing = st.operations.listing() if listing is None else listing
+        lot_room = lot_cap_for(lot_max_per_hour, lot_per_agent, listing)
     # #11407 : un projet au réglage `chained_sublots` offre aussi le sous-lot
     # suivant d'une fonctionnalité, réservé à son agent (`chain_owner`).
     from . import feature_chain
@@ -2080,9 +2080,8 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
                      if row["name"] not in seen and takes_team_lot(row)]
         for index, row in enumerate(pool):
             fallback = index >= taker_count
-            # #804 : place relue avant chaque prise (compteur partagé)
             if (not lots and (chains or not may_chain)) \
-                    or len(taken) >= lot_room or lot_place() <= 0:
+                    or len(taken) >= lot_room:
                 break
             if not within_budget(row):
                 continue
@@ -2150,9 +2149,10 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
                     lots.remove(item)
                     project_plan.mark_taken(plan_snapshots, item["id"])
                     break
-                # #804 : la place est relue juste avant l'écriture — une passe
-                # concurrente a pu consommer la place depuis la sélection.
-                if lot_place() <= 0:
+                # #11506 : le plafond du passage est vérifié juste avant
+                # l'écriture (une prise antérieure du même passage l'a pu
+                # atteindre).
+                if len(taken) >= lot_room:
                     break
                 try:
                     check = work.check_assignee(db, row["name"], cfg=cfg)
