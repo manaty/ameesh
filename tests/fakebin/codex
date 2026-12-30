@@ -152,6 +152,12 @@ def main() -> int:
                           "error": {"message": failed}}), flush=True)
         # #10256 : le vrai CLI sort parfois 0 après `turn.failed` (401)
         return int(os.environ.get("AMEESH_TEST_EXIT", "1"))
+    # #11507 : une commande terminée en vol (point sûr), puis un temps de
+    # travail ; le journal du tour est déjà écrit, aucun usage dans le flux.
+    if os.environ.get("AMEESH_TEST_CODEX_TOOL_THEN_SLEEP"):
+        print(json.dumps({"type": "item.completed", "item": {
+            "type": "command_execution", "command": "true"}}), flush=True)
+        time.sleep(float(os.environ["AMEESH_TEST_CODEX_TOOL_THEN_SLEEP"]))
     # L218 : AMEESH_TEST_MESSAGES, liste JSON des messages de l'agent du tour
     messages = json.loads(os.environ.get("AMEESH_TEST_MESSAGES") or "null")
     for texte in messages if messages is not None else [

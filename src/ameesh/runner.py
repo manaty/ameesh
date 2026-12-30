@@ -1225,6 +1225,9 @@ class AgentWorker(threading.Thread):
         #: #6961 : prochaine relecture du plafond dur du compte pendant le
         #: tour en vol (epoch) ; remise à zéro au départ de chaque tour.
         self._account_ceiling_next: float = 0.0
+        #: #11507 : prochaine relecture du journal Codex pour le plafond de
+        #: contexte du tour en vol (epoch) ; remise à zéro à chaque tour.
+        self._codex_live_context_next: float = 0.0
         #: #6040 : seuil de compaction réellement passé au harnais de ce tour
         self._turn_compact_tokens: int | None = None
         #: #11283 : la compaction native publiée par le dernier tour (pre/post),
@@ -3096,6 +3099,10 @@ class AgentWorker(threading.Thread):
     #: complétée par l'historique partagé : aucune requête au fournisseur.
     ACCOUNT_CEILING_INTERVAL_S = 60.0
 
+    #: #11507 : intervalle minimal entre deux relectures du journal de session
+    #: Codex pendant un tour, pour le plafond de contexte (lecture locale).
+    CODEX_LIVE_CONTEXT_INTERVAL_S = 15.0
+
     def yield_to_host(self, reason: str) -> None:
         """L159f : l'échéance du retrait est atteinte, ou l'hôte s'arrête —
         le tour en cours s'arrête, groupe compris (grâce brève) ; sa consigne
@@ -3880,6 +3887,37 @@ class AgentWorker(threading.Thread):
                       % (self.name, " ".join(str(exc).split())[:160]))
             return None
         return adapters.context_tokens("codex", usage) if usage is not None else None
+
+    def codex_live_context(self, thread: str | None, started: float,
+                           now: float | None = None) -> int | None:
+        """#11507 : le contexte du dernier appel du tour Codex EN VOL.
+
+        `codex exec --json` ne publie aucun usage d'appel pendant le tour
+        (#2932) : sans cette lecture, `turn_close_due` ne voyait jamais le
+        contexte d'un tour Codex et un tour long dépassait le plafond sans
+        clôture (codex3 à 208 k pour 100 k, le 30/12). Appelée aux points sûrs,
+        au plus toutes les `CODEX_LIVE_CONTEXT_INTERVAL_S` ; seul un appel du
+        tour commencé à `started` compte (jamais celui d'un tour précédent).
+        None si rien n'est lisible ; jamais fatale au tour."""
+        if not thread:
+            return None
+        now = time.time() if now is None else now
+        if now < getattr(self, "_codex_live_context_next", 0.0):
+            return None
+        self._codex_live_context_next = now + self.CODEX_LIVE_CONTEXT_INTERVAL_S
+        try:
+            book = cost_mod.CostBook(
+                state_dir=self.cfg.state_dir,
+                codex_homes=accounts_mod.homes(self.cfg, "codex"))
+            result = book.codex_turn_last_call_usage(thread, started)
+        except Exception as exc:  # mesure seulement : jamais fatale au tour
+            log_async("[%s] codex live context not read (%s)"
+                      % (self.name, " ".join(str(exc).split())[:160]))
+            return None
+        usage = result.get("usage") if isinstance(result, dict) else None
+        if not isinstance(usage, dict) or not usage:
+            return None
+        return adapters.context_tokens("codex", usage) or None
 
     def _observer_journal_codex(self, normalizer, session: str | None,
                                 started: float, ended: float) -> dict | None:
@@ -10473,15 +10511,58 @@ class AgentWorker(threading.Thread):
 
         #538 : les règles de travail du canon de l'agent sont relues MAINTENANT,
         quel que soit l'auteur du résumé : un brief préparé à l'avance (origine
-        `ameesh`) ne fige pas des règles périmées (verdict codex #510 r2, P2)."""
+        `ameesh`) ne fige pas des règles périmées (verdict codex #510 r2, P2).
+
+        #11507 : le brief ENTIER — cadre, règles et résumé — tient dans
+        `adapters.ROTATION_BRIEF_MAX_TOKENS` jetons GARANTIS par une borne
+        conservatrice : chaque jeton encode au moins un octet UTF-8, donc
+        borner les octets du brief à cette valeur borne les jetons réels
+        quel que soit le texte (voir `adapters.token_upper_bound`). Les règles
+        gardent leur place d'abord ; le résumé est coupé par la queue au-delà,
+        jamais le cadre."""
         if not self.resume_summary:
             return ""
         from . import reprise
+        # octets = borne supérieure garantie des jetons (jamais octets / 3)
+        plafond = adapters.ROTATION_BRIEF_MAX_TOKENS
+        cadre = len(adapters.resume_prompt(
+            "", origin=self.resume_origin).encode("utf-8"))
         resume = reprise.with_process_rules(
             self.cfg, self._with_election_brief(self.resume_summary), agent=self.name,
             canon_id=self._canon_id(),
-            host=(self.agent or {}).get("host") or self.cfg.host)
-        return adapters.resume_prompt(resume, origin=self.resume_origin)
+            host=(self.agent or {}).get("host") or self.cfg.host,
+            limit=min(reprise.BRIEF_MAX_BYTES, max(0, plafond - cadre)))
+        out = adapters.resume_prompt(resume, origin=self.resume_origin)
+        for _ in range(16):
+            depasse = len(out.encode("utf-8")) - plafond
+            if depasse <= 0 or not resume:
+                break
+            # l'échappement des balises dans le résumé peut ajouter des octets
+            # après la borne du bloc : on recoupe la queue du corps (le résumé).
+            resume = reprise.clip_brief(
+                resume, max(0, len(resume.encode("utf-8")) - depasse - 2))
+            out = adapters.resume_prompt(resume, origin=self.resume_origin)
+        return out
+
+    def _note_rotation_brief(self, ouverture: str) -> None:
+        """#11507 : borne du brief de rotation, au premier tour de la session
+        neuve qui l'a reçu.
+
+        La borne supérieure garantie en jetons (octets UTF-8, voir
+        `adapters.token_upper_bound`) et la taille exacte en octets sont
+        publiées dans `turn.context.decision.rotation.brief_tokens_max` et
+        `.brief_bytes` (le tour qui suit la rotation), et journalisées."""
+        if not ouverture or not self.resume_summary:
+            return
+        octets = len(ouverture.encode("utf-8"))
+        jetons_max = adapters.token_upper_bound(ouverture)
+        obs = self._last_rotation_observation
+        if isinstance(obs, dict):
+            obs["brief_bytes"] = octets
+            obs["brief_tokens_max"] = jetons_max
+        log_async("[%s] rotation brief: %d bytes (<= %d tokens max %d, origin %s)"
+                  % (self.name, octets, jetons_max,
+                     adapters.ROTATION_BRIEF_MAX_TOKENS, self.resume_origin))
 
     def _ouverture(self) -> str:
         """Ce qui ouvre la consigne du prochain tour : le résumé de rotation
@@ -12479,6 +12560,8 @@ class AgentWorker(threading.Thread):
         # les deux, règles bornées comprises.
         with self._preparing("session opening and canon"):
             resume = self._ouverture()
+        if not session:
+            self._note_rotation_brief(resume)
         effort = "" if emprunte else (self._state_read("effort")
                                       or self.agent.get("effort") or "")
         # Tier (L26) : passé par le descripteur du harnais (Codex :
@@ -13163,6 +13246,7 @@ class AgentWorker(threading.Thread):
         #: #6961 : la relecture du plafond du compte part au premier point sûr
         #: de ce tour, puis au plus toutes les `ACCOUNT_CEILING_INTERVAL_S`.
         self._account_ceiling_next = 0.0
+        self._codex_live_context_next = 0.0
         self._context_baseline = self._context_session_baseline(session)
         self._turn_hard_closed = None
         borne_dure = self.turn_hard_limit_seconds() if plafonne else 0.0
@@ -13460,6 +13544,16 @@ class AgentWorker(threading.Thread):
                                 "reason": plafond_compte,
                                 "elapsed_s": round(time.time() - started, 3),
                             }
+                    # #11507 : Codex ne publie pas d'usage d'appel en vol ; au
+                    # point sûr, le contexte du tour se relit dans son journal
+                    # de session pour que le plafond ferme ce tour-ci.
+                    if plafonne and harness == "codex" and not clos \
+                            and parsed.get("safe_point") and not relus_mesures \
+                            and (cloture is None or cloture_budget):
+                        contexte_vol = self.codex_live_context(
+                            session_new or session, started)
+                        if contexte_vol:
+                            contexte_appel = contexte_vol
                     if plafonne:
                         # L217b : le flux se lit jusqu'au bout, même après la
                         # clôture — un appel déjà en tampon compte encore.
@@ -21540,8 +21634,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--take-lot-max-per-hour", type=int,
                         default=int(exploitation._env_float(
                             "AMEESH_TAKE_LOT_MAX_PER_HOUR", backlog.DEFAULT_LOT_MAX_PER_HOUR)),
-                        help="maximum team lots taken per rolling hour, for the whole mesh "
-                             "(default 6)")
+                        help="maximum team lots taken in one take pass, for the whole "
+                             "mesh; the pass cap grows to one lot per taker agent "
+                             "(default 6; 0 turns team-lot take off)")
     # #1738 (N3) : l'interrupteur des propositions de relecture/correction,
     # le même qu'`ameesh notify` ; l'exécuteur est le preneur actif (#804).
     parser.add_argument("--take-review-max-per-hour", type=int,

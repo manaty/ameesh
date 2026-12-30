@@ -175,6 +175,18 @@ class SloRelauncherAcrossPassesTest(_slo_bench._Base):
         self.assertEqual(self.woken(), ["auditeur"])
         self.assertEqual(dict(self.mails())["bureau"].get("relauncher"), "auditeur")
 
+    def test_simulation_sans_keyerror(self):
+        # #11502 : en `dry_run`, aucune remise ne crée l'entrée du registre ;
+        # le relanceur calculé ne doit pas y écrire (KeyError).
+        self.p1()
+        dry = self.notifier(types=["long_turn"])
+        dry.dry_run, dry.sender = True, notify.DrySender()
+        with _mock.patch.object(notify.avatars, "from_canons",
+                                return_value={"human:owner": "bureau"}):
+            dry.run_pass(self.db, current=self.slo())
+        self.assertEqual(self.woken(), [])
+        self.assertFalse([line for line in self.logs if "KeyError" in line])
+
 
 class PalierRelauncherTest(unittest.TestCase):
     def test_le_relanceur_retenu_reste_tant_qu_il_est_gardien(self):

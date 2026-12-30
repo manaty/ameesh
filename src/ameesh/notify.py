@@ -6448,9 +6448,11 @@ class Notifier:
                 # sans relanceur nommé (un seul gardien servi), celui qui a été
                 # réveillé l'est de fait : un gardien revenu ensuite lit en
                 # `info` au lieu de relancer une seconde fois.
+                # #11502 : sans remise (simulation `dry_run`), pas d'entrée à
+                # compléter : rien n'est gardé.
                 if not relauncher and len(woken_slo) == 1:
                     relauncher = woken_slo[0]
-                if relauncher:
+                if relauncher and delivered:
                     sent[key]["relauncher"] = relauncher
             elif entry is None:
                 reset_rebriefed = None
@@ -7571,8 +7573,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--take-lot-max-per-hour", type=int,
                         default=int(exploitation._env_float(
                             "AMEESH_TAKE_LOT_MAX_PER_HOUR", backlog.DEFAULT_LOT_MAX_PER_HOUR)),
-                        help="maximum team lots taken per rolling hour, for the whole mesh "
-                             "(default 6)")
+                        help="maximum team lots taken in one take pass, for the whole "
+                             "mesh; the pass cap grows to one lot per taker agent "
+                             "(default 6; 0 turns team-lot take off)")
     # #1738 (N3) : les propositions de relecture/correction (#1677) ont leur
     # propre interrupteur — 0 les coupe, la file d'amélioration reprend alors
     # tout le passage.

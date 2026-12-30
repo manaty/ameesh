@@ -220,15 +220,15 @@ def check_category(category) -> Optional[str]:
     value = str(category or "").strip().lower()
     if not value:
         return None
-    if value not in CATEGORIES:
-        raise ProgrammeError("category %s: one of %s" % (value, ", ".join(CATEGORIES)))
+    if value not in CATEGORIES + ("courante",):
+        raise ProgrammeError("category %s: one of %s" % (value, ", ".join(CATEGORIES + ("courante",))))
     return value
 
 
 def require_category(cover: Mapping, category, *, lot) -> None:
     """Sur un lot couvert, une question à l'owner porte une catégorie ; sans
     elle, la question revient au pilote, qui tranche sur le lot."""
-    if cover.get("covered") and category is None:
+    if cover.get("covered") and category not in CATEGORIES:
         raise ProgrammeError(
             "lot #%s is covered by programme %s (decision #%s): an owner question "
             "needs --category %s; any other question goes to the pilot, who decides "

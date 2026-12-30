@@ -468,11 +468,10 @@ class AppelDrainSignalTest(unittest.TestCase):
                 time.sleep(0.05)
             self.assertTrue(self.enfant.exists(),
                             "enfant de l'appel non démarré")
-            # `appel_drain` lance son enfant avant d'installer ses
-            # gestionnaires : laisser passer cette fenêtre de quelques
-            # instructions, puis simuler le Ctrl-C du terminal, qui frappe
-            # tout le groupe (bash appelant et client Python).
-            time.sleep(0.2)
+            # #11515 : les gestionnaires sont installés avant le lancement de
+            # l'enfant ; son démarrage suffit donc comme signe « prêt ».
+            # Simuler le Ctrl-C du terminal, qui frappe tout le groupe (bash
+            # appelant et client Python).
             os.killpg(proc.pid, signal.SIGINT)
             _, err = proc.communicate(timeout=15)
         except subprocess.TimeoutExpired:
@@ -488,6 +487,57 @@ class AppelDrainSignalTest(unittest.TestCase):
                          'le script a poursuivi après le Ctrl-C')
         self.assertTrue(self.nettoyage.exists(),
                         'le trap EXIT (levée des drains) doit passer')
+
+
+class AppelDrainSignalPrecoceTest(unittest.TestCase):
+    """#11515 : un signal reçu pendant le lancement de l'enfant (avant le
+    retour de Popen) est transmis au groupe de l'enfant. Avant le correctif,
+    il levait KeyboardInterrupt et l'enfant, dans sa propre session, survivait
+    en gardant le stderr hérité."""
+
+    def test_signal_during_spawn_is_forwarded_to_the_child(self):
+        tmp = tempfile.TemporaryDirectory(prefix='ameesh-11515-')
+        self.addCleanup(tmp.cleanup)
+        texte = SCRIPT.read_text()
+        debut = texte.index('appel_drain() {')
+        fin = texte.index('\n}\n', debut) + len('\n}\n')
+        script = Path(tmp.name) / 'appel-precoce.sh'
+        # Le client Python se signale lui-même au retour de Popen (via
+        # sitecustomize) : le SIGINT tombe de façon sûre dans la fenêtre
+        # qu'un sleep du test ne couvrait que sur un poste peu chargé.
+        (Path(tmp.name) / 'sitecustomize.py').write_text(
+            'import os, signal, subprocess\n'
+            '_init = subprocess.Popen.__init__\n'
+            'def _init_signale(self, *a, **k):\n'
+            '    _init(self, *a, **k)\n'
+            '    os.kill(os.getpid(), signal.SIGINT)\n'
+            'subprocess.Popen.__init__ = _init_signale\n')
+        script.write_text(
+            '#!/bin/bash\n'
+            + texte[debut:fin] + '\n'
+            'appel_drain 30 sleep 30\n'
+            'echo "rc=$?"\n')
+        env = dict(os.environ, PYTHONPATH=tmp.name)
+        proc = subprocess.Popen(['bash', str(script)], env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, start_new_session=True)
+
+        def nettoyer():
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
+
+        try:
+            out, err = proc.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            nettoyer()
+            self.fail("l'enfant a survécu au signal précoce (orphelin)")
+        self.assertIn('rc=%d' % (128 + signal.SIGINT), out, err)
+        self.assertIn('appel de drain interrompu (signal %d transmis)'
+                      % signal.SIGINT, err)
+        self.assertNotIn('KeyboardInterrupt', err)
 
 
 if __name__ == '__main__':

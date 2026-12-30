@@ -389,7 +389,12 @@ def cmd_journal(cfg: Config, args: argparse.Namespace) -> int:
                                  accord, g.get("receipt") or "-", g.get("state"), extra))
         else:
             who = {"owner": "by the owner", "avatar": "by avatar %s (%s)" % (
-                g.get("agent"), accord)}.get(g.get("signed_by"), "signer UNRECORDED")
+                g.get("agent"), accord), "delegated": "by delegate %s (%s, decision #%s)" % (
+                g.get("agent"), g.get("delegation"), g.get("delegation_decision"))}.get(
+                    g.get("signed_by"), "signer UNRECORDED")
+            if g.get("signed_by") == "delegated" and not (g.get("agent") and
+                    g.get("delegation") and g.get("delegation_decision")):
+                who = "signer UNRECORDED"
             extra = ""
             if g.get("grant"):
                 extra = ", granted by reservation #%s" % g.get("reservation")
