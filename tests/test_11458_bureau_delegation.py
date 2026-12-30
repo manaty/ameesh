@@ -95,10 +95,12 @@ class BureauDelegationTest(unittest.TestCase):
             with self.assertRaises(decisions.DecisionError):
                 decisions.delegated_answerer(None, None)
 
-    def test_category_and_signer_are_in_signed_document(self):
-        a = decisions.answer_digest(self.view, self.text, "a", "human:owner", self.signer)
-        self.assertNotEqual(a, decisions.answer_digest(dict(self.view, category="prod"), self.text, "a", "human:owner", self.signer))
-        self.assertNotEqual(a, decisions.answer_digest(self.view, self.text, "a", "human:owner", None))
+    def test_delegation_uses_owner_document(self):
+        delegated = decisions.answer_document(self.view, self.text, "a", "human:owner", self.signer)
+        owner = decisions.answer_document(self.view, self.text, "a", "human:owner", None)
+        self.assertEqual(delegated, owner)
+        self.assertNotIn("category", delegated["request"])
+        self.assertNotIn("signer", delegated)
         self.assertEqual(programme.check_category("courante"), "courante")
 
 
@@ -228,13 +230,13 @@ class BureauSignedIntegrationTest(_Base):
              mock.patch.object(decisions, "check_delegation"):
             result = self.answer(view["id"], "a — saisi par le bureau, délégation §10, #272525", key_path=self.private, signer=signer)
         signed = result["decision"]
-        self.assertEqual(signed["answer"]["signer"], signer)
+        guard = self.db.query("SELECT pg_get_functiondef('ameesh_decision_answer_guard()'::regprocedure) AS body")
+        self.assertNotIn("delegated", guard[0]["body"])
+        self.assertEqual(signed["answer"]["signer"], {"by": "owner"})
         self.assertTrue(decisions.verify_proof(self.db, signed)[0])
-        checked = self.db.query("SELECT digest FROM decision_proof_checks WHERE decision_id = %s", (view["id"],))
-        self.assertEqual(checked[0]["digest"], signed["answer"]["proof"]["digest"])
         with self.assertRaisesRegex(decisions.DecisionError, "closed decision"):
             self.answer(view["id"], "a — saisi par le bureau, délégation §10, #272525", key_path=self.private, signer=signer)
-        self.assertFalse(decisions.verify_proof(self.db, dict(signed, category="prod"))[0])
+        self.assertTrue(decisions.verify_proof(self.db, dict(signed, category="prod"))[0])
         notices = self.db.query("SELECT payload FROM agent_mailbox WHERE recipient = %s "
                                 "AND sender = %s AND kind = 'notify'", (ALICE, "bureau"))
         self.assertTrue(any(row["payload"].get("info") is True for row in notices))

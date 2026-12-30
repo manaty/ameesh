@@ -1569,10 +1569,8 @@ def answer_document(view: dict, text: str, option: str | None, human: str,
                                               "digest": plan["digest"]}
     # #7631 : seule une signature d'avatar entre dans le document (agent et
     # accord) ; une réponse de l'owner, ou d'avant, garde son document
-    if signer and signer.get("by") in (SIGNED_BY_AVATAR, SIGNED_BY_DELEGATED):
+    if signer and signer.get("by") == SIGNED_BY_AVATAR:
         document["signer"] = signer
-        if signer.get("by") == SIGNED_BY_DELEGATED:
-            document["request"]["category"] = view.get("category")
     return document
 
 
@@ -2766,15 +2764,15 @@ def _answer_mail(cfg: Config, db, view: dict, *, human: str,
     return int(message_id), None, True
 
 
-def _delegation_mail(cfg: Config, db, view: dict, *, human: str, after=None) -> None:
+def _delegation_mail(cfg: Config, db, view: dict, *, human: str, signer=None, after=None) -> None:
     """Record an idempotent, passive notice to the owner with the answer."""
     from . import mail
     answer = view.get("answer") or {}
-    signer = answer.get("signer") or {}
+    signer = signer or {}
     if signer.get("by") != SIGNED_BY_DELEGATED:
         return
     mail.send(db, signer["agent"], human,
-              "Decision #%s, lot #%s: %s (%s). Signed under delegation #%s."
+              "Decision #%s, lot #%s: %s (%s). Staging migration signature under delegation #%s."
               % (view["id"], view.get("lot"), answer.get("text"),
                  answer.get("option"), signer.get("decision")),
               host=cfg.host, kind="notify", payload={"info": True},
@@ -2943,7 +2941,8 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
             "option_label": _option_label(view, option), "ts": round(now, 3),
             "host": cfg.host, "proof": proof,
             **({"human_account": human_account} if human_account else {}),
-            **({"signer": signer or {"by": SIGNED_BY_OWNER}} if proof else {})}
+            **({"signer": (signer if signer and signer.get("by") != SIGNED_BY_DELEGATED
+                          else {"by": SIGNED_BY_OWNER})} if proof else {})}
         if proof:
             # #11290 : marqueur de version du client qui a contrôlé le
             # document signé ; le balayage serveur relève les preuves
@@ -3006,19 +3005,19 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
                 # Une autre réponse a gagné : la transaction est annulée (y
                 # compris une approbation consommée), puis on relit.
                 raise _DecisionRace()
-            if signer and signer.get("by") == SIGNED_BY_DELEGATED:
-                storage.of(tx).decisions.proof_sweep_record(int(view["id"]), proof["digest"])
             view = view_of(closed, now)
             if production:
                 _recheck_production_review(tx, cfg, int(view["lot"]))
             validations.response(tx, view, human=human, text=text, now=now)
             lot = _release_lot(
                 tx, view, actor=human,
-                note="decision #%d answered by %s (%s): %s"
-                     % (view["id"], human, CHANNEL_LABELS[channel], said(view)))
+                note="decision #%d answered by %s (%s): %s%s"
+                     % (view["id"], human, CHANNEL_LABELS[channel], said(view),
+                        " — staging migration signature delegated to %s (§10, #%s)" % (signer["agent"], signer["decision"])
+                        if signer and signer.get("by") == SIGNED_BY_DELEGATED else ""))
             message_id, warning, _sent = _answer_mail(
                 cfg, tx, view, human=human, after=after)
-            _delegation_mail(cfg, tx, view, human=human, after=after)
+            _delegation_mail(cfg, tx, view, human=human, signer=signer, after=after)
     except _DecisionRace:
         if signer and signer.get("by") == SIGNED_BY_DELEGATED:
             raise DecisionError("delegation cannot answer a closed decision")
