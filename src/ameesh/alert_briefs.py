@@ -842,6 +842,14 @@ def _slo_breach(alert: dict, *, level: int | None = None,
         by_name is not None
         and slo.assignee_unreplaceable(alert.get("agent"), by_name))
     v = vocab.active()
+    # #11506 : une alerte `signal_assigned` (ou `intake_started`) sans porteur
+    # nomme le cycle de prise automatique (L165) comme cause ; il n'est pas
+    # garanti qu'il précède l'alerte s'il est retardé ou ne tourne pas.
+    auto_take = str(alert.get("auto_take_cycle") or "")
+    unassigned = ", unassigned"
+    if auto_take and not who and not external and not alert.get("external_done"):
+        unassigned = (", unassigned — cause: automatic take cycle (%s) has not "
+                      "taken it" % auto_take)
     head = ("SLO breach, level %d: %s%s (%s), step `%s` late by %s (target %s)%s."
             % (level, v.label(lot), " \"%s\"" % title if title else "",
                alert.get("lot_state") or "?", step,
@@ -852,7 +860,7 @@ def _slo_breach(alert: dict, *, level: int | None = None,
                 else ", assigned to %s" % who if who
                 else ", reserved to %s" % _reserved_label(alert) if external
                 else ", external work done, to close" if alert.get("external_done")
-                else ", unassigned")))
+                else unassigned)))
     also = [entry for entry in alert.get("also_steps") or ()
             if isinstance(entry, dict)]
     if also:

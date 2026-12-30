@@ -10,10 +10,12 @@ par un à mesure que la fenêtre glissait (02:52, 02:53, 03:21, 03:40…), et
 l'alerte SLO de prise est partie avant."""
 from __future__ import annotations
 
+import time
 import unittest
 
 from ameesh import backlog, work
 
+from .test_789_slo_alerts import _Base as _SloBase
 from .test_l119_backlog import HEURE
 from .test_l804_prise_executeur import _Lots
 
@@ -94,6 +96,32 @@ class PlafondParPassageTest(_Lots):
         self.assertEqual(backlog.lot_cap_for(1, 1.0, relevé), 3)
         self.assertEqual(backlog.lot_cap_for(1, 0.5, relevé), 2)
         self.assertEqual(backlog.lot_cap_for(1, 0, relevé), 1)
+
+
+class AlertePriseNommeL165Test(_SloBase):
+    """#11506 (avis bloquant de ameesh-cx2) : l'alerte SLO de prise d'un lot
+    sans porteur nomme le cycle de prise automatique (L165) comme cause ;
+    rien ne garantit qu'il précède l'alerte s'il est retardé ou ne tourne pas."""
+
+    def test_signal_assigned_nomme_le_cycle_l165_comme_cause(self):
+        lot = work.add(self.db, title="sans porteur", app="nexlink")
+        self.db.execute(
+            "UPDATE work_items SET created_at = now() - make_interval(secs => %s)"
+            " WHERE id = %s", (2 * HEURE, lot["id"]))
+        self.db.execute(
+            "UPDATE work_item_events SET created_at = now() - make_interval(secs => %s)"
+            " WHERE work_item_id = %s", (2 * HEURE, lot["id"]))
+        self.now = time.time()
+        alerts = [a for a in self.slo()
+                  if a.get("lot") == lot["id"] and a.get("step") == "signal_assigned"]
+        self.assertEqual(len(alerts), 1, alerts)
+        alert = alerts[0]
+        self.assertEqual(alert.get("auto_take_cycle"), "L165")
+        self.assertIn("cause: automatic take cycle (L165)", alert["detail"])
+        out = self.briefs(alert)
+        self.assertTrue(out)
+        for text in out.values():
+            self.assertIn("cause: automatic take cycle (L165)", text)
 
 
 if __name__ == "__main__":
