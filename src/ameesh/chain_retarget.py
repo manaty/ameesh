@@ -9,9 +9,9 @@ cette base, à l'un de deux gestes :
 - **reciblage** sans geste du pilote, quand le rebase du sous-lot sur la
   cible est à arbre identique : ses propres commits (depuis la tête gelée de
   la base où il est empilé) se rejouent sans conflit sur la pointe de la
-  cible et donnent l'arbre exact de la fusion d'essai de la branche dans la
-  cible. La tête gelée de la base est alors déjà dans la cible : la branche
-  n'a pas à être réécrite, seules la base de sa PR (`gh pr edit --base`) et
+  cible et donnent l'arbre exact de la tête du sous-lot, celui qui a été
+  relu (la cible n'apporte rien d'autre que la base). La tête gelée de la
+  base est alors déjà dans la cible : la branche n'a pas à être réécrite, seules la base de sa PR (`gh pr edit --base`) et
   sa cible (`branch_target`) changent. Tête, gel et avis restent ceux
   d'avant — verdicts acquis (§11 bis), puisque l'arbre est le même ;
 - **réveil de l'agent** sinon (conflit, arbre différent, base écrasée ou
@@ -68,8 +68,9 @@ def proof(repo: str, *, tip: str, head: str, bases) -> dict:
     dont `head` descend est l'empilement. Rend `{ok, why, base}` : `ok` vrai
     quand cette tête est dans `tip`, que chaque commit propre du sous-lot
     (aucune fusion, au plus `MAX_COMMITS`) se rejoue sans conflit sur `tip`
-    et que l'arbre rejoué est celui de la fusion d'essai de `head` dans
-    `tip`. `base` : l'empilement trouvé, '' sinon."""
+    et que l'arbre rejoué est l'arbre même de `head` (l'arbre relu et gelé :
+    la cible n'apporte rien d'autre que la base). `base` : l'empilement
+    trouvé, '' sinon."""
     stack = next((sha for sha in bases or () if sha and _ancestor(repo, sha, head)), "")
     if not stack:
         return {"ok": False, "base": "",
@@ -97,11 +98,12 @@ def proof(repo: str, *, tip: str, head: str, bases) -> dict:
         parent = made.stdout.decode("ascii", "replace").strip() if made.returncode == 0 else ""
         if not parent:
             return dict(out, why="the replay of %s cannot be written" % commit[:12])
-    landing = _merged_tree(repo, tip, head)
-    if not landing:
-        return dict(out, why="the branch does not merge cleanly into the target")
-    if landing != tree:
-        return dict(out, why="the rebased tree differs from the trial merge's tree")
+    # L'arbre rejoué doit être l'arbre examiné du sous-lot, pas seulement
+    # celui de la fusion d'essai : un commit indépendant de la cible rend ces
+    # deux arbres calculés égaux entre eux mais différents de l'arbre relu.
+    if tree != plan_git._out(repo, "rev-parse", "--verify", "--quiet", head + "^{tree}"):
+        return dict(out, why="the rebased tree differs from the sub-lot's reviewed tree"
+                             " (the target holds other changes)")
     return dict(out, ok=True, why="rebase at identical tree (%d own commit(s))" % len(commits))
 
 

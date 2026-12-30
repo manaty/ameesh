@@ -103,7 +103,7 @@ class ReciblageTest(_Chaine):
     def test_reciblage_a_arbre_identique(self):
         self.chained("nexlink")
         base, suite = self.chain()
-        self.land(also=("c.txt", "autre lot\n", "autre lot"))
+        self.land()
         self.assertEqual(self.deliver(base), "")
         row = work.get(self.db, suite["id"])
         self.assertEqual(row["branch_target"], "main")
@@ -117,6 +117,19 @@ class ReciblageTest(_Chaine):
                          git(self.repo, "rev-parse", "lot/b"))
         self.assertTrue(any("without a pilot gesture" in e["note"]
                             for e in work.events(self.db, suite["id"])))
+
+    def test_commit_independant_reveille_l_agent(self):
+        # la cible porte un autre lot : l'arbre rejoué n'est plus l'arbre relu
+        self.chained("nexlink")
+        base, suite = self.chain()
+        self.land(also=("c.txt", "autre lot\n", "autre lot"))
+        self.deliver(base)
+        self.assertEqual(work.get(self.db, suite["id"])["branch_target"], "lot/a")
+        self.assertEqual(self.gh_calls, [])
+        self.assertEqual(self.mails("pilote"), [])
+        [body] = self.mails("claude1")
+        self.assertIn("differs from the sub-lot's reviewed tree", body)
+        self.assertIn("git rebase --onto origin/main", body)
 
     def test_conflit_reveille_l_agent(self):
         self.chained("nexlink")

@@ -311,10 +311,12 @@ prerequisite does not hold either.
   feature stacked on it is **retargeted without a pilot gesture** when its
   rebase onto the target is at identical tree: the base's frozen head is in
   the target, its own commits (no merge, at most 50) replay without conflict,
-  and the replayed tree is the trial merge's. Only its PR base (`gh pr edit
-  --base`) and `branch_target` move; head, freeze and reviews stay. Otherwise
-  (conflict, other tree, squashed base, no clone, PR not editable) its agent
-  is woken with the `git rebase --onto` and retarget commands. A sub-lot that
+  and the replayed tree is the sub-lot's own reviewed tree (the target
+  brings nothing but the base). Only its PR base (`gh pr edit --base`) and
+  `branch_target` move; head, freeze and reviews stay. Otherwise (conflict,
+  other tree such as an independent commit in the target, squashed base, no
+  clone, PR not editable) its agent is woken with the `git rebase --onto`
+  and retarget commands. A sub-lot that
   holds migration reservations also keeps the #7535 pilot alert.
 
 A project without the setting keeps the previous rule (merged only, #2252).
