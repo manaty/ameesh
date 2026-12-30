@@ -98,9 +98,10 @@ class ShimSansReelTest(unittest.TestCase):
                         AMEESH_GITHUB_PRIORITY="gate")
         self.env.pop(github_identity.ENV_JOURNAL, None)
 
-    def run_shim(self, path: str, **extra) -> subprocess.CompletedProcess:
+    def run_shim(self, path: str, cwd: str | None = None,
+                 **extra) -> subprocess.CompletedProcess:
         env = dict(self.env, PATH=path, **extra)
-        return subprocess.run([self.shim, "--version"], env=env,
+        return subprocess.run([self.shim, "--version"], env=env, cwd=cwd,
                               capture_output=True, text=True, timeout=30)
 
     def test_reel_vide_resolu_par_le_path(self) -> None:
@@ -122,6 +123,23 @@ class ShimSansReelTest(unittest.TestCase):
         proc = self.run_shim(str(self.shim_dir), **{github_identity.ENV_REAL: ""})
         self.assertEqual(proc.returncode, 127)
         self.assertIn("vrai gh introuvable", proc.stderr)
+
+    def test_seul_le_shim_au_path_depuis_son_dossier(self) -> None:
+        # relecture mty-amh-impl-11 : `which(path="")` cherchait dans le
+        # dossier courant et relançait le shim sans fin
+        proc = self.run_shim(str(self.shim_dir), cwd=str(self.shim_dir),
+                             **{github_identity.ENV_REAL: ""})
+        self.assertEqual(proc.returncode, 127)
+        self.assertIn("vrai gh introuvable", proc.stderr)
+
+    def test_lien_vers_le_shim_ecarte(self) -> None:
+        alias = self.shim_dir.parent / "alias"
+        alias.mkdir()
+        (alias / "gh").symlink_to(self.shim)
+        path = os.pathsep.join([str(alias), str(self.bin)])
+        proc = self.run_shim(path, **{github_identity.ENV_REAL: ""})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "vrai --version")
 
 
 if __name__ == "__main__":

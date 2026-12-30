@@ -1004,10 +1004,18 @@ real = os.environ.get("{real}", "")
 if not real:
     # #11526 : lancé hors de `ameesh role run` (variable vide ou absente), le
     # vrai gh est cherché dans le PATH, le dossier de ce `gh` exclu.
-    _self = os.path.dirname(os.path.realpath(sys.argv[0] or __file__))
-    real = shutil.which("gh", path=os.pathsep.join(
-        d for d in os.environ.get("PATH", os.defpath).split(os.pathsep)
-        if d and os.path.realpath(d) != _self)) or ""
+    # Chaque entrée est essayée seule (jamais `which(path="")`, qui retombe
+    # sur le dossier courant) ; tout candidat qui se résout en ce fichier,
+    # lien compris, est écarté.
+    _self = os.path.realpath(sys.argv[0] or __file__)
+    for _d in os.environ.get("PATH", os.defpath).split(os.pathsep):
+        if not _d or os.path.realpath(_d) == os.path.dirname(_self):
+            continue
+        _c = os.path.join(_d, "gh")
+        if (os.path.isfile(_c) and os.access(_c, os.X_OK)
+                and os.path.realpath(_c) != _self):
+            real = _c
+            break
 if not real or not os.access(real, os.X_OK):
     sys.stderr.write("ameesh: vrai gh introuvable ({real}=%r)\n" % real)
     sys.exit(127)
