@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Unprivileged socket-activation regression: children cannot forge receipts."""
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -41,6 +42,16 @@ else:
 '''
 
 
+def deadline(base=10.0, ceiling=60.0):
+    # #11539 : démarrage du worker (import ameesh + mocks) lent sous charge du
+    # runner CI ; délai proportionnel à la charge par cœur, borné.
+    try:
+        per_core = os.getloadavg()[0] / (os.cpu_count() or 1)
+    except OSError:
+        per_core = 1.0
+    return min(ceiling, base * max(1.0, per_core * 2))
+
+
 @peercred
 class ChildStdinTest(unittest.TestCase):
     def test_each_boundary_prevents_child_receipt_injection(self):
@@ -51,7 +62,8 @@ class ChildStdinTest(unittest.TestCase):
     def socket_exchange(self, boundary):
         client, server = socket.socketpair()
         with client, server:
-            client.settimeout(10)
+            timeout = deadline()
+            client.settimeout(timeout)
             with subprocess.Popen([sys.executable, '-c', WORKER, boundary],
                     cwd=Path(__file__).resolve().parents[1], stdin=server,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE) as worker:
@@ -59,9 +71,15 @@ class ChildStdinTest(unittest.TestCase):
                 client.sendall(json.dumps(request()).encode())
                 client.shutdown(socket.SHUT_WR)
                 chunks = []
-                while chunk := client.recv(65536):
-                    chunks.append(chunk)
-                stdout, stderr = worker.communicate(timeout=10)
+                try:
+                    while chunk := client.recv(65536):
+                        chunks.append(chunk)
+                except TimeoutError:
+                    worker.kill()
+                    stdout, stderr = worker.communicate()
+                    self.fail(f'no receipt within {timeout:.1f} s: '
+                              f'stdout={stdout!r} stderr={stderr!r}')
+                stdout, stderr = worker.communicate(timeout=timeout)
                 self.assertEqual(worker.returncode, 0, (stdout, stderr))
                 receipt = json.loads(b''.join(chunks))
                 self.assertIs(receipt['ok'], False)
