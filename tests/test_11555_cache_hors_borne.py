@@ -200,6 +200,33 @@ class ClientPrepareTest(unittest.TestCase):
         self.assertEqual((got or {}).get("outcome"), "timeout")
         self.assertLess(time.monotonic() - start, 1.5 + offload.RESULT_GRACE_S)
 
+    def test_le_client_garde_sa_borne_et_run_walled_a_la_grace(self) -> None:
+        captured: dict = {}
+
+        def fake_run_walled(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["kwargs"] = kwargs
+            return subprocess.CompletedProcess(cmd, 0, b"ok", b"")
+
+        with mock.patch.object(
+                paquet_auto, "_TOOLING",
+                paquet_auto.Tooling(project="ameesh", hosts=("vm",))), \
+                mock.patch.object(paquet_auto, "run_walled",
+                                  side_effect=fake_run_walled):
+            proc, _outcome = paquet_auto._offload_call(
+                self.tmp, "vm", "echo ok", timeout=30, wall=40,
+                snapshot="a" * 40, ready_file="/x/pret",
+                prepare_file="/x/prep", deadline=time.monotonic() + 60)
+        self.assertIsNotNone(proc)
+        cmd = captured["cmd"]
+        self.assertEqual(
+            int(cmd[cmd.index("--prepare-timeout") + 1]),
+            paquet_auto.OFFLOAD_PREPARE_WAIT_S)
+        self.assertEqual(
+            captured["kwargs"]["prepare_timeout"],
+            paquet_auto.OFFLOAD_PREPARE_WAIT_S
+            + paquet_auto.OFFLOAD_WALL_GRACE_S)
+
     def test_run_walled_donne_sa_propre_borne_a_la_preparation(self) -> None:
         ready = self.tmp / "pret"
         prepare = self.tmp / "prep"

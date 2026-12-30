@@ -4898,7 +4898,9 @@ OFFLOAD_WALL_GRACE_S = 15
 #: #11555 : borne d'attente propre à la préparation du guest (checkout, cache
 #: de dépendances du profil, hook before), hors borne murale de la série. Le
 #: guest garde son plafond (`max_prepare_seconds`, 1800 s par défaut) et le
-#: temps de préparation est consigné à part (`TestRun.prepare_seconds`).
+#: temps de préparation est consigné à part (`TestRun.prepare_seconds`) ;
+#: `run_walled` l'arme avec `OFFLOAD_WALL_GRACE_S` en plus pour laisser le
+#: client annuler proprement et rendre son résultat.
 OFFLOAD_PREPARE_WAIT_S = 1800
 #: pilote du lanceur de parts sur le guest (son venv porte psycopg)
 OFFLOAD_DRIVER = "psycopg"
@@ -5087,7 +5089,10 @@ def _offload_call(worktree: Path, host: str, script: str, *, timeout: int,
     attente de créneau sort de la borne murale ; `deadline` (échéance absolue)
     borne cette attente jusqu'au `start`. #11555 : avec `prepare_file`,
     l'offload l'écrit au `prepare` du guest et la préparation a sa propre
-    borne (`OFFLOAD_PREPARE_WAIT_S`), hors borne de la série."""
+    borne (`OFFLOAD_PREPARE_WAIT_S`), hors borne de la série. Côté
+    `run_walled`, la même borne reçoit `OFFLOAD_WALL_GRACE_S` en plus : le
+    client annule proprement à `OFFLOAD_PREPARE_WAIT_S` et rend son résultat
+    avant que le groupe ne soit arrêté (relecture #11555)."""
     from ameesh import prevalidation
     cmd = prevalidation.offload_argv(
         host, script, timeout=max(1, timeout),
@@ -5098,7 +5103,8 @@ def _offload_call(worktree: Path, host: str, script: str, *, timeout: int,
     wait_opts = {"deadline": deadline} if deadline is not None else {}
     if ready_file:
         prep_opts = ({"prepare_file": prepare_file,
-                      "prepare_timeout": OFFLOAD_PREPARE_WAIT_S}
+                      "prepare_timeout": (OFFLOAD_PREPARE_WAIT_S
+                                          + OFFLOAD_WALL_GRACE_S)}
                      if prepare_file else {})
         proc = run_walled(cmd, cwd=worktree, env=dict(os.environ), wall=wall,
                           ready_file=ready_file, **prep_opts, **wait_opts)
