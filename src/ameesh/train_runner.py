@@ -461,10 +461,13 @@ class Passage:
         self._notify_migration_blocked(db, runtime)
         deadline = now + IDLE_RECHECK_S
         try:
-            pending = (runtime.load() or {}).get("settlement_pending") or []
+            state = runtime.load()
+            # Un runtime factice (Mock) rend un objet non-dict : seule une
+            # file réelle (liste non vide d'entrées) rapproche l'échéance.
+            pending = state.get("settlement_pending") if isinstance(state, dict) else None
         except Exception:  # noqa: BLE001 - a pending retry bound is best effort
-            pending = []
-        if pending:
+            pending = None
+        if isinstance(pending, (list, tuple)) and pending:
             # #11542 : une livraison de membre non soldée (échec temporaire,
             # retenue, refus) se reprend sans attendre un événement qui peut
             # ne jamais venir.
