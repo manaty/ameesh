@@ -262,24 +262,76 @@ class Enrollment:
             raise TrainError("explicit initial queue-history qualification reader required")
         self.initial = initial
 
-    def _refuse_empty(self, candidate, error, *, actor):
+    def _refuse_empty(self, candidate, error, base, *, actor):
         """#11528 : le lot à delta vide quitte la validation, jamais livré.
 
         Il passe en `blocked` (hors de l'inventaire des candidats, relancé au
         pilote s'il ne bouge pas) avec le motif ; son porteur clôt avec sa
-        preuve ou gèle une tête qui porte ses fichiers. Rend le problème, ou
-        "" ; un lot déjà sorti de la validation n'est pas retouché.
+        preuve ou gèle une tête qui porte ses fichiers. Le déplacement n'est
+        fait que si le constat tient encore : même état, même gel (dernier
+        jalon `frozen`, identifiant et tête), même lot (`app`, branche, cible),
+        relus sous le verrou de la ligne dans la transaction du mouvement, et
+        même base de cible relue juste avant (hors transaction, jamais de fetch
+        sous verrou, #7677). Un gel non vide ou une base déplacés entre la
+        détection et le geste laissent le lot poursuivre sa validation. Rend
+        le problème, ou "" ; un lot déjà sorti de la validation n'est pas
+        retouché.
         """
         from . import work
         lot = int(error.lot)
         try:
             if int(candidate.get("work_item_id") or 0) != lot:
                 return "candidate #%s is not lot #%s" % (candidate.get("work_item_id"), lot)
+            origin = candidate.get("candidate")
+            declared = origin.get("declared") if isinstance(origin, dict) else None
+            if not isinstance(declared, dict) or type(declared.get("id")) is not int \
+                    or not str(declared.get("sha") or "").strip():
+                return "candidate #%s carries no observed freeze" % lot
+            target = merge_queue._remote_branch(self.preparation.project.target)
+            if candidate.get("target") != target:
+                return ("observed target %s is no longer the project target %s"
+                        % (candidate.get("target"), target))
             current = self.preparation.ops.get(lot)
             if current is None or current.get("state") not in lifecycle.TO_VALIDATE:
                 return ""
-            work.move(self.preparation.history.db, lot, lifecycle.BLOCKED,
-                      note="train: " + str(error), actor=actor or work.SYSTEM_SENDER)
+            observed_state = current.get("state")
+            # La base de cible se relit hors transaction : la règle #7677
+            # interdit un fetch sous le verrou du lot. Le déplacement ci-dessous
+            # reste conditionné au gel et à la cible relus dans sa transaction.
+            try:
+                current_base = self.preparation.repository.target(target)
+            except Exception as exc:  # noqa: BLE001 - sans cible relue, pas de blocage
+                return "cannot re-read target base: %s" % exc
+            if current_base != base:
+                return ("observed target base %s is no longer current (%s)"
+                        % (str(base)[:12], str(current_base)[:12]))
+            frozen_id = int(declared["id"])
+            frozen_sha = str(declared["sha"]).strip().lower()
+            db = self.preparation.history.db
+            with db.transaction() as tx:
+                locked = storage.of(tx).work.lock(lot)
+                if locked is None or locked.get("state") not in lifecycle.TO_VALIDATE:
+                    return ""
+                if locked.get("state") != observed_state:
+                    return ("lot state changed from %s to %s"
+                            % (observed_state, locked.get("state")))
+                if ((locked.get("app") or "") != self.preparation.project.name
+                        or (locked.get("branch") or "") != (candidate.get("branch") or "")
+                        or merge_queue._remote_branch(
+                            locked.get("branch_target") or target) != target):
+                    return ("lot branch, project or target changed since the observed "
+                            "freeze #%s" % frozen_id)
+                marks = storage.of(tx).work.milestones(lot, None)
+                freezes = [mark for mark in marks if mark.get("kind") == "frozen"]
+                latest = max(freezes, key=lambda mark: (
+                    float(mark.get("at_ts") or 0), int(mark.get("id") or 0)),
+                    default=None)
+                if (latest is None or int(latest.get("id") or 0) != frozen_id
+                        or str(latest.get("sha") or "").strip().lower() != frozen_sha):
+                    return ("observed freeze #%s at %s is no longer the latest freeze"
+                            % (frozen_id, frozen_sha[:12]))
+                work.move(tx, lot, lifecycle.BLOCKED, note="train: " + str(error),
+                          actor=actor or work.SYSTEM_SENDER)
         except Exception as exc:  # noqa: BLE001 - le refus reste nommé
             return str(exc)
         return ""
@@ -297,7 +349,7 @@ class Enrollment:
                 # jamais une livraison automatique. Le refus est nommé et noté
                 # au lot (l'échec de la note est joint au motif, jamais avalé).
                 entry = _deferred(candidate, exc)
-                problem = self._refuse_empty(candidate, exc, actor=actor)
+                problem = self._refuse_empty(candidate, exc, base, actor=actor)
                 if problem:
                     entry["reason"] += " (lot not moved to blocked: %s)" % problem
                 note = getattr(self.admissions, "note_deferred", None)

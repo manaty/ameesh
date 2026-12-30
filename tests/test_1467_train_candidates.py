@@ -254,6 +254,81 @@ class PreparationTest(history_tests.HistoryFixture, PgTestCase):
         self.assertFalse([row for row in self.ops.items(state="validated", assignee=None, limit=None)
                           if row["id"] == self.lot])
 
+    def test_refreeze_between_empty_delta_detection_and_move_keeps_the_lot_in_qa(self):
+        # #11528 : un nouveau gel non vide arrivé après la détection EmptyDelta
+        # et avant le déplacement ne bloque pas le lot sur l'ancien gel.
+        self.db.execute("UPDATE work_items SET state = 'validated' WHERE id = %s",
+                        (self.lot,))
+        self.git("push", "-q", "--force", "origin", self.head + ":refs/heads/main")
+        admissions = types.SimpleNamespace(
+            history=self.history, project=self.project, policy=self.policy,
+            note_deferred=mock.Mock(return_value=""))
+        enrollment = train_candidates.Enrollment(self.preparation, admissions)
+        original = self.preparation.ops.get
+        calls, refrozen = [], []
+
+        def refreeze_after_detection(lot):
+            calls.append(lot)
+            if len(calls) == 2:
+                head = self.commit("new non-empty freeze")
+                self.git("push", "-q", "--force", "origin",
+                         head + ":refs/heads/lot/member")
+                self.freeze(head)
+                refrozen.append(head)
+            return original(lot)
+
+        with mock.patch.object(self.preparation.ops, "get",
+                               side_effect=refreeze_after_detection):
+            result = enrollment.enroll_many([self.candidate], self.head, actor="train")
+        self.assertEqual(result["admitted"], [])
+        [deferred] = result["deferred"]
+        self.assertTrue(deferred["reason"].startswith(
+            "empty-delta: lot #%s" % self.lot), deferred["reason"])
+        self.assertIn("observed freeze", deferred["reason"])
+        self.assertEqual(len(refrozen), 1)
+        item = work.get(self.db, self.lot)
+        self.assertEqual(item["state"], "qa")
+        marks = self.ops.milestones(self.lot, None)
+        self.assertEqual(marks[0]["kind"], "frozen")
+        self.assertEqual(marks[0]["sha"], refrozen[0])
+        self.assertFalse([mark for mark in marks if mark["kind"] == "delivered"])
+
+    def test_target_base_move_between_empty_delta_detection_and_move_keeps_the_lot(self):
+        # #11528 : une base de cible déplacée après le constat EmptyDelta et
+        # avant le déplacement ne bloque pas le lot sur un constat périmé.
+        self.db.execute("UPDATE work_items SET state = 'validated' WHERE id = %s",
+                        (self.lot,))
+        self.git("push", "-q", "--force", "origin", self.head + ":refs/heads/main")
+        admissions = types.SimpleNamespace(
+            history=self.history, project=self.project, policy=self.policy,
+            note_deferred=mock.Mock(return_value=""))
+        enrollment = train_candidates.Enrollment(self.preparation, admissions)
+        original = self.preparation.ops.get
+        calls, moved = [], []
+
+        def advance_target_after_detection(lot):
+            calls.append(lot)
+            if len(calls) == 2:
+                advanced = self.commit("target advanced")
+                self.git("push", "-q", "--force", "origin",
+                         advanced + ":refs/heads/main")
+                moved.append(advanced)
+            return original(lot)
+
+        with mock.patch.object(self.preparation.ops, "get",
+                               side_effect=advance_target_after_detection):
+            result = enrollment.enroll_many([self.candidate], self.head, actor="train")
+        self.assertEqual(result["admitted"], [])
+        [deferred] = result["deferred"]
+        self.assertTrue(deferred["reason"].startswith(
+            "empty-delta: lot #%s" % self.lot), deferred["reason"])
+        self.assertIn("observed target base", deferred["reason"])
+        self.assertEqual(len(moved), 1)
+        item = work.get(self.db, self.lot)
+        self.assertEqual(item["state"], "validated")
+        self.assertFalse([mark for mark in self.ops.milestones(self.lot, None)
+                          if mark["kind"] == "delivered"])
+
     def test_empty_delta_note_failure_is_reported_without_delivery(self):
         # #11528 : l'échec de la note n'est jamais avalé et nul lot n'est
         # déclaré livré sur un delta vide sans preuve de geste.
