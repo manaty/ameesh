@@ -1809,7 +1809,21 @@ def _inventory_request_body(project, pending, lot_id, request_id):
            command, int(INVENTORY_MAX_AGE_S // 60)))
 
 
-def acquire_inventory_proof(cfg, db, project, pending, *, now, save):
+def _notice_due(slot, kind, key):
+    """#11488: one notice per (release, state) across cutoffs.
+
+    Each cutoff builds a fresh pending, so a per-pending flag re-sent the
+    same notice at every cutoff while nothing had changed. The slot keeps the
+    key of the last notice sent for `kind`; the same key is not sent again."""
+    return slot is None or (slot.get("notices") or {}).get(kind) != key
+
+
+def _notice_sent(slot, kind, key):
+    if slot is not None:
+        slot.setdefault("notices", {})[kind] = key
+
+
+def acquire_inventory_proof(cfg, db, project, pending, *, now, save, slot=None):
     """Request or read the cutoff's complete staging inventory proof (#11044).
 
     Returns {"waiting": True} while the staging agent has not produced a valid
@@ -1887,6 +1901,11 @@ def acquire_inventory_proof(cfg, db, project, pending, *, now, save):
     elif pending.get("preflight_lot") != lot_id:
         pending["preflight_lot"] = int(lot_id)
         save()
+    notice = [pending["version"], pending["sha"]]
+    if not state.get("reported") and not _notice_due(slot, "waiting-inventory",
+                                                     notice):
+        state["reported"] = True
+        save()
     if not state.get("reported"):
         delivery = _announce(
             cfg, db, project,
@@ -1896,6 +1915,7 @@ def acquire_inventory_proof(cfg, db, project, pending, *, now, save):
             urgent=False, info=True, also=(expected,))
         if _handoff_delivered(delivery, expected):
             state["reported"] = True
+            _notice_sent(slot, "waiting-inventory", notice)
             save()
     if (float(now) >= float(state.get("requested_at") or 0) + INVENTORY_TIMEOUT_S
             and not state.get("overdue_at")):
@@ -2925,11 +2945,14 @@ def _preflight_refused(cfg, db, project, slot, pending, exc, save, now):
         drop_abandoned(project, slot, save)
     except rc.ReleaseError as dropped:  # retried before the next candidate
         print("release: %s" % dropped)
-    _announce(cfg, db, project,
-              "Nexlink %s : coupure refusée avant le tag (préflight de remise : %s). "
-              "Aucun tag posé ; après correction, `ameesh release cutoff --project %s "
-              "--force`." % (pending["version"], reason, project.name),
-              dict(pending, result="refused-preflight", error=reason))
+    notice = [pending["version"], reason]
+    if _notice_due(slot, "refused-preflight", notice):
+        _announce(cfg, db, project,
+                  "Nexlink %s : coupure refusée avant le tag (préflight de remise : %s). "
+                  "Aucun tag posé ; après correction, `ameesh release cutoff --project %s "
+                  "--force`." % (pending["version"], reason, project.name),
+                  dict(pending, result="refused-preflight", error=reason))
+        _notice_sent(slot, "refused-preflight", notice)
     text = "Nexlink staging handoff preflight: %s" % reason
     slot.update(last_error=text, last_error_cutoff=pending["cutoff_at"],
                 last_error_at=now)
@@ -3964,7 +3987,8 @@ def execute(cfg, db, project, *, now, force=False, no_staging=False, version=Non
                 try:
                     if handoff_mode:
                         outcome = acquire_inventory_proof(
-                            cfg, db, project, pending, now=now, save=save)
+                            cfg, db, project, pending, now=now, save=save,
+                            slot=slot)
                         if outcome.get("waiting"):
                             save()
                             return dict(pending, result="waiting-inventory")
