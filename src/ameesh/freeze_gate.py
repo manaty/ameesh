@@ -1431,6 +1431,13 @@ def milestone(
         except Exception as exc:  # noqa: BLE001 - le verdict est écrit
             print("warning: superseded verdict mail not marked: %s" % exc,
                   file=sys.stderr)
+        # #11420 (§17) : sous `chained_sublots`, un bloquant sur une base dont
+        # des sous-lots sont démarrés réveille son agent sur la base d'abord.
+        try:
+            from . import feature_chain
+            feature_chain.wake_on_blocking(db, item, sha)
+        except Exception as exc:  # noqa: BLE001 - le verdict est écrit
+            print("warning: chained base wake not sent: %s" % exc, file=sys.stderr)
     if kind == "frozen":
         # #7892 : le pilote apprend, dans le geste de gel, que la recomposition
         # va sortir ce membre du paquet (#4581). Au mieux : un courrier refusé

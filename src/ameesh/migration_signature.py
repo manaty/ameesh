@@ -383,8 +383,11 @@ def request_at_freeze(cfg, db, item: dict, sha: str, *, repo: str | None = None,
     paths = sorted(path for group in added.values() for path in group)
     if not paths:
         return None
+    # #11463: a covered additive migration needs no request; its reviews are
+    # not rendered yet at freeze, the candidate gate requires them later.
     report = staging_migrations.check_inventory(repo, sha, app, paths, cfg=cfg,
-                                                connection=db, allow_deferrals=True)
+                                                connection=db, allow_deferrals=True,
+                                                programme_reviews=False)
     refused = [row["path"] for row in report.get("files") or () if not row.get("allowed")]
     if not refused:
         return None

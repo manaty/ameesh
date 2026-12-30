@@ -567,12 +567,15 @@ class ClassificationTests(unittest.TestCase):
                   "ON CONFLICT (table_name) DO NOTHING;")
         create = 'CREATE TABLE public.t (id int); '
         self.assertEqual(sm.classify(create + insert, policy).kind, 'additive')
+        # #11463: without ON CONFLICT the insert fails on a duplicate instead
+        # of ignoring it: stricter, the same proof.
+        self.assertEqual(sm.classify(create + insert.replace(
+            ' ON CONFLICT (table_name) DO NOTHING', ''), policy).kind, 'additive')
         for sql in (insert, create.replace('TABLE ', 'TABLE IF NOT EXISTS ') + insert,
                     create + insert.replace('ops.registry', 'ops.other'),
                     create + insert.replace('DO NOTHING', 'DO UPDATE SET domain = excluded.domain'),
                     create + insert.replace("('public.t', 'd')", "('public.t', 'd'), ('public.t', 'e')"),
                     create + insert.replace("'d'", 'current_user'),
-                    create + insert.replace(' ON CONFLICT (table_name) DO NOTHING', ''),
                     create + insert.replace('DO NOTHING', 'DO NOTHING RETURNING *'),
                     'DO $$ BEGIN NULL; END $$; ' + create + insert):
             with self.subTest(sql=sql):

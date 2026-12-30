@@ -167,7 +167,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from . import storage
-from .db import Db, DbError, is_deadlock
+from .db import Db, DbError, Unavailable, is_deadlock
 from .roles import AUDITOR_ROLES, ORCHESTRATOR_ROLES
 from .storage import interface
 
@@ -2248,7 +2248,31 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
     # et `work assign` le confie déjà malgré une roadmap qui attend (#8352).
     waiting = sous_utilisation.waiting_project_lots(
         st.operations.open_lots_activity(None), db=db, now=now)
-    waiting_projects = {_lot_project(item) for item in waiting}
+    waiting_projects: list = []
+
+    def roadmap_projects() -> set:
+        # #11529 : seul un lot que la prise peut donner retient la file. Un
+        # lot que le journal des refus dit bloqué (rendu deux fois, hold,
+        # empreinte, décision…) n'attend pas un preneur : le compter tenait
+        # le panier #11469 10 h derrière #11410 (hors portée), noté « prêt
+        # mais non pris ». Même règle que le journal (`explain`), lue au
+        # premier panier retenu ; une lecture en échec garde le lot compté,
+        # comme `team` (un projet inconnu ne prouve rien, #11114).
+        if not waiting_projects:
+            lots_waiting = waiting
+            try:
+                from . import take_refusals
+                blocked = {int(row["id"]) for row in take_refusals.explain(
+                               cfg, db, now=now, listing=listing, chain_kw={})
+                           if row["kind"] == "lot" and not row["startable"]
+                           and row["reason"] != "team"}
+                lots_waiting = [lot for lot in waiting if int(lot["id"]) not in blocked]
+            except Unavailable:
+                raise
+            except Exception:  # noqa: BLE001 - doute : le lot reste compté
+                pass
+            waiting_projects.append({_lot_project(item) for item in lots_waiting})
+        return waiting_projects[0]
 
     def roadmap_holds(item) -> bool:
         if not waiting:
@@ -2259,9 +2283,12 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
         project, threshold, score = candidate
         if threshold is not None and score >= threshold:
             return False
+        projects = roadmap_projects()
+        if not projects:
+            return False
         if not project:
             return True
-        return "" in waiting_projects or project in waiting_projects
+        return "" in projects or project in projects
 
     queue = [item for item in queue if not roadmap_holds(item)]
     # Comme pour L165, une relecture/attente humaine ou un ancien lot de

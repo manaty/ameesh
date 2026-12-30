@@ -581,6 +581,37 @@ class WorkDependencies(Contract):
             "                      AND NOT " + exempt("w", "ob", chain) + ")"
             " ORDER BY w.id", (int(blocker_id), chain.taker))
 
+    def chained_followers(self, blocker_id, *, chain_apps, taker):
+        """#11420 : voir le contrat. Même preuve de fonctionnalité que le
+        reciblage (`same_unit_sql`), plus l'arête de dépendance."""
+        from ... import feature_chain
+        chain = feature_chain.of_apps(chain_apps)
+        taker = str(taker or "").strip()
+        if chain is None or not taker:
+            return []
+        started = (lifecycle.IN_PROGRESS, lifecycle.QA, lifecycle.VALIDATED,
+                   lifecycle.BLOCKED, lifecycle.WAITING_HUMAN)
+        return self.db.query(
+            "SELECT w.id, w.title, w.app, w.assignee, w.branch, w.state FROM work_items w"
+            " JOIN work_item_dependencies d ON d.work_item_id = w.id"
+            " JOIN work_items b ON b.id = d.blocker_id"
+            " WHERE d.blocker_id = %s AND w.state = ANY(%s::text[])"
+            "   AND btrim(w.assignee) = %s"
+            "   AND " + feature_chain.same_unit_sql("w", "b", chain) +
+            " ORDER BY w.id", (int(blocker_id), list(started), taker))
+
+    def chained_lots(self, limit):
+        """#11420 : voir le contrat."""
+        rows = self.db.query(
+            "SELECT w.id FROM work_items w"
+            " JOIN (SELECT btrim(m.work_item_id) AS lot, min(m.id) AS first"
+            "         FROM agent_mailbox m WHERE m.payload ? 'chained_sublot'"
+            "        GROUP BY btrim(m.work_item_id)) c ON c.lot = w.id::text"
+            " WHERE w.state = ANY(%s::text[])"
+            " ORDER BY c.first LIMIT %s",
+            (list(lifecycle.DELIVERED), max(int(limit), 0)))
+        return [int(row["id"]) for row in rows]
+
     def chained_on_base(self, blocker_id, item_ids, *, chain_apps):
         """#11419 : voir le contrat. Même preuve de fonctionnalité que la
         prise et les plafonds (`same_unit_sql`), plus l'arête de dépendance."""

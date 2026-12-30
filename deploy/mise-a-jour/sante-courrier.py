@@ -8,7 +8,13 @@ Read-only checks, then one real delivery probe:
   past ``--souffrance`` while a DRIVEN recipient (live lease) is idle and not
   paused by the operator on the host -> KO. The live lease is required: no
   runner can open the turn of an unleased persona, so its pile is not a
-  delivery-chain failure — it is named separately in ``sans_executeur``;
+  delivery-chain failure — it is named separately in ``sans_executeur``.
+  Since #11534 each finding is re-read after the probe: a recipient in a turn
+  (``running``) or chaining turns (last turn ended less than
+  ``--enchainement`` ago) only queues the mail behind its turns, so the
+  finding moves to ``souffrance_en_tour``, named, never a KO; a message taken
+  meanwhile is dropped the same way. A free recipient that is not chaining
+  (its runner did not take the mail at its first free turn) stays a KO;
 * operational recipient without executor: an ACTIVE message older than
   ``--souffrance`` at an executable persona (``mode=execute``) that has no
   live lease and is not deliberately paused (idle, queued, or a stale
@@ -153,6 +159,10 @@ from ameesh import (account_window, agent_pause, budget, chat, config,
 DEFAULT_ATTENTE = 300.0
 #: an active message older than this while its recipient is idle is stuck
 DEFAULT_SOUFFRANCE = 900.0
+#: #11534 : a recipient whose last turn ended this recently is chaining turns
+#: (the runner opens the next one without a pause): its idle status is the gap
+#: between two turns, its waiting mail is queued behind them, not stuck
+ENCHAINEMENT_S = 120.0
 #: seconds a busy or paused named target is waited for before a replacement
 DEFAULT_ATTENTE_CIBLE = 300.0
 #: seconds between two registry reads while the named target is waited for
@@ -296,6 +306,59 @@ def stuck(db, rows: list[dict], souffrance: float, now: float) -> list[dict]:
                 out.append({"destinataire": row["name"], "message": message.get("id"),
                             "age_s": round(age, 1)})
     return out
+
+
+def en_tour(row: dict, now: float, enchainement: float = ENCHAINEMENT_S) -> str:
+    """#11534 : why the recipient's runner is serving turns right now, or "".
+
+    ``running`` is a live turn; a last turn ended less than ``enchainement``
+    ago is a runner chaining turns, whose ``idle`` is only the gap between
+    two. Either way the mail waits for the turn in progress (canon §3: the
+    queue of a busy agent is not a delivery-chain failure).
+    """
+    if (row.get("status") or "idle") == "running":
+        return "destinataire en tour"
+    dernier = float(row.get("last_turn_ts") or 0)
+    if dernier and now - dernier < enchainement:
+        return ("tours enchaines : dernier tour fini il y a %ds"
+                % max(0, round(now - dernier)))
+    return ""
+
+
+def confirmer_souffrance(db, constats: list[dict], now: float,
+                         enchainement: float = ENCHAINEMENT_S):
+    """#11534 : (kept, set aside) — stuck findings re-read before the verdict.
+
+    ``stuck`` reads one snapshot: a recipient chaining turns looks ``idle``
+    between two of them, so its queue passed for a stuck chain (staging 2.58.2
+    rolled back on AG3 on 30/12, recipient in a turn, replacement probe
+    conclusive; recurrence of #7976). Re-read after the probe (which may have
+    waited for the named target), a finding is set aside when its message was
+    taken meanwhile, or when its recipient is in a turn or chaining turns. It
+    stays a KO only when a driven recipient is free and not chaining (the
+    runner did not take it at its first free turn); a recipient that lost its
+    lease meanwhile stays a KO as well (dead runner).
+    """
+    gardes, ecartes = [], []
+    if not constats:
+        return gardes, ecartes
+    lignes, non_lus = {}, {}
+    for constat in constats:
+        nom = constat["destinataire"]
+        if nom not in lignes:
+            lignes[nom] = registry.get(db, nom) or {}
+            non_lus[nom] = {m.get("id") for m in mail.unread_active(db, nom)}
+        row = lignes[nom]
+        motif = ""
+        if constat.get("message") not in non_lus[nom]:
+            motif = "remis depuis le releve"
+        elif driven(row, now):
+            motif = en_tour(row, now, enchainement)
+        if motif:
+            ecartes.append(dict(constat, motif=motif))
+        else:
+            gardes.append(constat)
+    return gardes, ecartes
 
 
 def sans_executeur(db, rows: list[dict], souffrance: float, now: float) -> list[dict]:
@@ -1082,6 +1145,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="hote sans executant : sonde croisee vers un autre hote")
     parser.add_argument("--attente", type=float, default=DEFAULT_ATTENTE)
     parser.add_argument("--souffrance", type=float, default=DEFAULT_SOUFFRANCE)
+    parser.add_argument("--enchainement", type=float, default=ENCHAINEMENT_S)
     parser.add_argument("--attente-cible", type=float, default=DEFAULT_ATTENTE_CIBLE,
                         help="attente d'une cible nommee occupee avant une remplacante")
     parser.add_argument("--sha", default="", help="commit en cours d'installation")
@@ -1096,7 +1160,8 @@ def main(argv: list[str] | None = None) -> int:
     # le rapport existe des le depart : toute erreur (base, sonde, courrier)
     # sort en JSON KO, jamais en trace vide (#2190).
     rapport = {"hote": args.hote, "verdict": "ko", "personas": 0,
-               "sha": args.sha, "souffrance": [], "sans_executeur": [],
+               "sha": args.sha, "souffrance": [], "souffrance_en_tour": [],
+               "sans_executeur": [],
                "sans_executeur_vidange": [], "ferme": None,
                "sans_objet": None,
                "sans_executeur_desactive": [],
@@ -1214,6 +1279,11 @@ def main(argv: list[str] | None = None) -> int:
         rapport["remplacement"] = remplacement
         resultat = (probe(conn, cible, args.sha, args.attente, args.hote, alternatives=pool)
                     if cible is not None else None)
+        # #11534 : la souffrance est relue apres la sonde (et l'attente de la
+        # cible nommee) : un destinataire en tour ou qui enchaine ses tours
+        # n'est pas une chaine en panne ; ecarte, il reste nomme au rapport.
+        souffrance, souffrance_en_tour = confirmer_souffrance(
+            conn, souffrance, time.time(), args.enchainement)
         if resultat is not None and resultat.get("remplacement"):
             remplacement = resultat["remplacement"]
             pourquoi = "remplacante %s : %s" % (remplacement["remplacante"], remplacement["raison"])
@@ -1255,6 +1325,7 @@ def main(argv: list[str] | None = None) -> int:
             pourquoi = ("%s ; %s" % (pourquoi, raison_ferme)
                         if pourquoi else raison_ferme)
         rapport.update(verdict=verdict, souffrance=souffrance,
+                       souffrance_en_tour=souffrance_en_tour,
                        sans_executeur=sans,
                        sans_executeur_vidange=sans_vidange,
                        # #9946 : le motif n'est publie que si le verdict est
@@ -1296,6 +1367,12 @@ def main(argv: list[str] | None = None) -> int:
                           constat["destinataire"], constat["n"],
                           constat["destinataire"])
                       for constat in rapport["sans_executeur_desactive"])))
+        if rapport.get("souffrance_en_tour"):
+            print("courrier %s : en attente derriere des tours (pas un KO) : %s"
+                  % (args.hote, ", ".join(
+                      "%s (message %s, %ss, %s)" % (
+                          c["destinataire"], c["message"], c["age_s"], c["motif"])
+                      for c in rapport["souffrance_en_tour"])))
         if rapport.get("sans_executeur_vidange"):
             print("courrier %s : hote %s a prises fermees, courrier en attente "
                   "du retour (%s) : %s"

@@ -213,6 +213,54 @@ def coverage(cfg, db, item: Optional[Mapping], *, now: float) -> dict:
                "the list)", project=project)
 
 
+# --- porte de staging (#11463) --------------------------------------------------
+
+def gate_verdict(cfg, db, project, lot, *, now: float, require_reviews: bool = True) -> dict:
+    """#11463 (§11 bis, §17) : le lot porteur d'une migration est-il couvert,
+    pour la porte de staging, par un programme/1 signé du projet de la porte ?
+
+    `covered` vrai seulement sans aucun doute : lot connu, couvert
+    (`coverage`), du projet de la porte, et, avec `require_reviews`, porte
+    des avis verte sur son dernier gel (`merge_queue.review_gate_for_item`).
+    La forme de la migration (additive, écritures d'avant acceptées, retour
+    arrière) est jugée par la porte elle-même ; ce verdict ne couvre jamais
+    une migration réversible seule ni la prod."""
+    def out(covered, reason, **extra):
+        return {"schema": SCHEMA, "covered": covered, "reason": reason, **extra}
+
+    try:
+        item = work.get(db, int(lot))
+    except Exception as exc:  # noqa: BLE001 - lecture impossible : non couvert
+        return out(False, "lot #%s unreadable: %s" % (lot, exc))
+    if item is None:
+        return out(False, "lot #%s unknown" % lot)
+    cover = coverage(cfg, db, item, now=now)
+    if not cover.get("covered"):
+        return out(False, cover.get("reason") or "lot not covered")
+    if str(cover.get("project") or "") != str(project or ""):
+        return out(False, "programme of %s, staging gate of %s"
+                   % (cover.get("project"), project or "?"))
+    reason = "carrier lot #%s covered by programme/1 %s (decision #%s, feature %s)" % (
+        lot, cover.get("programme"), cover.get("decision"), cover.get("feature"))
+    if require_reviews:
+        from . import merge_queue
+        try:
+            gate = merge_queue.review_gate_for_item(
+                db, cfg, item, work.milestones(db, int(lot)), refresh_target=False)
+        except Exception as exc:  # noqa: BLE001 - porte illisible : non couvert
+            return out(False, "review gate of #%s unreadable: %s" % (lot, exc))
+        if not gate or gate.get("ok") is not True:
+            return out(False, "required reviews of #%s not rendered on its frozen head" % lot)
+        from . import freeze_gate
+        frozen = freeze_gate.frozen_head(db, int(lot))
+        if not frozen:
+            return out(False, "#%s has no frozen head" % lot)
+        reason += ", required reviews rendered"
+        # The staging gate binds each file to this reviewed head.
+        return out(True, reason, decision=cover.get("decision"), frozen=frozen)
+    return out(True, reason, decision=cover.get("decision"))
+
+
 # --- catégorie d'une question à l'owner ----------------------------------------
 
 def check_category(category) -> Optional[str]:
