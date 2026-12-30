@@ -12,8 +12,10 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import unittest
+from unittest import mock
 
-from ameesh import registry, storage, work
+from ameesh import registry, storage, train, work
 from ameesh.modules.dev import plan_git
 
 from .support import PgTestCase
@@ -193,3 +195,42 @@ class TrainMergeDeliveryTest(PgTestCase):
         self.assertEqual(entry["result"], "open", entry)
         self.assertIn("already an ancestor", entry["detail"])
         self.assertEqual(work.get(self.db, self.item["id"])["state"], "qa")
+
+
+class MockPortsSettlementGuardTest(unittest.TestCase):
+    """#11552 : un port factice (Mock) n'active pas le règlement des membres.
+
+    `getattr(mock, "settles_members", False)` rend un Mock vrai : sans la
+    garde stricte `is True`, le règlement était appelé puis l'état copié sans
+    enrôlement, et la suite de l'étape ne mutait plus l'état chargé."""
+
+    def state(self):
+        return {"source": "s", "target": "develop", "phase": "landed",
+                "plan": {"id": "p1", "head": "a" * 40,
+                         "members": [{"work_item_id": 1}]},
+                "settlement_pending": [{"lot": 1}]}
+
+    def engine(self, ports):
+        return train.Engine(ports, source="s", target="develop",
+                            policy=train.Policy(enabled=True))
+
+    def test_mock_ports_do_not_settle_members_nor_copy_the_state(self):
+        state = self.state()
+        ports = mock.Mock()
+        result, changed = self.engine(ports)._reconcile_member_settlement(state, 10.0)
+        self.assertIs(result, state)
+        self.assertFalse(changed)
+        ports.settle_pending.assert_not_called()
+
+    def test_real_port_without_pending_returns_the_state_untouched(self):
+        class Ports:
+            settles_members = True
+
+            def settle_pending(self, entries, *, now=None):
+                raise AssertionError("settle_pending should not be called")
+
+        state = {"source": "s", "target": "develop", "phase": "ci",
+                 "plan": {"id": "p1", "head": "a" * 40}}
+        result, changed = self.engine(Ports())._reconcile_member_settlement(state, 10.0)
+        self.assertIs(result, state)
+        self.assertFalse(changed)

@@ -374,17 +374,25 @@ class Engine:
         non soldée. Rend `(état, modifié)` ; l'appelant sauvegarde l'état.
         """
         settle = getattr(self.ports, "settle_pending", None)
-        if not callable(settle) or not getattr(self.ports, "settles_members", False) \
+        # Un port factice (Mock) expose n'importe quel attribut : seule la
+        # valeur booléenne True du port réel déclare le règlement des membres.
+        if not callable(settle) \
+                or getattr(self.ports, "settles_members", False) is not True \
                 or not isinstance(state, dict):
             return state, False
-        dirty = False
-        state = dict(state)
         pending = [copy.deepcopy(e) for e in state.get("settlement_pending") or ()
                    if isinstance(e, dict)]
         plan = state.get("plan") if isinstance(state.get("plan"), dict) else {}
         plan_id = plan.get("id")
-        if state.get("phase") == "landed" and plan_id \
-                and state.get("settlement_plan") != plan_id:
+        enroll = bool(state.get("phase") == "landed" and plan_id
+                      and state.get("settlement_plan") != plan_id)
+        # Sans enrôlement ni file en attente, rien ne change : on rend l'état
+        # d'origine sans copie (les étapes suivantes poursuivent sur place).
+        if not pending and not enroll:
+            return state, False
+        dirty = False
+        state = dict(state)
+        if enroll:
             known = {(e.get("plan"), e.get("lot"), e.get("frozen_id"), e.get("head"))
                      for e in pending}
             for member in plan.get("members") or ():
