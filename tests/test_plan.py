@@ -1546,13 +1546,14 @@ class ContentMergeTest(_PlanDb):
         real = plan_git.probe
         moved = []
 
-        def probe(repo, sha, target, *, lot=None, frozen_at=None, frozen_absent=()):
+        def probe(repo, sha, target, *, lot=None, frozen_at=None, frozen_absent=(),
+                  frozen_id=None):
             if lot == item["id"] and not moved:
                 moved.append(True)
                 work.move(self.db, item["id"], "blocked", note="pendant le relevé",
                           actor="dev-a")
             return real(repo, sha, target, lot=lot, frozen_at=frozen_at,
-                        frozen_absent=frozen_absent)
+                        frozen_absent=frozen_absent, frozen_id=frozen_id)
 
         with mock.patch.object(plan_git, "probe", side_effect=probe):
             result = self.run_sync()[item["id"]]
