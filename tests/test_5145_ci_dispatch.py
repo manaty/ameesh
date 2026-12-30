@@ -303,6 +303,16 @@ class CancelApi(Api):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.cancels = []
+        #: #11477 : les jobs du run avant l'annulation (None : lecture en échec)
+        self.jobs = []
+
+    def __call__(self, path):
+        if "/actions/runs/" in path and "/jobs?" in path:
+            self.paths.append(path)
+            if self.jobs is None:
+                raise plan_github.GithubError("HTTP 502")
+            return {"total_count": len(self.jobs), "jobs": self.jobs}
+        return super().__call__(path)
 
     def run(self, argv, stdin=None):
         if (argv[:3] == ["api", "-X", "POST"] and argv[3].startswith("repos/" + REPO + "/")
@@ -351,6 +361,29 @@ class CancelCliTest(fixtures.GelTestCase):
         self.args.dry_run = True
         self.cancel(api)
         self.assertEqual(self.cancel_notes, [])
+
+    def test_cancel_trace_counts_the_green_parts_it_discards(self):
+        # #11477 : 27/30 parts vertes jetées le 29/12 sans trace ; la note les dit.
+        api = CancelApi()
+        self._open_run(api, SUITES[0])
+        api.jobs = ([dict(status="completed", conclusion="success")] * 3
+                    + [dict(status="completed", conclusion="failure"),
+                       dict(status="completed", conclusion="skipped"),
+                       dict(status="in_progress", conclusion=None),
+                       dict(status="queued", conclusion=None)])
+        self.cancel(api)
+        self.assertIn("discarded: 3 green job(s), 1 red, 2 in flight",
+                      self.cancel_notes[0].args[2])
+        self.assertIn("repos/%s/actions/runs/7/jobs?per_page=100" % REPO, api.paths)
+
+    def test_unreadable_jobs_never_hold_the_cancel(self):
+        api = CancelApi()
+        self._open_run(api, SUITES[0])
+        api.jobs = None
+        code, _report = self.cancel(api)
+        self.assertEqual(code, 0)
+        self.assertEqual(api.cancels, ["repos/%s/actions/runs/7/cancel" % REPO])
+        self.assertIn("jobs unread", self.cancel_notes[0].args[2])
 
     def test_failed_cancel_records_no_success_trace(self):
         api = CancelApi()
