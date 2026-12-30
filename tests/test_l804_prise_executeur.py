@@ -100,8 +100,8 @@ class PriseDeLExecuteurTest(_Lots):
         self.agent("a2", team="nexlink", since_s=3 * HEURE)
         self.lot("un")
         self.lot("deux")
-        self.assertEqual(len(self.take({"a1"}, lot_max_per_hour=1)), 1)
-        self.assertEqual(self.take({"a2"}, lot_max_per_hour=1), [])
+        self.assertEqual(len(self.take({"a1"}, lot_max_per_hour=1, lot_per_agent_per_hour=0)), 1)
+        self.assertEqual(self.take({"a2"}, lot_max_per_hour=1, lot_per_agent_per_hour=0), [])
 
     def test_place_relue_avant_chaque_prise(self):
         # #804 R1 : la place est relue avant chaque prise, pas une fois par
@@ -118,10 +118,12 @@ class PriseDeLExecuteurTest(_Lots):
                 premier["fait"] = True
                 # l'exécuteur d'un autre hôte consomme la place restante
                 # pendant que cette passe sélectionne son premier agent
-                self.take({"a2"}, lot_max_per_hour=1, budget_check=lambda a: "")
+                self.take({"a2"}, lot_max_per_hour=1, lot_per_agent_per_hour=0,
+                          budget_check=lambda a: "")
             return ""
 
-        self.assertEqual(self.take({"a1"}, lot_max_per_hour=1, budget_check=budget_check), [])
+        self.assertEqual(self.take({"a1"}, lot_max_per_hour=1, lot_per_agent_per_hour=0,
+                                   budget_check=budget_check), [])
         prises = self.db.query("SELECT 1 FROM work_item_events WHERE note LIKE %s",
                                (backlog.LOT_TAKE_NOTE + "%",))
         self.assertEqual(len(prises), 1)

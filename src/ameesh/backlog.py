@@ -132,7 +132,9 @@ l'attend, forfait d'abord, budget, hôte), et en plus :
   l'équipe (sinon tous) reçoivent un courrier `event` lié au lot et peuvent
   le réassigner (`ameesh work assign`) ;
 * au plus `lot_max_per_hour` prises par heure glissante, comptées à part de
-  la file.
+  la file — ou une prise par agent preneur du mesh et par heure
+  (`lot_per_agent_per_hour`) si c'est plus (#11506 : un plafond fixe de 6
+  laissait 11 lots démarrables une heure sans preneur, 11 agents au repos).
 * **L165b** (constat du 12/10 : 13 agents au repos, 10 lots sans agent, aucun
   pris) : un lot de l'agent qui attend un autre que lui (`qa`,
   `waiting_human`, `blocked`), ou dont le début prévu est après aujourd'hui,
@@ -181,6 +183,12 @@ AUTO_TAKE_NOTE = interface.AUTO_TAKE_NOTE
 #: plus 6 par heure pour tout le mesh ; débit compté à part de la file
 DEFAULT_LOT_IDLE_S = 900.0
 DEFAULT_LOT_MAX_PER_HOUR = 6
+#: #11506 : le plafond du mesh grandit avec le nombre d'agents preneurs —
+#: chacun peut prendre ce nombre de lots par heure glissante. Le constat du
+#: 30/12 : 11 agents au repos, 11 lots démarrables, un plafond fixe de 6 par
+#: heure a étalé les prises sur 1 h 20 et l'alerte SLO de prise est partie
+#: avant. 0 rend au plafond fixe seul.
+DEFAULT_LOT_PER_AGENT_PER_HOUR = 1.0
 LOT_TAKE_NOTE = interface.LOT_TAKE_NOTE
 #: âge minimal d'un lot pris : l'orchestrateur qui vient de le créer le confie
 LOT_MIN_AGE_S = 300.0
@@ -1749,12 +1757,34 @@ def _cap_reached(st, agent: str, cap: int) -> bool:
     return st.work.count_builds(agent) >= cap
 
 
+def lot_takers(listing, *, skip=()) -> int:
+    """#11506 : les agents du mesh qui peuvent prendre un lot d'équipe au
+    repos (mode `execute`, ni éphémère, ni retiré, ni orchestrateur), qu'ils
+    soient au repos ou non : le plafond ne rétrécit pas à mesure qu'ils
+    prennent."""
+    skip = set(skip)
+    return sum(1 for row in listing or ()
+               if (row.get("mode") or "execute") == "execute"
+               and not row.get("ephemeral") and not row.get("retired_ts")
+               and row.get("name") not in skip)
+
+
+def lot_cap_for(lot_max_per_hour: int, per_agent: float, listing, *, skip=()) -> int:
+    """#11506 : plafond horaire des prises L165 pour tout le mesh — le plafond
+    fixe, ou `per_agent` prises par agent preneur s'il est plus grand."""
+    import math
+    scaled = math.ceil(float(per_agent) * lot_takers(listing, skip=skip)) \
+        if per_agent > 0 else 0
+    return max(int(lot_max_per_hour), int(scaled))
+
+
 def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE_IDLE_S,
               max_per_hour: int = DEFAULT_TAKE_MAX_PER_HOUR,
               alerts: list | None = None, listing: list | None = None, paid=None,
               budget_check=None, dry_run: bool = False,
               lot_idle_s: float = DEFAULT_LOT_IDLE_S,
               lot_max_per_hour: int = DEFAULT_LOT_MAX_PER_HOUR,
+              lot_per_agent_per_hour: float = DEFAULT_LOT_PER_AGENT_PER_HOUR,
               review_max_per_hour: int = REVIEW_PROPOSAL_MAX_PER_HOUR,
               orchestras=None,
               agents: set[str] | None = None) -> list:
@@ -1803,9 +1833,10 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
     # lecture hors de la transaction d'écriture, donc deux passes strictement
     # simultanées peuvent encore se dépasser de leur nombre — les passes
     # suivantes, elles, voient le compteur à jour.
+    lot_cap = [int(lot_max_per_hour)]
+
     def lot_place() -> int:
-        return int(lot_max_per_hour) - st.work.auto_takes_since(TAKE_WINDOW_S,
-                                                                LOT_TAKE_NOTE)
+        return lot_cap[0] - st.work.auto_takes_since(TAKE_WINDOW_S, LOT_TAKE_NOTE)
 
     def place() -> int:
         return int(max_per_hour) - st.work.auto_takes_since(TAKE_WINDOW_S,
@@ -1813,6 +1844,12 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
 
     lot_room = 0
     if lot_idle_s > 0 and lot_max_per_hour > 0:
+        if lot_per_agent_per_hour > 0:
+            # #11506 : le relevé entier (pas les seuls agents de l'exécuteur),
+            # puisque le compteur est celui du mesh entier.
+            listing = st.operations.listing() if listing is None else listing
+            lot_cap[0] = lot_cap_for(lot_max_per_hour, lot_per_agent_per_hour,
+                                     listing, skip=orchestras or ())
         lot_room = lot_place()
     # #11407 : un projet au réglage `chained_sublots` offre aussi le sous-lot
     # suivant d'une fonctionnalité, réservé à son agent (`chain_owner`).
