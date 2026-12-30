@@ -281,7 +281,7 @@ class RealCompositionTest(unittest.TestCase):
         self.write("scripts/paquet-attribution.py",
                    HELPER.read_text(encoding="utf-8"))
         self.write("tests/parts/toujours.txt", "test_cluster\n")
-        self.write("tests/test_l161f_plan.py", "# vert\n")
+        self.write("tests/test_l161f_contract.py", "# vert\n")
         # #9578 : le témoin ne rougit qu'une fois la migration de l'unité 2
         # présente ; sur la base et le préfixe de l'unité 1 il est vert, ce qui
         # laisse le rejeu du préfixe précédent confirmer l'unité désignée.

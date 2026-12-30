@@ -40,7 +40,8 @@ class SharedPlanTest(unittest.TestCase):
         self.git('config', 'user.email', 'tests@example.invalid')
         self.git('config', 'user.name', 'Tests')
         self.inventory = ['test_changed', 'test_cluster', 'test_declared',
-                          'test_l161f_plan', 'test_map', 'test_universal', 'test_unused']
+                          'test_l161f_contract', 'test_l161f_plan', 'test_map',
+                          'test_universal', 'test_unused']
         for module in self.inventory:
             self.write('tests/' + module + '.py', '')
         self.write('src/ameesh/contract_plan.py', '')
@@ -104,7 +105,7 @@ class SharedPlanTest(unittest.TestCase):
         shared = plan['contract_plan']
         self.assertEqual(set(cp.consume(shared)), expected)
         self.assertEqual(set(pv.planned_modules(plan)), expected)
-        self.assertEqual(self.packet_modules(plan), expected | {'test_l161f_plan'})
+        self.assertEqual(self.packet_modules(plan), expected | {'test_l161f_contract'})
         self.assertEqual(pv.meets_canon(plan, self.params, str(self.repo), head=self.head,
                                        contract_policy=self.policy), (True, ''))
         self.assertEqual(len(shared['registry_digest']), 64)

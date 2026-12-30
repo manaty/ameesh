@@ -43,7 +43,7 @@ publiée (artefact ``carte`` de GitHub, même lecture que la restauration
 ``tests.yml``). Sans carte fraîche, le plan retombe sur la suite complète :
 ``prevalidation.validate`` refuse ``selection-full`` / ``selection-unsafe``,
 et ``contract_fallback`` (#3800) joue alors les contrats déclarés au canon
-(``tests/parts/toujours.txt``) plus ``test_cluster`` et ``test_l161f_plan``,
+(``tests/parts/toujours.txt``) plus ``test_cluster`` et ``test_l161f_contract``,
 en le disant dans le rapport. Aucun repli local, aucun test supposé. Le
 rapport passe par ``prevalidation.record`` (0450), après le
 run distant et hors de toute transaction ; une table absente n'annule jamais
@@ -926,7 +926,7 @@ def prepare(repo: str, head: str, base: str, *, map_path: str = "",
 FALLBACK_CONTRACTS = ("tests/parts/toujours.txt",)
 #: modules ajoutés au repli même s'ils ne sont pas dans le fichier de contrat :
 #: le lecteur des contrats de la porte de fusion et le rôle superviseur.
-FALLBACK_MODULES = ("test_cluster", "test_l161f_plan")
+FALLBACK_MODULES = ("test_cluster", "test_l161f_contract")
 #: refus de sélection qui déclenchent le repli (une tête déplacée, un plan
 #: illisible ou une panne d'hôte n'en sont pas : ils ne se prouvent pas par des
 #: contrats)
@@ -1617,7 +1617,7 @@ def contract_fallback(prepared: Prepared, params, *, head: str, base: str,
     rien exécuter laissait passer des rouges de contrat déterministes jusqu'à
     la CI du paquet. Ce repli remplace le refus par un **plan contractuel**
     explicite : les modules de ``params.contracts`` (``tests/parts/toujours.txt``
-    par convention), plus ``test_cluster`` et ``test_l161f_plan``, en une part
+    par convention), plus ``test_cluster`` et ``test_l161f_contract``, en une part
     psycopg. #3954 y ajoute les **contrats transverses** que les fichiers du
     lot rendent dus (``transverse_contracts``) et les tests du lot lui-même
     (P0 du plan) : un test d'identité changé et un contrat de l'exécuteur ne

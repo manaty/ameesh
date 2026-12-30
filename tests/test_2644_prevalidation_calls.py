@@ -368,7 +368,7 @@ class ContractFallbackTest(unittest.TestCase):
                         "test_migrations  # migrations\n")
         self.repo.write("tests/test_cluster.py", "x = 1\n")
         self.repo.write("tests/test_l107_executor_contract.py", "x = 1\n")
-        self.repo.write("tests/test_l161f_plan.py", "x = 1\n")
+        self.repo.write("tests/test_l161f_contract.py", "x = 1\n")
         # #5518 : contrat transverse déclaré, donc présent dans tout arbre.
         self.repo.write("tests/test_migrations_additives.py", "x = 1\n")
         # #10329 : les deux lecteurs déclarés de la donnée de staging.
@@ -396,9 +396,9 @@ class ContractFallbackTest(unittest.TestCase):
         modules = pv.planned_modules(plan)
         self.assertIn("test_cluster", modules)
         self.assertIn("test_migrations", modules)
-        self.assertIn("test_l161f_plan", modules)
+        self.assertIn("test_l161f_contract", modules)
         self.assertEqual(plan["contract"], ["test_cluster", "test_migrations"])
-        self.assertIn(plan["classes"]["test_l161f_plan"][0], ("P0", "P1"))
+        self.assertIn(plan["classes"]["test_l161f_contract"][0], ("P0", "P1"))
         # la preuve se relit comme une sélection de contrat, pas comme un plan
         # impacté ordinaire
         chosen = pv.selection(plan, head=self.head, base=self.repo.base)
@@ -522,9 +522,9 @@ class ContractFallbackTest(unittest.TestCase):
         self.assertEqual(plan["selection"]["mode"], "contract")
         self.assertIn("contrats et tests du lot", plan["selection"]["why"])
         # #4574 : le décor écrit tests/parts/toujours.txt après la base, d'où
-        # aussi le contrat de la liste figée (test_l161f_plan).
+        # aussi le contrat de la liste figée (test_l161f_contract).
         self.assertEqual(fallback["transverse"],
-                         ["test_l107_executor_contract", "test_l161f_plan"])
+                         ["test_l107_executor_contract", "test_l161f_contract"])
         # #7823 : les tests que le diff propre change (le décor ajoute aussi
         # les modules de contrat après la base)
         self.assertIn("test_3845_paquet_horaire", fallback["changed_tests"])
@@ -539,7 +539,7 @@ class ContractFallbackTest(unittest.TestCase):
         chosen = pv.selection(plan, head=self.head, base=self.repo.base)
         self.assertTrue(chosen.ok, chosen.why)
         self.assertEqual(chosen.fallback["transverse"],
-                         ["test_l107_executor_contract", "test_l161f_plan"])
+                         ["test_l107_executor_contract", "test_l161f_contract"])
 
     def test_unreadable_diff_plays_all_transverse_contracts(self):
         # #3954/B de cx3 : un diff illisible ne conclut pas « aucun contrat
