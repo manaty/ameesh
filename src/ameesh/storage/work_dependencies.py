@@ -156,6 +156,24 @@ class WorkDependencies(abc.ABC):
         """
 
     @abc.abstractmethod
+    def chained_followers(self, blocker_id: int, *, chain_apps: Sequence[str],
+                          taker: str) -> list[dict]:
+        """#11420 : the sub-lots already STARTED on `blocker_id` for `taker`
+        under the `chained_sublots` setting — open lots past `intake` (build,
+        qa, validated, blocked, waiting_human), assigned to `taker`, depending
+        on `blocker_id` in the same feature (`feature_chain.same_unit_sql`).
+        Columns: `id`, `title`, `app`, `assignee`, `branch`, `state`;
+        ascending ids. Empty without a setting or a usable taker.
+        """
+
+    @abc.abstractmethod
+    def chained_lots(self, limit: int) -> list[int]:
+        """#11420 : the first `limit` chained sub-lots that are delivered —
+        lots that received a chained sub-lot wake (`payload.chained_sublot`)
+        and reached a delivered state —, ordered by their first wake.
+        """
+
+    @abc.abstractmethod
     def chained_on_base(self, blocker_id: int, item_ids: Sequence[int], *,
                         chain_apps: Sequence[str]) -> list[int]:
         """#11419 : among `item_ids`, the lots that depend on `blocker_id` as
