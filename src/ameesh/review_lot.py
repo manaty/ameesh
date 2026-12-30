@@ -761,9 +761,10 @@ def may_take(db, item: dict, agent: dict) -> bool:
 
     Hors lot de relecture, oui, sans autre condition. Pour un lot de
     relecture, seule la famille opposée à celle de l'auteur au gel le prend ;
-    la session vivante du preneur fait foi (`registry.live_harness`, #1037),
-    et un harnais hors des familles du canon (`family_of`) ne compte pas.
-    Famille de l'auteur inconnue, canon illisible ou famille du preneur
+    la famille du harnais que la relecture exécutera fait foi (#1037, #11544 :
+    session vivante en repli, harnais propre pour un emprunt de forfait
+    #11298), et un harnais hors des familles du canon (`family_of`) ne compte
+    pas. Famille de l'auteur inconnue, canon illisible ou famille du preneur
     inconnue : non — la prise ne devine jamais une indépendance d'avis
     (#1374/#2664)."""
     if not review_ref(item):
@@ -775,8 +776,8 @@ def may_take(db, item: dict, agent: dict) -> bool:
     family = _required_family(db, item, families)
     if family is None:
         return True
-    from . import registry
-    mine = family_of(registry.live_harness(agent or {}), families)
+    from . import review_designation as rd
+    mine = family_of(rd.review_harness(agent or {}), families)
     return bool(family) and family == mine
 
 

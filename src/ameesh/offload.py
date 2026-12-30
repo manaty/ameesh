@@ -728,7 +728,8 @@ def run_remote(remote: Remote, words: list[str], *,
                wait_budget: float = 0.0,
                guard=None,
                job_state: dict | None = None,
-               lease_ttl: float = 0.0) -> tuple[int, dict | None, str | None]:
+               lease_ttl: float = 0.0,
+               ready_file: str = "") -> tuple[int, dict | None, str | None]:
     """Runs `run …` on the VM: stdout passes through, stderr too except the
     protocol lines. Returns (ssh exit code, result object or None, job id
     or None).
@@ -747,6 +748,12 @@ def run_remote(remote: Remote, words: list[str], *,
     receives it in `words` and renews it from this session's stdin
     ([`_LeaseBeat`]). A lost guard before the session starts means no job at
     all: a lease that could not be kept must never start a run.
+
+    #11540: with `ready_file`, the file is written when the guest announces
+    `start` (slot held, setup done, command about to run). Before that `start`,
+    the absolute `deadline` (snapshot push, transport, slot, setup) still
+    bounds the wait; once `start` arrives, the client's `wait_budget` starts
+    then, not during the slot/setup wait.
     """
     if guard is not None and getattr(guard, "lost", False):
         return 0, {"outcome": "guard-lost", "job": None,
@@ -806,6 +813,17 @@ def run_remote(remote: Remote, words: list[str], *,
                         guard.state["result_seen"] = True
                 else:
                     _note("result line without a valid MAC, ignored")
+            elif kind == "start":
+                state["started_at"] = time.monotonic()
+                if ready_file:
+                    try:
+                        with open(ready_file, "w", encoding="utf-8") as handle:
+                            handle.write("start\n")
+                    except OSError:
+                        pass
+                if deadline is not None:
+                    state["deadline"] = (time.monotonic()
+                                         + max(1.0, float(wait_budget or 1.0)))
             elif kind == "waiting":
                 _note("all slots of %s are busy, waiting…" % remote.host)
             elif kind == "setup":
@@ -868,7 +886,11 @@ def run_remote(remote: Remote, words: list[str], *,
                 guard.cancel_job()
                 proc.send_signal(signal.SIGTERM)
                 return finish(RESULT_GRACE_S)
-            if deadline is not None and time.monotonic() >= deadline:
+            if ready_file and state.get("started_at"):
+                effective_deadline = state.get("deadline")
+            else:
+                effective_deadline = deadline
+            if effective_deadline is not None and time.monotonic() >= effective_deadline:
                 state["timed_out"] = True
                 # #8553 B de cx2 (#49547): the watchdog counts from the last
                 # beat, stopped here before the bounded cancel, so it fires
@@ -1014,7 +1036,8 @@ def cmd_run(opts: dict, argv: list[str]) -> int:
                                          deadline=deadline,
                                          wait_budget=opts["wait_timeout"],
                                          guard=admission, job_state=job_state,
-                                         lease_ttl=GUEST_WATCHDOG_S)
+                                         lease_ttl=GUEST_WATCHDOG_S,
+                                         ready_file=opts.get("ready_file", ""))
             if result is None and job:
                 # no result line: the connection broke (ssh 255) or the shell
                 # is not ours. Ask through the admission, before it hands the
@@ -1083,7 +1106,7 @@ def cmd_cancel(host: str, args: list[str]) -> int:
 def parse(args: list[str]) -> tuple[dict, list[str]]:
     opts = {"host": os.environ.get("AMEESH_OFFLOAD_HOST", ""), "profile": "default",
             "repo": "", "timeout": 0, "wait_timeout": 0, "env": [],
-            "fallback": "local", "snapshot": ""}
+            "fallback": "local", "snapshot": "", "ready_file": ""}
     rest: list[str] = []
     i = 0
     while i < len(args):
@@ -1092,7 +1115,7 @@ def parse(args: list[str]) -> tuple[dict, list[str]]:
             return opts, rest + args[i + 1:]
         key = arg[2:] if arg.startswith("--") else None
         if key in ("host", "profile", "repo", "timeout", "wait-timeout", "env",
-                   "fallback", "snapshot"):
+                   "fallback", "snapshot", "ready-file"):
             if i + 1 >= len(args):
                 raise ValueError("%s needs a value" % arg)
             val = args[i + 1]
@@ -1104,6 +1127,8 @@ def parse(args: list[str]) -> tuple[dict, list[str]]:
                 opts["wait_timeout"] = max(0, int(val))
             elif key == "fallback" and val not in ("local", "none"):
                 raise ValueError("--fallback local|none")
+            elif key == "ready-file":
+                opts["ready_file"] = val
             else:
                 opts[key] = val
             i += 2
