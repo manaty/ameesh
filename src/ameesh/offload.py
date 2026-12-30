@@ -865,7 +865,10 @@ def run_remote(remote: Remote, words: list[str], *,
                             handle.write("start\n")
                     except OSError:
                         pass
-                if deadline is not None:
+                # #11555 (relecture): only a caller that excluded the slot or
+                # the preparation from its bound restarts it at `start`;
+                # without them `--wait-timeout` bounds the whole wait (#2665)
+                if deadline is not None and (ready_file or prepare_timeout):
                     state["deadline"] = (time.monotonic()
                                          + max(1.0, float(wait_budget or 1.0)))
                     state["budget_label"] = wait_budget

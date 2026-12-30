@@ -167,6 +167,39 @@ class ClientPrepareTest(unittest.TestCase):
                       err.getvalue())
         self.assertIn("excluded from the series bound", err.getvalue())
 
+    def test_sans_ready_file_l_echeance_absolue_tient_apres_start(self) -> None:
+        # relecture : sans `--ready-file` ni `--prepare-timeout` (prévalidation),
+        # le `start` du guest ne repousse pas `--wait-timeout` (#2665)
+        nonce = "cd" * 16
+        shell = self.tmp / "shell-lent.py"
+        shell.write_text(
+            "import json, sys, time\n"
+            "prefix, nonce = sys.argv[1:3]\n"
+            "sys.stderr.write('%s%s session\\n' % (prefix, nonce))\n"
+            "sys.stderr.write('%s%s job j-2\\n' % (prefix, nonce))\n"
+            "sys.stderr.flush()\n"
+            "time.sleep(0.6)\n"
+            "sys.stderr.write('%s%s start {}\\n' % (prefix, nonce))\n"
+            "sys.stderr.flush()\n"
+            "time.sleep(5)\n",
+            encoding="utf-8")
+
+        class Remote:
+            host = "vm"
+
+            def argv(self, *_words):
+                return [sys.executable, str(shell), offload_shell.PREFIX, nonce]
+
+            def cancel(self, *_args, **_kwargs):
+                return True
+
+        start = time.monotonic()
+        with contextlib.redirect_stderr(io.StringIO()):
+            _rc, got, _job = offload.run_remote(
+                Remote(), ["run"], deadline=start + 1.0, wait_budget=30.0)
+        self.assertEqual((got or {}).get("outcome"), "timeout")
+        self.assertLess(time.monotonic() - start, 1.5 + offload.RESULT_GRACE_S)
+
     def test_run_walled_donne_sa_propre_borne_a_la_preparation(self) -> None:
         ready = self.tmp / "pret"
         prepare = self.tmp / "prep"
