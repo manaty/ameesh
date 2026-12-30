@@ -22,7 +22,7 @@ import uuid
 from . import (land, merge_queue, radar, resolutions, storage, train, train_admissions,
                train_candidates, train_ci, train_events, train_fire, train_git,
                train_history, train_migrations, train_policy, train_runtime,
-               train_store)
+               train_settlement, train_store)
 
 #: #2446: one host executes the train service. The lease is independent of the
 #: per-target packet reservation; it is renewed while the service runs and
@@ -424,7 +424,9 @@ class Passage:
         return _fenced(train_runtime.Runtime(ledger=ledger, repository=repository, ci=ci,
             fires=authority, admissions=admissions,
             target=target, policy=self.policy, notify=self.notify, inventory=inventory,
-            enrollment=enrollment, migrations=migrations, prevalidation=prevalidate),
+            enrollment=enrollment, migrations=migrations,
+            settlement=train_settlement.Members(db, target=target),
+            prevalidation=prevalidate),
             self.guard)
 
     def step(self, db, now):
@@ -458,6 +460,18 @@ class Passage:
         self._notify_unfindable(db, result)
         self._notify_migration_blocked(db, runtime)
         deadline = now + IDLE_RECHECK_S
+        try:
+            state = runtime.load()
+            # Un runtime factice (Mock) rend un objet non-dict : seule une
+            # file réelle (liste non vide d'entrées) rapproche l'échéance.
+            pending = state.get("settlement_pending") if isinstance(state, dict) else None
+        except Exception:  # noqa: BLE001 - a pending retry bound is best effort
+            pending = None
+        if isinstance(pending, (list, tuple)) and pending:
+            # #11542 : une livraison de membre non soldée (échec temporaire,
+            # retenue, refus) se reprend sans attendre un événement qui peut
+            # ne jamais venir.
+            deadline = min(deadline, now + PASSAGE_RETRY_S)
         if isinstance(result, dict) and result.get("result") in ("landed", "invalidated",
                                                                  "abandoned"):
             # The service re-passes this passage at once after a terminal
