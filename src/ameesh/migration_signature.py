@@ -102,6 +102,75 @@ def logical_sums(sums: dict[str, str]) -> dict[str, str]:
     return named
 
 
+def delegable_additive_sums(repo: str, sha: str, paths) -> dict[str, str]:
+    """Return frozen sums only when every file proves the delegation bounds.
+
+    This check does not authorize a signature: the caller must also establish
+    the request's trusted provenance, signer identity, and the other gates.
+    """
+    tree = _tree(repo, sha)
+    try:
+        policy = tree.policy()
+    except staging_migrations.Refused as exc:
+        raise SignatureError("frozen migration policy unreadable: %s" % exc) from exc
+    declarations = policy.get("declarations", {})
+    if not isinstance(declarations, dict) or not paths:
+        raise SignatureError("migration declarations and files are required")
+    sums = {}
+    for path in paths:
+        try:
+            data = tree.read(path)
+            digest = hashlib.sha256(data).hexdigest()
+            declaration = declarations.get(path)
+            if not isinstance(declaration, dict) or declaration.get("checksum") != digest:
+                raise SignatureError("%s: frozen declaration checksum mismatch" % path)
+            if declaration.get("rejects_previous_writes") is not False:
+                raise SignatureError("%s: previous writes must be accepted" % path)
+            classification = staging_migrations.classify(data.decode("utf-8"), policy)
+            if classification.kind != "additive":
+                raise SignatureError("%s: migration is not proven additive" % path)
+            restore = declaration.get("restore")
+            if (not isinstance(restore, str) or not restore.endswith("_restore.sql")
+                    or posixpath.isabs(restore) or ".." in restore.split("/")
+                    or not tree.read(restore).strip()):
+                raise SignatureError("%s: nonempty frozen restore file required" % path)
+            sums[path] = digest
+        except (staging_migrations.Refused, UnicodeError) as exc:
+            raise SignatureError("%s: frozen migration unreadable: %s" % (path, exc)) from exc
+    return logical_sums(sums)
+
+
+def verify_delegable_request(view: dict, repo: str, sha: str, option: str) -> None:
+    """Re-derive a staging-only request from the frozen Git tree.
+
+    A request marker or category is not authority: the signed question,
+    choices and selected sums must describe only these frozen migrations.
+    This check alone does not authorize an answer.
+    """
+    from . import decisions
+    names = cited(view.get("question") or "")
+    if not sha or not names or option != "a" or not view.get("lot"):
+        raise SignatureError("a frozen migration request and affirmative option are required")
+    try:
+        if not enabled(_tree(repo, sha)):
+            raise SignatureError("frozen project does not enable staging migration signatures")
+    except staging_migrations.Refused as exc:
+        raise SignatureError("frozen migration policy unreadable: %s" % exc) from exc
+    frozen = frozen_sums(repo, sha, names)
+    paths = sorted(frozen)
+    expected_question = QUESTION % {"lot": view["lot"], "sha": sha[:12],
+                                    "files": ", ".join(paths)}
+    if view.get("question") != expected_question:
+        raise SignatureError("request does not describe exactly the frozen migrations")
+    expected_options = decisions.parse_options([
+        "a=Staging application granted for these exact sums",
+        "b=Refused: the lot does not enter the integration branch"])
+    decisions.bind_approved_checksums(expected_options, delegable_additive_sums(repo, sha, paths),
+                                      recommend="a")
+    if view.get("options") != expected_options or view.get("recommend") != "a":
+        raise SignatureError("request choices or frozen sums do not match")
+
+
 def ask_sums(question: str, approved, *, repo: str | None, frozen_sha: str,
              policy_sha: str | None = None) -> dict[str, str] | None:
     """The sums a request must carry, or None when the rule does not apply.

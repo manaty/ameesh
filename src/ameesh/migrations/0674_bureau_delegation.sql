@@ -114,12 +114,8 @@ BEGIN
         req := req || jsonb_build_object('checksum_fields', cf);
     END IF;
 
-    IF a -> 'signer' ->> 'by' = 'bureau' THEN
-        IF d ->> 'category' IS DISTINCT FROM 'courante' THEN
-            RAISE EXCEPTION 'bureau delegation requires category courante'
-                USING ERRCODE = 'check_violation';
-        END IF;
-        req := req || jsonb_build_object('category', d -> 'category');
+    IF a -> 'signer' ->> 'by' = 'delegated' THEN
+        req := req || jsonb_build_object('category', coalesce(d -> 'category', 'null'::jsonb));
     END IF;
     created_value := ameesh_decision_created_epoch(NEW.created_at);
     doc := jsonb_build_object(
@@ -132,7 +128,7 @@ BEGIN
         'by', to_jsonb(coalesce(a ->> 'by', ''))
     );
     IF jsonb_typeof(a -> 'signer') = 'object'
-       AND a -> 'signer' ->> 'by' IN ('avatar', 'bureau') THEN
+       AND a -> 'signer' ->> 'by' IN ('avatar', 'delegated') THEN
         doc := doc || jsonb_build_object('signer', a -> 'signer');
     END IF;
     IF encode(sha256(convert_to(ameesh_decision_canonical_json(doc), 'UTF8')),

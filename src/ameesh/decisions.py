@@ -281,7 +281,7 @@ def agent_in_ancestry(*, allow: str | None = None, chain=None, environ_of=None) 
         try:
             env = read(pid)
         except platform.NotAvailable:
-            return None
+            continue
         if not env:
             continue
         name = (env.get("AGENT_MAIL_NAME") or "").strip()
@@ -1442,7 +1442,7 @@ def format_prose(row: dict, now: float | None = None) -> list[str]:
 #: `match_option` reconnaît la forme signée, jamais un autre texte (#3454).
 AVATAR_SAISI_RE = re.compile(
     r"—\s*saisi par (?P<name>(?:le\s+|la\s+|l')?[A-Za-z0-9][A-Za-z0-9._@-]{0,127}),"
-    r"\s*délégation\s+§\s*10")
+    r"\s*délégation\s+§\s*10(?:,\s*#\d+)?")
 AVATAR_RELAY_RE = re.compile(
     r"—\s*réponse de l'owner relayée par "
     r"(?P<name>(?:le\s+|la\s+|l')?[A-Za-z0-9][A-Za-z0-9._@-]{0,127}),"
@@ -1665,7 +1665,7 @@ def validate_signed_deposit(view: dict, record: dict | None) -> None:
 #: #7631 : qui a tenu la clé owner pour une réponse signée
 SIGNED_BY_OWNER = "owner"
 SIGNED_BY_AVATAR = "avatar"
-SIGNED_BY_BUREAU = "bureau"
+SIGNED_BY_BUREAU = "delegated"
 #: opérations du mode journal (#7631) : une décision qui porte sur la clé
 #: owner ou une attestation de provenance n'est jamais couverte par un grant
 OP_DECISION_SIGN = "decision-sign"
@@ -1795,32 +1795,77 @@ def avatar_answerer(cfg: Config, db, accord: dict) -> tuple[Answerer, dict]:
     return Answerer(human, "cli"), {"by": SIGNED_BY_AVATAR, "agent": name, "accord": accord}
 
 
+def delegated_signer_policy(cfg: Config) -> tuple[str, int]:
+    """Read the delegated identity from one unambiguous, readable canon."""
+    from . import canon as canon_mod
+    policies = []
+    for canon in canon_mod.load_configured(cfg):
+        if not canon.readable:
+            raise DecisionError("configured canon is unreadable")
+        federation = canon.federation or {}
+        extensions = federation.get("extensions", {})
+        if not isinstance(extensions, dict):
+            raise DecisionError("invalid canon extensions")
+        section = extensions.get("ameesh", {})
+        if not isinstance(section, dict):
+            raise DecisionError("invalid canon ameesh extension")
+        policy = section.get("delegated_decision_signer")
+        if policy is not None:
+            policies.append(policy)
+    if len(policies) != 1 or not isinstance(policies[0], dict):
+        raise DecisionError("one canon delegated decision signer is required")
+    role, decision = policies[0].get("role"), policies[0].get("decision")
+    if not isinstance(role, str) or not role.strip() or type(decision) is not int or decision <= 0:
+        raise DecisionError("invalid canon delegated decision signer")
+    return role, decision
+
+
 def bureau_answerer(cfg: Config, db) -> tuple[Answerer, dict]:
     """Explicit section 10 delegation: only a bound bureau session."""
     try:
         binding = identity.require_bound(cfg, db, what="bureau delegation")
     except ValueError as exc:
         raise DecisionError(str(exc)) from exc
-    if binding.name != "bureau":
-        raise DecisionError("bureau delegation is reserved for the bureau session")
+    if not binding.bound_to_lease or not binding.runner_id or binding.epoch is None:
+        raise DecisionError("delegation requires a live runner lease")
+    role, decision = delegated_signer_policy(cfg)
+    if binding.name != role:
+        raise DecisionError("delegation is reserved for the canon-declared signer")
     human = avatar_human(cfg, binding.name)
     if not human:
         raise DecisionError("bureau has no declared human avatar")
     return Answerer(human, "cli"), {"by": SIGNED_BY_BUREAU, "agent": binding.name,
-                                    "delegation": "§10", "decision": 272525}
+                                    "delegation": "§10", "decision": decision}
 
 
-def check_bureau_delegation(view: dict, signer: dict, text: str, key_path: str | None) -> None:
-    """Fail closed for undeclared categories and structured reserved requests."""
-    if signer.get("agent") != "bureau" or not key_path:
-        raise DecisionError("bureau delegation requires the bureau and an owner key")
-    if view.get("category") != "courante":
-        raise DecisionError("bureau delegation requires category courante")
-    question = str(view.get("question") or "")
-    if any(marker in question for marker in ("prod-go/", "prod-op/", "programme/")) or view.get("key_provenance"):
-        raise DecisionError("bureau delegation refuses production, programme and key decisions")
-    if not text.endswith(" — saisi par le bureau, délégation §10"):
-        raise DecisionError("bureau delegation requires its signed mention")
+def check_bureau_delegation(view: dict, signer: dict, text: str, key_path: str | None,
+                            *, cfg=None, db=None, item=None, option=None) -> None:
+    """Only a re-derived, staging-only additive migration request is eligible."""
+    from . import freeze_gate, migration_signature
+    mention = "a — saisi par le bureau, délégation §10, #%s" % signer.get("decision")
+    if not key_path or text != mention or option != "a" or not item or db is None:
+        raise DecisionError("delegation requires a signed staging migration request")
+    if (view.get("project") != item.get("app") or not view.get("needs_signature")
+            or view.get("category") not in (None, "courante")
+            or any(view.get(k) for k in ("key_provenance", "repair_plan", "external",
+                                          "supersedes", "historical_followup_of"))):
+        raise DecisionError("delegation refuses unrelated decision authority")
+    sha = freeze_gate.frozen_head(db, int(item["id"]))
+    repo = migration_signature.lot_repository(cfg, str(item.get("app") or ""), sha)
+    if not sha or not repo:
+        raise DecisionError("delegation requires a readable frozen migration tree")
+    try:
+        migration_signature.verify_delegable_request(view, repo, sha, option)
+    except migration_signature.SignatureError as exc:
+        raise DecisionError(str(exc)) from exc
+
+
+def check_delegation_conflict(view: dict, agent: str, item: dict | None) -> None:
+    """The delegated signer cannot answer their own request or assigned work."""
+    if not agent or not item or not view.get("requester"):
+        raise DecisionError("delegation requires a requester and work item")
+    if agent in (view.get("requester"), item.get("assignee")):
+        raise DecisionError("delegation refuses the requester's or executor's own decision")
 
 
 def batch_avatar(cfg: Config, db) -> tuple[str, str]:
@@ -2721,6 +2766,22 @@ def _answer_mail(cfg: Config, db, view: dict, *, human: str,
     return int(message_id), None, True
 
 
+def _delegation_mail(cfg: Config, db, view: dict, *, human: str, after=None) -> None:
+    """Record an idempotent, passive notice to the owner with the answer."""
+    from . import mail
+    answer = view.get("answer") or {}
+    signer = answer.get("signer") or {}
+    if signer.get("by") != SIGNED_BY_BUREAU:
+        return
+    mail.send(db, signer["agent"], human,
+              "Decision #%s, lot #%s: %s (%s). Signed under delegation #%s."
+              % (view["id"], view.get("lot"), answer.get("text"),
+                 answer.get("option"), signer.get("decision")),
+              host=cfg.host, kind="notify", payload={"info": True},
+              work_item_id=str(view["lot"]) if view.get("lot") is not None else None,
+              idempotency_key="delegation-notice:%s" % view["id"], after_commit=after)
+
+
 def _replay_answer(cfg: Config, db, view: dict, *, text: str, option: str | None,
                    human: str, now: float) -> dict:
     """Rejoue une réponse identique : libère le lot s'il attend encore et
@@ -2741,6 +2802,7 @@ def _replay_answer(cfg: Config, db, view: dict, *, text: str, option: str | None
         view = latest
         lot = _release_lot(tx, view, actor=human, note=note, replay=True)
         message_id, warning, sent = _answer_mail(cfg, tx, view, human=human, after=after)
+        _delegation_mail(cfg, tx, view, human=human, after=after)
     for record in after:
         record(cfg, db)
     return {"decision": view, "lot": lot, "message_id": message_id,
@@ -2842,7 +2904,10 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
         who, expected_signer = bureau_answerer(cfg, db)
         if signer != expected_signer or human != who.human:
             raise DecisionError("bureau delegation identity mismatch")
-        check_bureau_delegation(view, signer, text, key_path)
+        item = work.get(db, view["lot"]) if view.get("lot") else None
+        check_delegation_conflict(view, signer.get("agent") or "", item)
+        check_bureau_delegation(view, signer, text, key_path, cfg=cfg, db=db,
+                                item=item, option=option)
     elif signer is not None:
         if not key_path:
             raise DecisionError("an avatar signs with the owner key (--key), on an accord "
@@ -2891,6 +2956,8 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
         return "\"%s\"" % fil.excerpt(text, 160)
 
     if storage.is_remote(db):
+        if signer and signer.get("by") == SIGNED_BY_BUREAU:
+            raise DecisionError("delegation requires a direct transactional session")
         if prod_go.parse(view["question"], view["options"]) or prod_go.parse_op(view["question"]):
             raise DecisionError("production decision signing requires a direct transactional session")
         # Pas de transaction sur un exécuteur médié : la clôture est déjà UNE
@@ -2947,6 +3014,7 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
                      % (view["id"], human, CHANNEL_LABELS[channel], said(view)))
             message_id, warning, _sent = _answer_mail(
                 cfg, tx, view, human=human, after=after)
+            _delegation_mail(cfg, tx, view, human=human, after=after)
     except _DecisionRace:
         latest = get(db, decision_id, now)
         if latest is not None and validations.can_answer(db, decision_id, human):
