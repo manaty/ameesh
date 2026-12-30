@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 
 from ameesh import (resolutions, storage, train, train_admissions, train_candidates,
-                    train_git, work)
+                    train_git, train_policy, work)
 from .support import PgTestCase
 from . import test_1467_train_history as history_tests
 
@@ -214,6 +214,26 @@ class PreparationTest(history_tests.HistoryFixture, PgTestCase):
                                actor="blocked-reader", verdict="blocked", note="")
         with self.assertRaisesRegex(train.TrainError, "blocked verdict"):
             self.prepare()
+
+    def test_validated_lot_without_any_file_is_deferred_once_with_its_delivery(self):
+        # #11528 : le gel ne change aucun fichier depuis la cible (son contenu
+        # y est déjà) : il ne sera jamais composé ; le motif nomme la
+        # livraison sans fusion, avant la politique, et va une fois au lot.
+        self.git("push", "-q", "--force", "origin", self.head + ":refs/heads/main")
+        with self.assertRaises(train_policy.EmptyDelta) as refused:
+            self.preparation.prepare(self.candidate, self.head)
+        self.assertIn("ameesh work close %s --delivered --sha %s" % (self.lot, self.head),
+                      str(refused.exception))
+        self.policy.assert_not_called()
+        admissions = types.SimpleNamespace(
+            history=self.history, project=self.project, policy=self.policy,
+            note_deferred=mock.Mock(return_value=""))
+        enrollment = train_candidates.Enrollment(self.preparation, admissions)
+        result = enrollment.enroll_many([self.candidate], self.head, actor="train")
+        self.assertEqual(result["admitted"], [])
+        [deferred] = result["deferred"]
+        self.assertTrue(deferred["reason"].startswith("empty-delta: lot #%s" % self.lot))
+        admissions.note_deferred.assert_called_once_with(self.candidate, deferred["reason"])
 
     def test_release_or_wrong_policy_is_refused(self):
         self.project.target = "release/1.0"

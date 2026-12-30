@@ -77,6 +77,18 @@ class VersionedPolicyTest(unittest.TestCase):
             self.assertEqual((result.lot, result.base, result.head, result.policy_commit),
                              (7, self.base, self.row["frozen_sha"], self.version))
 
+    def test_a_frozen_head_without_any_file_names_its_delivery_without_merge(self):
+        # #11528 : un gel qui n'emporte aucun fichier (commit vide, geste
+        # d'exploitation) n'est plus un « cannot classify » muet.
+        self.git(self.repo, "commit", "-q", "--allow-empty", "-m", "operation")
+        head = self.git(self.repo, "rev-parse", "HEAD")
+        self.row["frozen_sha"] = head
+        with self.assertRaises(train_policy.EmptyDelta) as refused:
+            self.provider()(self.item, self.row, self.base, self.repo)
+        self.assertIn("empty-delta", str(refused.exception))
+        self.assertIn("ameesh work close 7 --delivered --sha " + head, str(refused.exception))
+        self.assertNotIn("cannot classify", str(refused.exception))
+
     def test_a_canon_rule_that_names_deploy_is_authoritative(self):
         # #3542 : le canon nomme deploy/** à un avis. La porte de fusion ne le
         # relève plus par CRITICAL_SCOPE ; l'admission du train doit lire le

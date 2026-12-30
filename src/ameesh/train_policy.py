@@ -20,6 +20,32 @@ from .train_admissions import Requirement
 from .train_review import SHA
 
 
+class EmptyDelta(TrainError):
+    """#11528 : le gel d'un lot n'emporte aucun fichier depuis sa cible.
+
+    Un tel lot (geste d'exploitation, contenu déjà dans la cible) ne peut
+    jamais entrer dans un paquet : le refus nomme la livraison sans fusion
+    plutôt qu'un « cannot classify » rejoué à chaque passe.
+    """
+
+
+def empty_delta_reason(lot, head) -> str:
+    return ("empty-delta: lot #%s frozen at %s carries no file against the target "
+            "and can never enter a packet; deliver it without merge (operation "
+            "gesture observed): ameesh work close %s --delivered --sha %s, or "
+            "freeze the head that carries its files" % (lot, head, lot, head))
+
+
+def refuse_empty_delta(path, base, head, lot) -> None:
+    """Lève [`EmptyDelta`] si `base...head` ne change aucun fichier (#11528)."""
+    try:
+        paths = canon.git_range_paths(path, base, head)
+    except canon.GitError as exc:
+        raise TrainError("cannot read exact lot content: %s" % exc) from exc
+    if not paths:
+        raise EmptyDelta(empty_delta_reason(lot, head))
+
+
 def _git(path, *args):
     proc = resolutions._run(path, *args)
     if proc.returncode:
@@ -114,6 +140,8 @@ class Versioned:
         _git(path, "merge-base", base, head)
         try:
             paths = canon.git_range_paths(path, base, head)
+            if not paths:
+                raise EmptyDelta(empty_delta_reason(row["work_item_id"], head))
             if any(changed != review.normalize_path(changed) or "\ufffd" in changed
                    for changed in paths):
                 raise TrainError("Git path cannot be normalized without changing its identity")

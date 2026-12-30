@@ -19,7 +19,7 @@ from ameesh import work_lifecycle as lifecycle
 import copy
 from dataclasses import asdict
 
-from . import decisions, lot_class, merge_queue, packet_guard, storage
+from . import decisions, lot_class, merge_queue, packet_guard, storage, train_policy
 from .train import TrainError
 from .train_admissions import hold_refusal, pilot_holds, refuse_held, requirement_of
 
@@ -194,6 +194,9 @@ class Preparation:
         if head is None or head != published:
             raise TrainError("candidate #%s branch=%s frozen=%s published=%s" % (
                 item["id"], item["branch"], origin["sha"], published or "missing"))
+        # #11528 : un gel sans fichier ne sera jamais classé ni composé ; le
+        # refus nomme la livraison sans fusion avant toute autre lecture.
+        train_policy.refuse_empty_delta(path, base, head, item["id"])
         # #11409 : rien n'entre dans la branche d'intégration sans l'accord
         # que la porte de staging exigera (réglage `sign_at_freeze` du projet).
         from . import migration_signature
@@ -268,6 +271,10 @@ class Enrollment:
                 admitted.append(self.enroll(candidate, base, actor=actor, lease=lease))
             except TrainError as exc:
                 deferred.append(_deferred(candidate, exc))
+                if isinstance(exc, train_policy.EmptyDelta):
+                    # #11528 : le motif au journal du lot, une fois par gel,
+                    # pour que son porteur le livre hors paquet.
+                    self.admissions.note_deferred(candidate, str(exc))
         return dict(admitted=admitted, deferred=deferred)
 
     def decide(self, candidate, base):
