@@ -106,3 +106,8 @@ jobs:
           REVISION: ${{ steps.meta.outputs.revision }}
           PLATFORM: linux/amd64
         run: bash deploy/executor-image/publish.sh
+      - &entretien_checkout
+        name: entretien du checkout git (#11543)
+        if: always() && runner.environment == 'self-hosted'
+        continue-on-error: true
+        run: python3 scripts/ci-disque.py entretien-checkout
