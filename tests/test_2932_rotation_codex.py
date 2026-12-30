@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -184,6 +185,64 @@ class RotationCodexTest(PgTestCase):
         worker.last_turn_context = worker.last_turn_context_session = None
         self.assertGreaterEqual(worker.last_turn_reread, 600_000)
         self.assertFalse(worker.context_rotation_due())
+
+
+class GardeCodexEnVolTest(PgTestCase):
+    """#11507 : Codex ne publie aucun usage d'appel en vol ; le contexte du
+    tour se relit dans son journal au point sûr. Constat du 30/12 : codex3 à
+    208 k pour un plafond de 100 k, aucune clôture avant la fin du tour."""
+
+    PLAFOND = 100_000
+    _worker = RotationCodexTest._worker
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.db.execute("TRUNCATE turn_costs, spend_pending CASCADE")
+        self.sessions = os.path.join(self.tmp, "codex-sessions")
+
+    def _tour_long(self, worker, dernier: int, attente: str = "30") -> bool:
+        env = {"AMEESH_BIN_DIR": FAKEBIN, "AMEESH_TEST_LOG": self.turns_log,
+               "AMEESH_TEST_CODEX_JOURNAL": self.sessions,
+               "AMEESH_CODEX_SESSIONS": self.sessions,
+               "AMEESH_TEST_CODEX_LAST_USAGE": json.dumps({
+                   "input_tokens": dernier, "cached_input_tokens": dernier - 1000,
+                   "output_tokens": 50}),
+               "AMEESH_TEST_CODEX_TOOL_THEN_SLEEP": attente}
+        with mock.patch.dict(os.environ, env, clear=False):
+            return worker.run_turn({"kind": "prompt", "prompt": "travail", "ids": []})
+
+    def test_tour_long_au_dela_du_plafond_clos_puis_rotation(self):
+        worker = self._worker("cx-vol")
+        debut = time.monotonic()
+        self._tour_long(worker, 208_418)
+        self.assertLess(time.monotonic() - debut, 25)  # clos, pas les 30 s
+        self.assertTrue((worker.last_turn_closed or "").startswith("context cap"),
+                        worker.last_turn_closed)
+        self.assertEqual(worker.last_turn_context_reread(), (208_418, FIL))
+        self.assertTrue(worker.context_rotation_due())
+
+    def test_journal_sous_le_plafond_ne_clot_pas(self):
+        worker = self._worker("cx-vol-sous")
+        self._tour_long(worker, 60_000, attente="0.2")
+        self.assertIsNone(worker.last_turn_closed)
+        self.assertEqual(worker.last_turn_context_reread(), (60_000, FIL))
+        self.assertFalse(worker.context_rotation_due())
+
+    def test_journal_d_un_tour_precedent_ignore(self):
+        """Un journal sans `task_started` dans la fenêtre du tour : rien."""
+        _journal(self.sessions, FIL, [208_418])
+        worker = self._worker("cx-vol-ancien")
+        self.assertIsNone(worker.codex_live_context(FIL, time.time()))
+
+    def test_relecture_bornee_dans_le_temps(self):
+        worker = self._worker("cx-vol-cadence")
+        with mock.patch.object(cost.CostBook, "codex_turn_last_call_usage",
+                               return_value={"usage": {"input_tokens": 120_000}}) as lu:
+            self.assertEqual(worker.codex_live_context(FIL, 0.0, now=100.0), 120_000)
+            self.assertIsNone(worker.codex_live_context(FIL, 0.0, now=110.0))
+            self.assertEqual(worker.codex_live_context(FIL, 0.0, now=116.0), 120_000)
+            self.assertIsNone(worker.codex_live_context(None, 0.0, now=200.0))
+        self.assertEqual(lu.call_count, 2)
 
 
 if __name__ == "__main__":

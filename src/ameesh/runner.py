@@ -1225,6 +1225,9 @@ class AgentWorker(threading.Thread):
         #: #6961 : prochaine relecture du plafond dur du compte pendant le
         #: tour en vol (epoch) ; remise à zéro au départ de chaque tour.
         self._account_ceiling_next: float = 0.0
+        #: #11507 : prochaine relecture du journal Codex pour le plafond de
+        #: contexte du tour en vol (epoch) ; remise à zéro à chaque tour.
+        self._codex_live_context_next: float = 0.0
         #: #6040 : seuil de compaction réellement passé au harnais de ce tour
         self._turn_compact_tokens: int | None = None
         #: #11283 : la compaction native publiée par le dernier tour (pre/post),
@@ -3096,6 +3099,10 @@ class AgentWorker(threading.Thread):
     #: complétée par l'historique partagé : aucune requête au fournisseur.
     ACCOUNT_CEILING_INTERVAL_S = 60.0
 
+    #: #11507 : intervalle minimal entre deux relectures du journal de session
+    #: Codex pendant un tour, pour le plafond de contexte (lecture locale).
+    CODEX_LIVE_CONTEXT_INTERVAL_S = 15.0
+
     def yield_to_host(self, reason: str) -> None:
         """L159f : l'échéance du retrait est atteinte, ou l'hôte s'arrête —
         le tour en cours s'arrête, groupe compris (grâce brève) ; sa consigne
@@ -3880,6 +3887,37 @@ class AgentWorker(threading.Thread):
                       % (self.name, " ".join(str(exc).split())[:160]))
             return None
         return adapters.context_tokens("codex", usage) if usage is not None else None
+
+    def codex_live_context(self, thread: str | None, started: float,
+                           now: float | None = None) -> int | None:
+        """#11507 : le contexte du dernier appel du tour Codex EN VOL.
+
+        `codex exec --json` ne publie aucun usage d'appel pendant le tour
+        (#2932) : sans cette lecture, `turn_close_due` ne voyait jamais le
+        contexte d'un tour Codex et un tour long dépassait le plafond sans
+        clôture (codex3 à 208 k pour 100 k, le 30/12). Appelée aux points sûrs,
+        au plus toutes les `CODEX_LIVE_CONTEXT_INTERVAL_S` ; seul un appel du
+        tour commencé à `started` compte (jamais celui d'un tour précédent).
+        None si rien n'est lisible ; jamais fatale au tour."""
+        if not thread:
+            return None
+        now = time.time() if now is None else now
+        if now < getattr(self, "_codex_live_context_next", 0.0):
+            return None
+        self._codex_live_context_next = now + self.CODEX_LIVE_CONTEXT_INTERVAL_S
+        try:
+            book = cost_mod.CostBook(
+                state_dir=self.cfg.state_dir,
+                codex_homes=accounts_mod.homes(self.cfg, "codex"))
+            result = book.codex_turn_last_call_usage(thread, started)
+        except Exception as exc:  # mesure seulement : jamais fatale au tour
+            log_async("[%s] codex live context not read (%s)"
+                      % (self.name, " ".join(str(exc).split())[:160]))
+            return None
+        usage = result.get("usage") if isinstance(result, dict) else None
+        if not isinstance(usage, dict) or not usage:
+            return None
+        return adapters.context_tokens("codex", usage) or None
 
     def _observer_journal_codex(self, normalizer, session: str | None,
                                 started: float, ended: float) -> dict | None:
@@ -13163,6 +13201,7 @@ class AgentWorker(threading.Thread):
         #: #6961 : la relecture du plafond du compte part au premier point sûr
         #: de ce tour, puis au plus toutes les `ACCOUNT_CEILING_INTERVAL_S`.
         self._account_ceiling_next = 0.0
+        self._codex_live_context_next = 0.0
         self._context_baseline = self._context_session_baseline(session)
         self._turn_hard_closed = None
         borne_dure = self.turn_hard_limit_seconds() if plafonne else 0.0
@@ -13460,6 +13499,16 @@ class AgentWorker(threading.Thread):
                                 "reason": plafond_compte,
                                 "elapsed_s": round(time.time() - started, 3),
                             }
+                    # #11507 : Codex ne publie pas d'usage d'appel en vol ; au
+                    # point sûr, le contexte du tour se relit dans son journal
+                    # de session pour que le plafond ferme ce tour-ci.
+                    if plafonne and harness == "codex" and not clos \
+                            and parsed.get("safe_point") and not relus_mesures \
+                            and (cloture is None or cloture_budget):
+                        contexte_vol = self.codex_live_context(
+                            session_new or session, started)
+                        if contexte_vol:
+                            contexte_appel = contexte_vol
                     if plafonne:
                         # L217b : le flux se lit jusqu'au bout, même après la
                         # clôture — un appel déjà en tampon compte encore.
