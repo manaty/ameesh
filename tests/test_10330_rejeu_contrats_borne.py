@@ -134,7 +134,7 @@ class RefusedOffloadReplayBoundTest(unittest.TestCase):
         calls = []
 
         def fake_run_tests(worktree, label, modules, *, timeout, heavy, wall,
-                           failfast, offload):
+                           failfast, offload, deadline=None):
             calls.append((timeout, wall))
             return auto.TestRun(label, modules, 0, "Ran 1 test\n\nOK\n", 0.0)
 
