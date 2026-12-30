@@ -166,6 +166,17 @@ class ReciblageTest(_Chaine):
         self.assertEqual(len(self.mails("claude1")), 1)
         self.assertEqual(len(self.mails("pilote")), 1)
 
+    def test_assigne_humain_reste_au_pilote(self):
+        self.chained("nexlink")
+        base, suite = self.chain()
+        self.db.execute("UPDATE work_items SET assignee = 'human:smichea' WHERE id = %s",
+                        (suite["id"],))
+        self.land()
+        self.deliver(base)
+        self.assertEqual(work.get(self.db, suite["id"])["branch_target"], "lot/a")
+        self.assertEqual(self.gh_calls, [])
+        self.assertEqual(len(self.mails("pilote")), 1)
+
     def test_rien_sans_reglage(self):
         base, suite = self.chain()
         self.land()

@@ -148,9 +148,8 @@ def _commands(row: dict, branch: str, target: str, stack: str) -> str:
 def _wake(db, base: dict, row: dict, target: str, branch: str, why: str,
           stack: str, after_commit) -> bool:
     """Réveille l'assigné agent du sous-lot ; faux s'il n'y en a pas."""
-    agent = str(row.get("assignee") or "").strip()
-    if (not agent or agent.startswith(work.HUMAN_PREFIX) or agent == work.SYSTEM_SENDER
-            or not feature_chain._SAFE.match(agent)):
+    agent = _agent(row)
+    if not agent:
         return False
     ident, lot = int(row["id"]), int(base["id"])
     text = ("Chained sub-lot (#11407): base lot #%d merged into %s; lot #%d (branch %s)"
@@ -163,6 +162,15 @@ def _wake(db, base: dict, row: dict, target: str, branch: str, why: str,
                                             "retargeted": False}},
               idempotency_key="chained-retarget:%d:%d" % (ident, lot))
     return True
+
+
+def _agent(row: dict) -> str:
+    """L'assigné agent du sous-lot, '' s'il est humain, système ou absent."""
+    agent = str(row.get("assignee") or "").strip()
+    if (not agent or agent.startswith(work.HUMAN_PREFIX) or agent == work.SYSTEM_SENDER
+            or not feature_chain._SAFE.match(agent)):
+        return ""
+    return agent
 
 
 def _reserved(row: dict) -> bool:
@@ -221,7 +229,8 @@ def after_merge(db, base: dict, target: str, rows: list[dict], *,
         return set()
     handled: set[int] = set()
     for row in rows:
-        if int(row["id"]) not in chained:
+        # assigné humain ou absent : ni reciblage ni réveil, l'alerte #7535
+        if int(row["id"]) not in chained or not _agent(row):
             continue
         branch = plan_git.short_branch(row.get("branch") or "") or "?"
         try:
