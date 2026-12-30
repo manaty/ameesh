@@ -1809,7 +1809,55 @@ def _inventory_request_body(project, pending, lot_id, request_id):
            command, int(INVENTORY_MAX_AGE_S // 60)))
 
 
-def acquire_inventory_proof(cfg, db, project, pending, *, now, save):
+def _notice_targets(cfg, db, project, also=None):
+    """#11488 B: recipients a report to `project` serves, in send order.
+
+    Mirrors `release_cutoff.send_report`: the project's report recipients
+    (configured recipient and pilot), then the staging-handoff copy that
+    `_announce` adds when it is called without an explicit `also`."""
+    if also is None:
+        also = (getattr(project, "staging_handoff", "") or "",)
+    names = [name for name in rc.report_recipients(cfg, db, project) if name]
+    names += [name for name in also if name]
+    return list(dict.fromkeys(names))
+
+
+def _notice_missing(slot, kind, key, targets):
+    """#11488: recipients of this notice state still missing a delivery.
+
+    Each cutoff builds a fresh pending, so a per-pending flag re-sent the
+    same notice at every cutoff while nothing had changed: the slot keeps,
+    per `kind`, the (release, state) key of the last notice and who got it.
+    A new (release, state) key targets every recipient. A partially
+    delivered notice keeps only the recipients still missing, so a retry
+    serves them without repeating the message to those already served; a
+    legacy scalar key equal to this key counts as fully delivered."""
+    state = ((slot or {}).get("notices") or {}).get(kind)
+    if isinstance(state, dict):
+        if state.get("key") != key:
+            return list(targets)
+        done = set(state.get("delivered") or ())
+        return [name for name in targets if name not in done]
+    if state == key:
+        return []
+    return list(targets)
+
+
+def _notice_recorded(slot, kind, key, targets, sent, delivery):
+    """#11488 B: keep per-recipient delivery for this notice state."""
+    if slot is None:
+        return
+    state = (slot.get("notices") or {}).get(kind)
+    done = set()
+    if isinstance(state, dict) and state.get("key") == key:
+        done = set(state.get("delivered") or ())
+    if isinstance(delivery, dict):
+        done.update(name for name in sent if delivery.get(name))
+    slot.setdefault("notices", {})[kind] = {
+        "key": key, "delivered": [name for name in targets if name in done]}
+
+
+def acquire_inventory_proof(cfg, db, project, pending, *, now, save, slot=None):
     """Request or read the cutoff's complete staging inventory proof (#11044).
 
     Returns {"waiting": True} while the staging agent has not produced a valid
@@ -1887,16 +1935,28 @@ def acquire_inventory_proof(cfg, db, project, pending, *, now, save):
     elif pending.get("preflight_lot") != lot_id:
         pending["preflight_lot"] = int(lot_id)
         save()
-    if not state.get("reported"):
+    # #11488 B cx2: per-recipient delivery, kept in the slot across cutoffs
+    # (in the request itself without a slot); a partial delivery retries only
+    # the recipients still missing, never those already served.
+    notice = [pending["version"], pending["sha"]]
+    ledger = slot if slot is not None else state
+    targets = _notice_targets(cfg, db, project, also=(expected,))
+    missing = _notice_missing(ledger, "waiting-inventory", notice, targets)
+    if missing:
         delivery = _announce(
             cfg, db, project,
             _inventory_request_body(project, pending, int(lot_id),
                                     int(state["event"])),
             dict(pending, result="waiting-inventory", inventory_request=state),
-            urgent=False, info=True, also=(expected,))
-        if _handoff_delivered(delivery, expected):
-            state["reported"] = True
-            save()
+            urgent=False, info=True, also=(expected,),
+            only=missing if missing != targets else None)
+        _notice_recorded(ledger, "waiting-inventory", notice, targets, missing,
+                         delivery)
+        missing = _notice_missing(ledger, "waiting-inventory", notice, targets)
+        save()
+    if expected not in missing and not state.get("reported"):
+        state["reported"] = True
+        save()
     if (float(now) >= float(state.get("requested_at") or 0) + INVENTORY_TIMEOUT_S
             and not state.get("overdue_at")):
         state["overdue_at"] = float(now)
@@ -2403,12 +2463,13 @@ def verify_attestation(project, pending, data, *, cfg=None, db=None, attested_at
 
 
 def _announce(cfg, db, project, body, report, *, urgent=True, also=None,
-              info=False, also_info=False):
+              info=False, also_info=False, only=None):
     if db is None:
         return {}
     recipients = (project.staging_handoff,) if also is None else tuple(also)
+    extra = {"only": tuple(only)} if only is not None else {}
     return rc.send_report(cfg, db, project, body, report, urgent=urgent,
-                          info=info, also=recipients, also_info=also_info)
+                          info=info, also=recipients, also_info=also_info, **extra)
 
 
 def _handoff_delivered(delivery, recipient) -> bool:
@@ -2925,11 +2986,18 @@ def _preflight_refused(cfg, db, project, slot, pending, exc, save, now):
         drop_abandoned(project, slot, save)
     except rc.ReleaseError as dropped:  # retried before the next candidate
         print("release: %s" % dropped)
-    _announce(cfg, db, project,
-              "Nexlink %s : coupure refusée avant le tag (préflight de remise : %s). "
-              "Aucun tag posé ; après correction, `ameesh release cutoff --project %s "
-              "--force`." % (pending["version"], reason, project.name),
-              dict(pending, result="refused-preflight", error=reason))
+    notice = [pending["version"], reason]
+    targets = _notice_targets(cfg, db, project)
+    missing = _notice_missing(slot, "refused-preflight", notice, targets)
+    if missing:
+        delivery = _announce(cfg, db, project,
+                             "Nexlink %s : coupure refusée avant le tag (préflight de remise : %s). "
+                             "Aucun tag posé ; après correction, `ameesh release cutoff --project %s "
+                             "--force`." % (pending["version"], reason, project.name),
+                             dict(pending, result="refused-preflight", error=reason),
+                             only=missing if missing != targets else None)
+        _notice_recorded(slot, "refused-preflight", notice, targets, missing,
+                         delivery)
     text = "Nexlink staging handoff preflight: %s" % reason
     slot.update(last_error=text, last_error_cutoff=pending["cutoff_at"],
                 last_error_at=now)
@@ -3964,7 +4032,8 @@ def execute(cfg, db, project, *, now, force=False, no_staging=False, version=Non
                 try:
                     if handoff_mode:
                         outcome = acquire_inventory_proof(
-                            cfg, db, project, pending, now=now, save=save)
+                            cfg, db, project, pending, now=now, save=save,
+                            slot=slot)
                         if outcome.get("waiting"):
                             save()
                             return dict(pending, result="waiting-inventory")
