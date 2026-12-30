@@ -117,10 +117,6 @@ GUEST_EXCLUSIONS: dict[str, dict[str, str]] = {
     "ameesh": {
         "test_503_agent_host":
             "hôte : unités systemd, HOME/UID et chemins du poste",
-        "test_503_contract":
-            "hôte : contrat de déploiement (faux SSH, unités, HOME/UID), "
-            "même dépendance que test_503_agent_host ; échecs constatés au "
-            "guest en prévalidation (#11557)",
         "test_3114_host_wide_drain":
             "hôte : drain d'hôte (doubles de test_503)",
         "test_l93_device_state":

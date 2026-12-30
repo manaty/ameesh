@@ -19,7 +19,19 @@ class DeploymentShellContractTest(unittest.TestCase):
     SSH_PID = host_tests.AgentHostTest.SSH_PID
     BORNE_BANC_DIRECT = host_tests.AgentHostTest.BORNE_BANC_DIRECT
 
-    setUp = host_tests.AgentHostTest.setUp
+    def setUp(self):
+        host_tests.AgentHostTest.setUp(self)
+        # #11557 : l'isolement du banc remplace HOME par un dossier vide ; sur
+        # un checkout d'un autre compte (guest de prévalidation), git refuse
+        # alors le dépôt pour « dubious ownership » avant même vm.sh. Le
+        # dossier du snapshot est déclaré sûr pour le seul shell enfant.
+        index = int(self.env.get('GIT_CONFIG_COUNT', '0') or 0)
+        self.env.update({
+            'GIT_CONFIG_COUNT': str(index + 1),
+            'GIT_CONFIG_KEY_%d' % index: 'safe.directory',
+            'GIT_CONFIG_VALUE_%d' % index: str(host_tests.ROOT),
+        })
+
     run_vm = host_tests.AgentHostTest.run_vm
     _processus_venv = host_tests.AgentHostTest._processus_venv
     _arreter = staticmethod(host_tests.AgentHostTest._arreter)
