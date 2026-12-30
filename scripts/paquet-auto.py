@@ -382,6 +382,9 @@ CANDIDATES_SCRIPT = "scripts/paquet-candidats.py"
 INCLUSION_SCRIPT = "scripts/paquet-inclusion.py"
 #: #4329 : verrou de composition par nom de paquet, sous le `.git` commun
 LOCK_DIR = "ameesh-paquet-auto"
+#: #11494 : arbres détachés jetables d'une passe (séries d'unité, delta de la
+#: garde) ; jamais gardés pour diagnostic
+UNIT_WORKTREE_PREFIXES = ("paquet-auto-unite-", "paquet-auto-garde-unite-")
 #: #4329 : code de retour d'un refus « composition en cours »
 IN_PROGRESS_RC = 3
 #: #5084 : code de retour d'une tentative arrêtée par une pause posée après son
@@ -2318,6 +2321,20 @@ def composition_holder_elsewhere(repo: Path, name: str) -> tuple[str, int] | Non
     return composition_holder(repo, name)
 
 
+def compositions_alive_elsewhere(repo: Path) -> bool:
+    """#11494 : un verrou de composition du dépôt tenu par un autre processus.
+
+    Un verrou illisible compte comme vivant : le doute garde les arbres.
+    """
+    folder = _git_common_dir(repo) / LOCK_DIR
+    try:
+        locks = sorted(folder.glob("*.lock"))
+    except OSError:
+        return True
+    return any(composition_holder_elsewhere(repo, lock.stem) is not None
+               for lock in locks)
+
+
 # ---------------------------------------------------------------------------
 # Worktree jetable
 # ---------------------------------------------------------------------------
@@ -2485,10 +2502,16 @@ def prune_stale_worktrees(repo: Path, max_age_hours: float,
 
     #4329 : un worktree dont le paquet a une composition vivante (verrou tenu
     par un autre processus) n'est jamais purgé, quel que soit son âge.
+
+    #11494 : un arbre d'unité (`UNIT_WORKTREE_PREFIXES`) n'est jamais un
+    diagnostic : il ne survit à sa passe que si elle a été tuée avant son
+    `finally`. Il part sans attendre `max_age_hours` quand aucune autre
+    composition du dépôt n'est vivante, et n'est jamais purgé par l'âge
+    pendant qu'une autre vit (sans branche, aucun verrou ne le nomme). La
+    vie est lue AVANT la liste — une composition lancée ensuite ouvre des
+    arbres absents de cette liste — puis relue juste avant chaque retrait.
     """
-    if max_age_hours <= 0:
-        return []
-    cutoff = (time.time() if now is None else float(now)) - max_age_hours * 3600
+    units_free = not compositions_alive_elsewhere(repo)
     listing = out(repo, "worktree", "list", "--porcelain", check=False)
     branches = _worktree_branches(listing)
     removed: list[str] = []
@@ -2498,6 +2521,16 @@ def prune_stale_worktrees(repo: Path, max_age_hours: float,
         path = Path(line[len("worktree "):])
         if path == repo or not path.name.startswith("paquet-auto-"):
             continue
+        if path.name.startswith(UNIT_WORKTREE_PREFIXES) and not branches.get(path):
+            units_free = units_free and not compositions_alive_elsewhere(repo)
+            if units_free:
+                git(repo, "worktree", "remove", "--force", str(path), check=False)
+                shutil.rmtree(path, ignore_errors=True)
+                removed.append(str(path))
+            continue
+        if max_age_hours <= 0:
+            continue
+        cutoff = (time.time() if now is None else float(now)) - max_age_hours * 3600
         name = package_name(branches.get(path, ""))
         if name:
             holder = composition_holder_elsewhere(repo, name)
