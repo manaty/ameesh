@@ -43,6 +43,11 @@
       "previous_writes_justification": "#11290 : le déclencheur ameesh_decision_answer_guard refuse une réponse signée dont l'empreinte ne correspond pas au document (clients < 2.43.29 compris) ; le N-1 2.52 signe le même document et passe. Aucune ligne existante n'est réécrite.",
       "decision": 270392,
       "approval_option": "a"
+    },
+    "src/ameesh/migrations/0674_bureau_delegation.sql": {
+      "checksum": "da5fc691933cd2e34565a8a6d1d94aa7b0789afb92bb1adf459b11152a69b5af",
+      "lot": 11458,
+      "restore": "src/ameesh/migrations/rollback/0674_restore.sql"
     }
   },
   "exceptions": {

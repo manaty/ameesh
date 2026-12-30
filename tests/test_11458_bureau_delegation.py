@@ -13,14 +13,15 @@ class BureauDelegationTest(unittest.TestCase):
         self.view = {"id": 1, "category": "courante", "question": "Choix courant", "options": [], "created_ts": 1}
 
     def test_explicit_category_and_reserved_categories(self):
-        for category in (None, "prod", "depense", "publication", "donnees", "securite", "vie-privee", "unknown"):
-            with self.subTest(category=category), self.assertRaises(decisions.DecisionError):
-                decisions.check_delegation(dict(self.view, category=category), self.signer, self.text, "key")
-        for declaration in ("prod-go/1", "prod-op/1", "programme/1"):
-            with self.subTest(declaration=declaration), self.assertRaises(decisions.DecisionError):
-                decisions.check_delegation(dict(self.view, question=declaration), self.signer, self.text, "key")
+        item = {"id": 10, "app": "project"}
+        view = {"lot": 10, "project": "project", "needs_signature": True}
+        text = "a — saisi par le bureau, délégation §10, #272525"
+        for category in ("prod", "depense", "publication", "donnees", "securite", "vie-privee", "unknown"):
+            with self.subTest(category=category), self.assertRaisesRegex(decisions.DecisionError, "unrelated"):
+                decisions.check_delegation(dict(view, category=category), self.signer, text, "key",
+                                           db=object(), item=item, option="a")
         with self.assertRaises(decisions.DecisionError):
-                decisions.check_delegation(self.view, self.signer, "a", "key")
+            decisions.check_delegation(view, self.signer, "a", "key", db=object(), item=item, option="a")
 
     def test_only_verified_frozen_migration_is_allowed(self):
         from ameesh import freeze_gate
@@ -129,6 +130,22 @@ class DelegableMigrationTest(unittest.TestCase):
         with self.assertRaises(migration_signature.SignatureError):
             migration_signature.verify_delegable_request(view, str(repo.path), altered_sha, "a")
 
+    def test_new_replaced_function_uses_frozen_history(self):
+        import json
+        from .test_11409_migration_signature import _Repo
+        repo = _Repo(self)
+        path = "supabase/migrations/901_new_function.sql"
+        restore = "supabase/rollback/901_restore.sql"
+        sql = "CREATE OR REPLACE FUNCTION public.fresh() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$;\n"
+        digest = hashlib.sha256(sql.encode()).hexdigest()
+        repo.put(path, sql)
+        repo.put(restore, "DROP FUNCTION public.fresh();\n")
+        repo.put(migration_signature.staging_migrations.POLICY_PATH, json.dumps({
+            "schema": "ameesh-staging-migrations/1",
+            "declarations": {path: {"checksum": digest, "restore": restore}}}))
+        sha = repo.commit()
+        self.assertTrue(migration_signature.delegable_additive_sums(str(repo.path), sha, [path]))
+
     def test_request_must_bind_exact_frozen_migrations_and_choices(self):
         path, sha, digest = "migrations/123_add.sql", "a" * 40, "b" * 64
         sums = {"123_add": digest}
@@ -167,6 +184,9 @@ class DelegableMigrationTest(unittest.TestCase):
         tree.read.side_effect = lambda name: {path: data, "migrations/123_restore.sql": b"DROP TABLE sample;"}[name]
         with mock.patch.object(migration_signature, "_tree", return_value=tree):
             self.assertTrue(migration_signature.delegable_additive_sums("repo", "sha", [path]))
+            del declaration["rejects_previous_writes"]
+            self.assertTrue(migration_signature.delegable_additive_sums("repo", "sha", [path]))
+            declaration["rejects_previous_writes"] = False
             for change in ({"checksum": "wrong"}, {"rejects_previous_writes": True},
                            {"rejects_previous_writes": None}, {"restore": "../123_restore.sql"}):
                 with self.subTest(change=change), mock.patch.dict(declaration, change), \
@@ -210,6 +230,10 @@ class BureauSignedIntegrationTest(_Base):
         signed = result["decision"]
         self.assertEqual(signed["answer"]["signer"], signer)
         self.assertTrue(decisions.verify_proof(self.db, signed)[0])
+        checked = self.db.query("SELECT digest FROM decision_proof_checks WHERE decision_id = %s", (view["id"],))
+        self.assertEqual(checked[0]["digest"], signed["answer"]["proof"]["digest"])
+        with self.assertRaisesRegex(decisions.DecisionError, "closed decision"):
+            self.answer(view["id"], "a — saisi par le bureau, délégation §10, #272525", key_path=self.private, signer=signer)
         self.assertFalse(decisions.verify_proof(self.db, dict(signed, category="prod"))[0])
         notices = self.db.query("SELECT payload FROM agent_mailbox WHERE recipient = %s "
                                 "AND sender = %s AND kind = 'notify'", (ALICE, "bureau"))

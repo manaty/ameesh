@@ -2883,6 +2883,8 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
     except (prod_go.ProdGoError, prod_go.mechanics.MechanicsError) as exc:
         raise DecisionError(str(exc)) from exc
     if view["state"] != "pending":
+        if signer and signer.get("by") == SIGNED_BY_DELEGATED:
+            raise DecisionError("delegation cannot answer a closed decision")
         if validations.can_answer(db, decision_id, human):
             followup = validations.late_response(cfg, db, view, human=human,
                                                   text=text, option=option, now=now)
@@ -3004,6 +3006,8 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
                 # Une autre réponse a gagné : la transaction est annulée (y
                 # compris une approbation consommée), puis on relit.
                 raise _DecisionRace()
+            if signer and signer.get("by") == SIGNED_BY_DELEGATED:
+                storage.of(tx).decisions.proof_sweep_record(int(view["id"]), proof["digest"])
             view = view_of(closed, now)
             if production:
                 _recheck_production_review(tx, cfg, int(view["lot"]))
@@ -3016,6 +3020,8 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
                 cfg, tx, view, human=human, after=after)
             _delegation_mail(cfg, tx, view, human=human, after=after)
     except _DecisionRace:
+        if signer and signer.get("by") == SIGNED_BY_DELEGATED:
+            raise DecisionError("delegation cannot answer a closed decision")
         latest = get(db, decision_id, now)
         if latest is not None and validations.can_answer(db, decision_id, human):
             followup = validations.late_response(cfg, db, latest, human=human,
