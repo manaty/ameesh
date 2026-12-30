@@ -85,7 +85,11 @@ from . import platform
 #: #7189 : `__pycache__` (bytecode) et `dist` à côté d'un `pyproject.toml`
 #: (sortie de build Python) retenaient les worktrees gardés comme « ignored
 #: files outside build artifacts » ; chaque lot en recrée.
-DEFAULT_RULES = ("node_modules", "target:Cargo.toml", "__pycache__", "dist:pyproject.toml")
+#: #11494 : `.venv` à côté d'un `pyproject.toml` (environnement Python
+#: reconstruit) et `dist` à côté d'un `package.json` (sortie de build Node,
+#: `backend/dist`) gardaient 8 worktrees sur AG3.
+DEFAULT_RULES = ("node_modules", "target:Cargo.toml", "__pycache__", "dist:pyproject.toml",
+                 ".venv:pyproject.toml", "dist:package.json")
 #: never bypassable by the policy: a `target` only counts beside a `Cargo.toml`
 FORCED_BESIDE = {"target": "Cargo.toml"}
 DEFAULT_IDLE_S = 24 * 3600.0

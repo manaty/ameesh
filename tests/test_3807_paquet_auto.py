@@ -1318,6 +1318,42 @@ class PaquetAutoBanc(unittest.TestCase):
         self.assertIn(str(path), removed)
         self.assertFalse(path.exists())
 
+    def test_11494_arbre_d_unite_orphelin_purge_sans_attendre(self) -> None:
+        # une passe tuée avant son `finally` laisse son arbre d'unité détaché :
+        # la passe suivante le retire, même récent et même avec 0 h de garde
+        path = pathlib.Path(self.tmp.name) / "paquet-auto-unite-orphelin"
+        self.git("worktree", "add", "--detach", str(path), self.base,
+                 cwd=self.repo)
+        diag = pathlib.Path(self.tmp.name) / "paquet-auto-recent"
+        self.git("worktree", "add", "-b", "tmp/recent", str(diag), self.base,
+                 cwd=self.repo)
+        self.addCleanup(lambda: self.git(
+            "worktree", "remove", "--force", str(diag), cwd=self.repo,
+            check=False))
+        removed = paquet_auto.prune_stale_worktrees(self.repo, 0)
+        self.assertEqual(removed, [str(path)])
+        self.assertFalse(path.exists())
+        self.assertTrue(diag.exists())
+
+    def test_11494_arbre_d_unite_garde_si_une_composition_vit(self) -> None:
+        path = pathlib.Path(self.tmp.name) / "paquet-auto-unite-en-vol"
+        self.git("worktree", "add", "--detach", str(path), self.base,
+                 cwd=self.repo)
+        self.addCleanup(lambda: self.git(
+            "worktree", "remove", "--force", str(path), cwd=self.repo,
+            check=False))
+        lock = paquet_auto.package_lock_path(self.repo, "h-autre")
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text("hote:12345", encoding="ascii")
+        with mock.patch.object(paquet_auto, "composition_holder",
+                               return_value=("hote", 12345)):
+            removed = paquet_auto.prune_stale_worktrees(self.repo, 24)
+        self.assertEqual(removed, [])
+        self.assertTrue(path.exists())
+        # la composition finie, l'arbre part au passage suivant
+        removed = paquet_auto.prune_stale_worktrees(self.repo, 24)
+        self.assertEqual(removed, [str(path)])
+
     def test_reprise_ferme_le_worktree_garde_par_la_tentative_1(self) -> None:
         # #3916 : la tentative 1 a échoué et gardé son worktree sur la branche
         # du paquet ; la reprise (--force) le ferme puis recompose.

@@ -126,7 +126,8 @@ class _Base(unittest.TestCase):
 class RulesTest(unittest.TestCase):
     def test_rules_and_policy(self):
         self.assertEqual([str(r) for r in ba.rules_of(None)], [
-            "node_modules", "target:Cargo.toml", "__pycache__", "dist:pyproject.toml"])
+            "node_modules", "target:Cargo.toml", "__pycache__", "dist:pyproject.toml",
+            ".venv:pyproject.toml", "dist:package.json"])
         self.assertEqual(ba.rules_of([]), ())
         for bad in ("node_modules", [".."], ["a/b"], ["target:../x"], [3], [".ameesh-trash-x"]):
             self.assertIsNone(ba.parse_rules(bad)[0], bad)
@@ -1171,6 +1172,24 @@ class RegenerableLeftoversTest(_Repo):
                                 if e.get("kind") == "artifact"), ["__pycache__", "dist"])
         # the shared cache the link pointed to is left as is
         self.assertTrue(os.path.isfile(os.path.join(self.cache, "left-pad", "index.js")))
+
+    def test_11494_venv_and_node_dist_are_build_output(self):
+        """#11494 : `.venv` à côté d'un `pyproject.toml` et `backend/dist` à
+        côté d'un `package.json` ne retiennent plus le worktree ; sans ce
+        fichier voisin, ils restent des ignorés non reconnus."""
+        wt = self.python_worktree("lot-24")
+        _write(os.path.join(wt, ".gitignore"),
+               text="node_modules\n.env\n__pycache__/\ndist/\n.venv/\n")
+        _write(os.path.join(wt, ".venv", "bin", "python"))
+        _write(os.path.join(wt, "backend", "package.json"), text="{}\n")
+        _git("add", ".gitignore", "backend/package.json", cwd=wt)
+        _git("commit", "-q", "-m", "node", cwd=wt)
+        _git("push", "-q", "origin", "lot-24", cwd=wt)
+        _write(os.path.join(wt, "backend", "dist", "index.js"))
+        rules = ba.rules_of(None)
+        self.assertEqual(menage.ignored_leftovers(wt, rules), [])
+        _write(os.path.join(wt, "tools", ".venv", "bin", "python"))  # no pyproject.toml
+        self.assertEqual(menage.ignored_leftovers(wt, rules), ["tools/.venv"])
 
     def test_unrecognised_ignored_file_still_keeps_it(self):
         wt = self.python_worktree("lot-23")

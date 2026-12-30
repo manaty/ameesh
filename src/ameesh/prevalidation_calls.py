@@ -130,6 +130,16 @@ CALLER_BUDGET_S = 420.0
 FREEZE_BUDGET_S = 570.0
 
 
+def _scratch_parent() -> str:
+    """#11494 : parent des arbres jetables de prévalidation, jamais /tmp.
+
+    Même règle que les contrôles du train (#11072) : le TMPDIR sur disque
+    hors de /tmp, sinon `<état ameesh>/tmp` ; RuntimeError sans dossier sûr.
+    """
+    from .train_ci import _tmp_parent
+    return _tmp_parent()
+
+
 def caller_deadline(budget: float | None = None, clock=time.monotonic,
                     limit: Deadline | None = None) -> Deadline:
     """L'échéance d'une prévalidation appelée par un gel ou un ``ci run``.
@@ -635,9 +645,8 @@ def map_for(repo_slug: str, repo: str = "", *, explicit: str = "",
             if deadline is not None and deadline.expired():
                 return "", ""
             #: #11052 : le TMPDIR de l'unité release, même après mise en cache
-            #: de `tempfile`.
-            tmp = tempfile.mkdtemp(prefix="ameesh-carte-",
-                                   dir=os.environ.get("TMPDIR") or None)
+            #: de `tempfile` ; #11494 : sans lui, l'état ameesh, jamais /tmp.
+            tmp = tempfile.mkdtemp(prefix="ameesh-carte-", dir=_scratch_parent())
             got = runner(["gh", "run", "download", str(ident), "--repo", slug, "-n",
                           CARTE_ARTIFACT, "-D", tmp], capture_output=True, text=True,
                          timeout=deadline.timeout(120) if deadline is not None else 120)
@@ -646,7 +655,8 @@ def map_for(repo_slug: str, repo: str = "", *, explicit: str = "",
                 return path, tmp
             shutil.rmtree(tmp, ignore_errors=True)
         return "", ""
-    except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError):
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError,
+            RuntimeError):
         return "", ""
 
 
@@ -815,9 +825,15 @@ def prepare(repo: str, head: str, base: str, *, map_path: str = "",
             "selection-unsafe", "base de fusion inconnue de %s entre %s et %s"
             % (repo, base[:12], full[:12]))
     #: #11052 : l'arbre jetable va dans le TMPDIR courant, jamais en dur
-    #: sous /tmp quand l'unité release en pose un.
-    root = tempfile.mkdtemp(prefix="ameesh-prevalidation-",
-                            dir=os.environ.get("TMPDIR") or None)
+    #: sous /tmp quand l'unité release en pose un ; #11494 : sans TMPDIR
+    #: (ou sous /tmp), sous l'état ameesh, jamais dans le /tmp partagé.
+    try:
+        scratch = _scratch_parent()
+    except RuntimeError as exc:
+        raise prevalidation.PrevalidationError(
+            "selection-unsafe", "dossier temporaire sûr indisponible : %s"
+            % exc) from None
+    root = tempfile.mkdtemp(prefix="ameesh-prevalidation-", dir=scratch)
     tree = os.path.join(root, "tree")
     try:
         proc = _run_git(repo, "worktree", "add", "--detach", tree, full,
