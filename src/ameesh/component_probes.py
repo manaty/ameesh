@@ -410,11 +410,12 @@ def _batch_blobs(data: bytes):
 
 
 def release_fingerprints(repo, source: str, *, run=subprocess.run) -> dict:
-    """Empreinte du fichier ``source`` → premier tag de release qui la porte.
+    """Empreinte du fichier ``source`` → dernier tag de release qui la porte.
 
     Les tags sont lus par ``git for-each-ref`` et leur contenu par un seul
     ``git cat-file --batch`` ; l'ordre est celui des versions croissantes,
-    et la première rencontre gagne. Un dépôt absent, sans tag de release ou
+    et la dernière rencontre gagne (#11486) : un fichier inchangé de v2.48.10
+    à v2.54.1 se nomme v2.54.1, pas un faux retard de six releases. Un dépôt absent, sans tag de release ou
     une sortie illisible rendent un dictionnaire vide (donc
     ``non-concluant``), jamais une version inventée.
     """
@@ -447,7 +448,7 @@ def release_fingerprints(repo, source: str, *, run=subprocess.run) -> dict:
     for name, blob in zip(names, blobs):
         if blob is None:
             continue
-        found.setdefault(hashlib.sha256(blob).hexdigest(), name)
+        found[hashlib.sha256(blob).hexdigest()] = name
     return found
 
 
