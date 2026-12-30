@@ -1146,7 +1146,11 @@ def project_snapshot(db, project, settings, *, canons=None, cfg=None):
             if reserved:
                 host["reservations"] = reserved
     overrides = {integer(r["id"], "lot override"): r for r in out.pop("lots", [])}
-    rows = storage.of(db).work.project_plan_rows(project)
+    # #11418 : sous `chained_sublots`, un prérequis gelé d'un sous-lot enchaîné
+    # ne le retient plus (même lecture que la prise)
+    from . import feature_chain
+    rows = storage.of(db).work.project_plan_rows(
+        project, **feature_chain.kwargs(cfg))
     ids = {int(row["id"]) for row in rows}
     unknown = overrides.keys() - ids
     if unknown:

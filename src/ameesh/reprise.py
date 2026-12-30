@@ -996,7 +996,11 @@ def _election_state_sections(cfg: Config, db, row: dict, *,
         out.append(lines)
     # Lots prenables (aucun agent), pour un pilote qui répartit.
     try:
-        lots = storage.of(db).work.unassigned_lots(ELECTION_LOTS_MAX)
+        # #11418 : sous `chained_sublots`, le sous-lot réservé est listé avec
+        # son agent (`chain_owner`)
+        from . import feature_chain
+        lots = storage.of(db).work.unassigned_lots(ELECTION_LOTS_MAX,
+                                                   **feature_chain.kwargs(cfg))
     except Exception as exc:
         out.append(["## Takeable lots",
                     "(unreadable: %s)" % fil.excerpt(str(exc), ELECTION_LINE_CHARS), ""])
@@ -1005,9 +1009,11 @@ def _election_state_sections(cfg: Config, db, row: dict, *,
         if not lots:
             lines.append("- none.")
         for lot in lots[:ELECTION_LOTS_MAX]:
-            lines.append("- #%s [%s] %s" % (
+            owner = str(lot.get("chain_owner") or "").strip()
+            lines.append("- #%s [%s] %s%s" % (
                 lot.get("id"), lot.get("state") or "?",
-                fil.excerpt(lot.get("title") or "", ELECTION_LINE_CHARS)))
+                fil.excerpt(lot.get("title") or "", ELECTION_LINE_CHARS),
+                " (chained sub-lot reserved to %s)" % owner if owner else ""))
         lines.append("")
         out.append(lines)
     return out

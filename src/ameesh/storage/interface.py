@@ -4001,7 +4001,10 @@ class WorkItems(Domain):
         (§4) dont toutes les dépendances sont satisfaites.
 
         #11407 : `chain_apps`, les projets au réglage `chained_sublots` —
-        un prérequis gelé que porte `assignee` y est satisfait pour lui."""
+        un prérequis gelé que porte `assignee` y est satisfait pour lui.
+        #11418 : les sous-lots d'une fonctionnalité y comptent pour UN lot
+        (plafond `build`, lot non démarré), et la prise reprend les autres
+        sous-lots de la fonctionnalité rendus à la file (relève entière)."""
 
     @abc.abstractmethod
     def unassign(self, item_id: int, *, current: str | None, note: str,

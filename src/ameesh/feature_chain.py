@@ -127,18 +127,57 @@ def exempt_sql(dependent: str, blocker: str, chain: Chain | None) -> str:
         if not _SAFE.match(chain.taker):
             return "false"
         taker = " AND btrim(" + blocker + ".assignee) = " + _literal(chain.taker)
+    # #11418 : un prérequis gelé RENDU à la file (agent arrêté ou retiré, lots
+    # rendus ensemble) ne réserve plus la fonctionnalité ; le premier preneur
+    # d'un sous-lot la reprend entière (`handover_sql`).
+    held = ("((coalesce(btrim(" + blocker + ".assignee), '') <> ''"
+            " AND left(btrim(" + blocker + ".assignee), 6) <> 'human:'" + taker + ")"
+            " OR (" + blocker + ".assignee IS NULL AND " + returned_sql(blocker) + "))")
     return ("(lower(btrim(" + dependent + ".app)) IN ("
             + ", ".join(_literal(app) for app in chain.apps) + ")"
             " AND " + blocker + ".state IN ('" + lifecycle.QA + "', '" + lifecycle.VALIDATED + "')"
-            " AND coalesce(btrim(" + blocker + ".assignee), '') <> ''"
-            " AND left(btrim(" + blocker + ".assignee), 6) <> 'human:'"
-            + taker +
+            " AND " + held +
             " AND " + frozen_sql(blocker) +
             " AND lower(btrim(" + blocker + ".app)) = lower(btrim(" + dependent + ".app))"
             " AND EXISTS (SELECT 1 FROM work_item_dependencies cd"
             "  WHERE cd.work_item_id = " + dependent + ".id"
             "    AND cd.blocker_id = " + blocker + ".id)"
             " AND " + same_feature_sql(dependent, blocker) + ")")
+
+
+def returned_sql(alias: str) -> str:
+    """Prédicat SQL : le lot `alias` a été RENDU à la file — une note
+    `interface.RETURNED_NOTE` après sa dernière attribution. Même règle que
+    `requeued_sql` du stockage, écrite en littéraux : ce fragment entre dans
+    des requêtes qui ont leurs propres paramètres."""
+    from .storage import interface
+    starts = " OR ".join("starts_with(rd.note, " + _literal(prefix) + ")"
+                         for prefix in interface.ASSIGN_NOTE_PREFIXES)
+    return ("EXISTS (SELECT 1 FROM work_item_events rr"
+            " WHERE rr.work_item_id = " + alias + ".id"
+            "   AND starts_with(rr.note, " + _literal(interface.RETURNED_NOTE) + ")"
+            "   AND rr.id > coalesce((SELECT max(rd.id) FROM work_item_events rd"
+            "                        WHERE rd.work_item_id = " + alias + ".id"
+            "                          AND (" + starts + ")), 0))")
+
+
+def feature_key_sql(alias: str, chain: "Chain | None") -> str:
+    """Expression SQL : l'unité du lot `alias` aux plafonds du §4 (#11418).
+
+    Sous réglage, les sous-lots d'une fonctionnalité — parties (`part_of`)
+    d'un même parent, et ce parent lui-même — partagent la clé `f<parent>` ;
+    tout autre lot est sa propre unité, `l<id>`. Sans réglage : `l<id>`
+    partout, le compte d'avant."""
+    own = "('l' || " + alias + ".id::text)"
+    if chain is None or not chain.apps:
+        return own
+    return ("(CASE WHEN lower(btrim(" + alias + ".app)) IN ("
+            + ", ".join(_literal(app) for app in chain.apps) + ")"
+            " THEN 'f' || coalesce((SELECT min(fk.other_id) FROM work_item_links fk"
+            "                       WHERE fk.kind = 'part_of'"
+            "                         AND fk.work_item_id = " + alias + ".id),"
+            "                      " + alias + ".id)::text"
+            " ELSE " + own + " END)")
 
 
 def frozen_sql(alias: str) -> str:

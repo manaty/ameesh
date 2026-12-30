@@ -1268,7 +1268,11 @@ def roadmap_waiting(db: Db, project: str, *, now: float | None = None) -> list:
     # candidats du projet sont lus. La file elle-même (`unassigned_lots(None)`)
     # couvre tous les projets, sans borne : c'est le coût réel de ce passage,
     # revu au panier #4250.
-    candidates = [item for item in storage.of(db).work.unassigned_lots(None)
+    # #11418 : sous `chained_sublots`, la file offre aussi le sous-lot suivant
+    # d'une fonctionnalité (même lecture que la prise)
+    from . import feature_chain
+    chain_kw = feature_chain.kwargs(getattr(db, "cfg", None))
+    candidates = [item for item in storage.of(db).work.unassigned_lots(None, **chain_kw)
                   if _lot_project(item) == project]
     holds = _take_holds(db, candidates)
     out = [item for item in candidates
@@ -1284,7 +1288,8 @@ def roadmap_waiting(db: Db, project: str, *, now: float | None = None) -> list:
         if not out:
             return []
     from . import project_plan
-    out = project_plan.eligible(db, out, cfg=getattr(db, "cfg", None), now=stamp)
+    out = project_plan.eligible(db, out, cfg=getattr(db, "cfg", None), now=stamp,
+                                chain_kw=chain_kw)
     return sous_utilisation.waiting_project_lots(out, db=db, now=stamp)
 
 

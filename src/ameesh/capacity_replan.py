@@ -42,7 +42,10 @@ def live_snapshot(db, project, settings, now, cfg=None):
     settings = deepcopy(settings)
     settings["now"] = now
     # Settings may retain gate details for a lot that has just merged.
-    rows = storage.of(db).work.project_plan_rows(project)
+    # #11418 : même lecture du réglage `chained_sublots` que la prise
+    from . import feature_chain
+    rows = storage.of(db).work.project_plan_rows(
+        project, **feature_chain.kwargs(cfg))
     ids = {int(row["id"]) for row in rows}
     active = []
     for row in settings.get("lots", []):
