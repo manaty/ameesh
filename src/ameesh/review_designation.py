@@ -288,18 +288,78 @@ class Candidate:
             and name not in forbidden_names and family not in forbidden_families
 
 
+def _forfait_loan(row: Mapping) -> bool:
+    """#11544 : la session vivante de cette ligne est-elle un emprunt de
+    forfait #11298, et non la famille qu'exécutera une relecture ?
+
+    #11298 (décision owner #269949 a) prête un harnais au forfait à un agent
+    **non critique** dont le harnais propre est payé au jeton, pour sa seule
+    session de lot : une relecture n'emprunte jamais et repart sous le
+    harnais propre de l'agent. Un agent critique en repli (L242b, #10240)
+    reste, lui, de la famille de la session réellement exécutée. On ne
+    conclut à l'emprunt que sur des preuves lisibles : harnais propre payé
+    au jeton, harnais vivant distinct et non payé, rôles déclarés lisibles
+    et aucun rôle critique. Un doute (rôles absents ou illisibles,
+    descripteurs illisibles) garde la famille vivante.
+    """
+    raw = dict(row or {})
+    declared = str(raw.get("harness") or "").strip().lower()
+    live = str(raw.get("session_harness") or "").strip().lower()
+    if not declared or not live or live == declared:
+        return False
+    roles = raw.get("roles")
+    if isinstance(roles, str):
+        names = [roles]
+    elif isinstance(roles, (list, tuple)) and all(isinstance(r, str) for r in roles):
+        names = list(roles)
+    else:
+        names = []
+    if not names:
+        single = raw.get("role")
+        names = [single] if isinstance(single, str) and single.strip() else []
+    if not names:
+        return False
+    from . import roles as roles_mod, sous_utilisation as su
+    if su.row_has_role({"roles": names}, roles_mod.CRITICAL_ROLES):
+        return False
+    try:
+        from . import cost as cost_mod
+        paid = set(cost_mod.paid_harnesses_of())
+    except Exception:  # noqa: BLE001 - descripteurs illisibles : pas d'emprunt prouvé
+        return False
+    return declared in paid and live not in paid
+
+
+def review_harness(row: Mapping) -> str:
+    """#11544 : le harnais que le tour de relecture de cette ligne exécutera.
+
+    La session vivante (`registry.live_harness`) pour un agent en repli
+    critique (#10240), le harnais déclaré pour un emprunt de forfait #11298
+    (`_forfait_loan`), puisque la relecture n'emprunte jamais. Le harnais est
+    rendu brut (nom précis éventuel), la famille se lit par le canon appelant.
+    """
+    from . import registry
+    row = dict(row or {})
+    if _forfait_loan(row):
+        return str(row.get("harness") or "")
+    return str(registry.live_harness(row) or "")
+
+
 def live_family(row: Mapping, *, families) -> str:
-    """The real family of a registry row, never the declared label.
+    """The review family of a registry row, never the declared label blindly.
 
     `registry.live_harness` (imported locally here so the module remains
     importable without a database) prefers `session_harness` over the declared
-    harness: an agent that borrows a harness (L242b) is of the family under
-    which it runs. A harness outside the known families is not a family; the
+    harness: an agent that runs under a borrowed harness (L242b) is of the
+    family under which it runs (#10240). Except a #11298 forfait loan, which
+    covers the agent's lot session only: a review turn never borrows and runs
+    on the agent's own harness, so its review family is the declared one
+    (#11544, the same executed harness the gate counts in the verdict
+    receipt). A harness outside the known families is not a family; the
     family list comes from the compiled canon (#1616) as soon as it declares
     it.
     """
-    from . import registry
-    family = str(registry.live_harness(dict(row or {})) or "").strip().lower()
+    family = str(review_harness(row) or "").strip().lower()
     return family if family in families else ""
 
 

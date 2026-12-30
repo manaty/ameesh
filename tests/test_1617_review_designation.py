@@ -353,14 +353,19 @@ class SelectionTest(unittest.TestCase):
 
     def test_family_comes_from_the_session_never_from_the_name(self):
         pool = candidates(
-            row("codex3", harness="deepseek", session="claude"),
+            # #11544 : un agent payé au jeton non critique qui tourne sous un
+            # forfait relève de sa famille propre (relecture sans emprunt) ;
+            # le repli critique (L242b) garde, lui, la session vivante.
+            row("codex3", harness="deepseek", session="claude",
+                roles=("auditeur",)),
             row("claude-bis", harness="other", session=""),
             row("veille", harness="deepseek", session="", status="running", team="ameesh"),
         )
         picked = rd.select(families=FAMILIES, required=1,
                            authors=[{"name": "impl-02", "family": "deepseek"}],
                            candidates=pool)
-        # `codex3` tourne sous claude (L242b) : sa famille est claude, pas son nom.
+        # `codex3` (critique) tourne en repli sous claude (L242b) : sa famille
+        # est claude, pas son nom.
         self.assertEqual([r["name"] for r in picked["reviewers"]], ["codex3"])
         self.assertEqual(picked["reviewers"][0]["family"], "claude")
 
