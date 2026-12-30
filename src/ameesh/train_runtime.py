@@ -162,6 +162,10 @@ class Runtime:
         """#8096 : fautifs explicitement nommés pour ce plan paused (journal)."""
         return self.admissions.plan_faults(plan)
 
+    def plan_fault_declaration(self, plan):
+        """#11541 : dernière déclaration complète, liste vide et motif compris."""
+        return self.admissions.plan_fault_declaration(plan)
+
     def admitted(self, rows, slot):
         """#2965: rows admissible at the cutoff, dated by their admission.
 

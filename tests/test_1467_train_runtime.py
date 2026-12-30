@@ -79,6 +79,13 @@ class TrainRuntimeTest(PgTestCase):
         self.assertEqual(self.runtime.plan_faults(plan), {7})
         self.admissions.plan_faults.assert_called_once_with(plan)
 
+    def test_11541_plan_fault_declaration_reads_through_admissions(self):
+        plan = {"id": "a" * 64}
+        declaration = {"lots": set(), "reason": "instable"}
+        self.admissions.plan_fault_declaration.return_value = declaration
+        self.assertEqual(self.runtime.plan_fault_declaration(plan), declaration)
+        self.admissions.plan_fault_declaration.assert_called_once_with(plan)
+
     def test_queue_alias_is_refused_before_any_remote_effect(self):
         self.admissions.entries.side_effect = lambda: [dict(row(1), target="origin/main")]
         raw_key = lambda project, target: "%s:%s" % (project.name, target)

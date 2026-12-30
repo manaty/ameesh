@@ -119,10 +119,18 @@ note d'un membre du plan commençant par
 seulement l'identifiant, ou marquer un lot à la fois, ne prouve pas que
 l'ensemble est complet (une passe entre deux retours verrait un ensemble
 partiel et lèverait la pause alors qu'un fautif reste). La déclaration la plus
-récente pour ce plan fait foi. Le service invalide la pause et recompose sans
-eux uniquement quand tous les fautifs déclarés (et ceux nommés par le
-diagnostic) sont membres du plan et ont quitté `validated` : le retrait d'un
-innocent, ou d'une partie seulement des fautifs, laisse la pause.
+récente pour ce plan fait foi ; une déclaration plus récente mais illisible ne
+retombe pas sur l'ancienne. #11541 : la liste vide
+`train-faults: <plan> lots=[]; <motif>` est une déclaration complète valide
+(aucun lot fautif : rouge instable, infra, §3) ; le service lève la pause,
+invalide le plan sans promotion avec le motif journalisé dans l'état,
+puis recompose aussitôt les membres courants. Avec une liste non vide, le
+service invalide la pause et recompose sans eux uniquement quand tous les
+fautifs déclarés (et ceux nommés par le diagnostic) sont membres du plan et
+ont quitté `validated` : le retrait d'un innocent, ou d'une partie seulement
+des fautifs, laisse la pause. Un train en pause au-delà de la cadence de
+paquets déclarée du projet (repli horaire si le canon est illisible) alerte
+le pilote du projet (#11541, comme `train_stuck` #7889/#7967).
 
 Une admission retirée ou devenue invalide après publication ne termine pas
 la CI déjà lancée : la phase `draining` conserve le manifeste et le bail,
