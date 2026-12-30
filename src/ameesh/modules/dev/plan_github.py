@@ -1216,9 +1216,13 @@ class GhApi:
                 return entry.value
             self.reads.count("refused")
             raise GithubRateLimited(path, until, reserve=self.reads.reserve_only(now, resource))
-        status, headers, body = gh_api_response(
-            self.gh, path, etag=entry.etag if entry is not None else None,
-            timeout=timeout)
+        # #11491 : cette requête est comptée par `consumers` (304 à part),
+        # jamais une seconde fois par le journal des `gh` directs
+        from ...github_usage import shared_client
+        with shared_client():
+            status, headers, body = gh_api_response(
+                self.gh, path, etag=entry.etag if entry is not None else None,
+                timeout=timeout)
         if status == 304 and entry is not None:
             self.reads.touch(path, read_ts=now)
             self.reads.note(headers, status=304, now=now, resource=resource)
@@ -2027,9 +2031,14 @@ class _Writes:
         # `-i` en dernier : `gh api` accepte les options dans n'importe quel
         # ordre, et les appels de test gardent `["api", "-X", <méthode>, …]`.
         argv.append("-i")
+        # #11491 : avec `reads`, `note` compte la réponse ; le journal des `gh`
+        # directs ne la recompte pas
+        from ...github_usage import shared_client
+        counted = shared_client() if self.reads is not None else contextlib.nullcontext()
         try:
             try:
-                status, headers, body = gh_api_http(self.gh, argv, stdin, path=path)
+                with counted:
+                    status, headers, body = gh_api_http(self.gh, argv, stdin, path=path)
             except GithubError as exc:
                 # Repli : un `gh` qui renvoie le refus dans stderr sans ligne
                 # d'état ne donne pas ses en-têtes. Le texte suffit à reconnaître

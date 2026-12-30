@@ -29,9 +29,11 @@ from __future__ import annotations
 
 import argparse
 import collections
+import contextlib
 import fcntl
 import json
 import os
+import threading
 import time
 
 EVENT = "github.usage"
@@ -123,6 +125,21 @@ def _bucket_of(argv) -> str:
 _SPAWN = {"installed": False, "state_dir": None}
 #: `0` : aucun hook (la suite de tests, qui lance de faux `gh`)
 SPAWN_JOURNAL_ENV = "AMEESH_GH_SPAWN_JOURNAL"
+#: #11491 : les `gh` du client partagé (`GhApi` avec `SharedReads`) sont déjà
+#: comptés par `consumers`, 304 à part ; le hook ne les consigne pas une
+#: seconde fois en « gh directs » (850 pages d'issues/h, à 94 % en 304, lues
+#: comme 850 requêtes payantes le 30/12)
+_SHARED = threading.local()
+
+
+@contextlib.contextmanager
+def shared_client():
+    """Les `gh` lancés dans ce bloc (même fil) relèvent du client partagé."""
+    _SHARED.depth = getattr(_SHARED, "depth", 0) + 1
+    try:
+        yield
+    finally:
+        _SHARED.depth -= 1
 #: #11312 (relectures) : `caller` ne prend que des mots d'une liste fermée ;
 #: aucune forme (longueur, préfixe) ne distingue une valeur sensible d'un
 #: mot, donc tout mot hors liste arrête l'étiquette
@@ -217,6 +234,8 @@ def record_spawn(state_dir, executable, args, cwd=None, env=None, *, now=None) -
     command = os.fsdecode(executable) if executable is not None else (argv[0] if argv else "")
     if os.path.basename(command) != "gh" or not argv:
         return False
+    if getattr(_SHARED, "depth", 0):
+        return False                 # #11491 : compté par le client partagé
     child = os.environ if env is None else env
     resolved = command if os.path.sep in command else (
         shutil.which(command, path=child.get("PATH")) or command)
