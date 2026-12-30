@@ -261,21 +261,74 @@ class Enrollment:
             raise TrainError("explicit initial queue-history qualification reader required")
         self.initial = initial
 
+    def _deliver_empty(self, candidate, error, *, actor):
+        """#11528 : sortir le lot du parcours candidat par la livraison sans fusion.
+
+        Le gel ne change aucun fichier depuis la cible : son contenu y est déjà
+        et il ne pourra jamais entrer dans un paquet. Le connecteur `document`
+        (tête relue en preuve) ferme le lot `delivered` avec le motif
+        `empty-delta`, sans geste manuel ; l'inventaire ne le reprend plus.
+        Une fermeture déjà faite sur cette tête (course, passe concurrente)
+        rend la même preuve et est acceptée.
+        """
+        from . import work
+        lot = int(error.lot)
+        if int(candidate.get("work_item_id") or 0) != lot:
+            raise TrainError("empty-delta candidate #%s does not match lot #%s"
+                             % (candidate.get("work_item_id"), lot))
+        target = str(candidate.get("target") or "")
+        try:
+            return work.deliver(
+                self.preparation.history.db, lot, connector="document",
+                evidence={"sha": error.head}, actor=actor or work.SYSTEM_SENDER,
+                note=train_policy.empty_delta_note(lot, error.head, target))
+        except Exception:
+            current = self.preparation.ops.get(lot)
+            if (current and str(current.get("state") or "") == lifecycle.CLOSED
+                    and str(current.get("close_reason") or "") == "delivered"):
+                marks = self.preparation.ops.milestones(lot, None) or ()
+                if any(str(mark.get("kind") or "") == "delivered"
+                       and str(mark.get("sha") or "").lower() == error.head.lower()
+                       and not mark.get("annulled") for mark in marks):
+                    return current
+            raise
+
     def enroll_many(self, candidates, base, *, actor, lease=None):
         ids = [row["work_item_id"] for row in candidates]
         if len(ids) != len(set(ids)):
             raise TrainError("ambiguous candidate enrollment batch")
-        admitted, deferred = [], []
+        admitted, deferred, delivered = [], [], []
         for candidate in candidates:
             try:
                 admitted.append(self.enroll(candidate, base, actor=actor, lease=lease))
+            except train_policy.EmptyDelta as exc:
+                try:
+                    row = self._deliver_empty(candidate, exc, actor=actor)
+                except Exception as failure:  # noqa: BLE001 - un report nommé
+                    entry = _deferred(candidate, TrainError(
+                        "%s; delivery without merge refused: %s" % (exc, failure)))
+                    note = getattr(self.admissions, "note_deferred", None)
+                    if callable(note):
+                        try:
+                            problem = note(candidate, entry["reason"])
+                        except Exception as caught:  # noqa: BLE001
+                            problem = str(caught)
+                        if problem:
+                            entry["reason"] += (" (deferral note not written: %s)"
+                                                % problem)
+                    deferred.append(entry)
+                else:
+                    delivered.append(dict(
+                        work_item_id=int(exc.lot), head=exc.head, target=str(
+                            candidate.get("target") or ""),
+                        reason=str(exc), state=str(row.get("state") or ""),
+                        close_reason=str(row.get("close_reason") or "")))
             except TrainError as exc:
                 deferred.append(_deferred(candidate, exc))
-                if isinstance(exc, train_policy.EmptyDelta):
-                    # #11528 : le motif au journal du lot, une fois par gel,
-                    # pour que son porteur le livre hors paquet.
-                    self.admissions.note_deferred(candidate, str(exc))
-        return dict(admitted=admitted, deferred=deferred)
+        result = dict(admitted=admitted, deferred=deferred)
+        if delivered:
+            result["delivered"] = delivered
+        return result
 
     def decide(self, candidate, base):
         """Read-only preparation and initial-history decision; no allocation.

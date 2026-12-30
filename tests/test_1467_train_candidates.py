@@ -215,25 +215,73 @@ class PreparationTest(history_tests.HistoryFixture, PgTestCase):
         with self.assertRaisesRegex(train.TrainError, "blocked verdict"):
             self.prepare()
 
-    def test_validated_lot_without_any_file_is_deferred_once_with_its_delivery(self):
+    def test_validated_lot_without_any_file_is_delivered_without_merge_out_of_candidates(self):
         # #11528 : le gel ne change aucun fichier depuis la cible (son contenu
-        # y est déjà) : il ne sera jamais composé ; le motif nomme la
-        # livraison sans fusion, avant la politique, et va une fois au lot.
+        # y est déjà) : il ne sera jamais composé. L'inscription active le
+        # ferme `delivered` par le connecteur document, motif empty-delta, tête
+        # relue en preuve ; l'inventaire ne le reprend plus, sans geste manuel.
+        self.db.execute("UPDATE work_items SET state = 'validated' WHERE id = %s",
+                        (self.lot,))
         self.git("push", "-q", "--force", "origin", self.head + ":refs/heads/main")
-        with self.assertRaises(train_policy.EmptyDelta) as refused:
-            self.preparation.prepare(self.candidate, self.head)
-        self.assertIn("ameesh work close %s --delivered --sha %s" % (self.lot, self.head),
-                      str(refused.exception))
-        self.policy.assert_not_called()
         admissions = types.SimpleNamespace(
             history=self.history, project=self.project, policy=self.policy,
             note_deferred=mock.Mock(return_value=""))
         enrollment = train_candidates.Enrollment(self.preparation, admissions)
+        before = work.events(self.db, self.lot)
         result = enrollment.enroll_many([self.candidate], self.head, actor="train")
         self.assertEqual(result["admitted"], [])
+        self.assertEqual(result["deferred"], [])
+        [delivered] = result["delivered"]
+        self.assertEqual((delivered["work_item_id"], delivered["head"]),
+                         (self.lot, self.head))
+        self.assertIn("empty-delta", delivered["reason"])
+        self.assertNotIn("ameesh work close", delivered["reason"])
+        self.policy.assert_not_called()
+        admissions.note_deferred.assert_not_called()
+        item = work.get(self.db, self.lot)
+        self.assertEqual((item["state"], item["close_reason"]), ("closed", "delivered"))
+        marks = self.ops.milestones(self.lot, None)
+        proof = [mark for mark in marks if mark["kind"] == "delivered"]
+        self.assertEqual(len(proof), 1)
+        self.assertEqual(proof[0]["sha"], self.head)
+        self.assertIn("empty-delta", proof[0]["note"])
+        self.assertIn("delivered without merge", proof[0]["note"])
+        self.assertGreater(len(work.events(self.db, self.lot)), len(before))
+        # Sortie durable : l'inventaire des candidats ne contient plus le lot
+        # et un second passage ne réécrit rien.
+        inventory = train_candidates.Inventory(
+            self.db, self.project,
+            candidate=lambda marks, waived=False: dict(
+                sha=self.head, origin="frozen", declared=self.frozen, verdict=None,
+                notes=[], causes=[]))
+        self.assertEqual(inventory.read()["candidates"], [])
+        events = work.events(self.db, self.lot)
+        again = enrollment.enroll_many([self.candidate], self.head, actor="train")
+        self.assertEqual(again["admitted"], [])
+        self.assertNotIn("delivered", again)
+        self.assertEqual([row["work_item_id"] for row in again["deferred"]], [self.lot])
+        self.assertEqual(work.events(self.db, self.lot), events)
+
+    def test_empty_delta_delivery_failure_and_unwritten_note_are_both_reported(self):
+        # #11528 : l'échec de livraison et l'échec de note ne sont jamais
+        # avalés : le report nommé porte les deux motifs, le lot reste ouvert.
+        self.git("push", "-q", "--force", "origin", self.head + ":refs/heads/main")
+        admissions = types.SimpleNamespace(
+            history=self.history, project=self.project, policy=self.policy,
+            note_deferred=mock.Mock(return_value="journal unavailable"))
+        enrollment = train_candidates.Enrollment(self.preparation, admissions)
+        with mock.patch.object(work, "deliver",
+                               side_effect=work.WorkError("closure refused")):
+            result = enrollment.enroll_many([self.candidate], self.head, actor="train")
+        self.assertEqual(result["admitted"], [])
+        self.assertNotIn("delivered", result)
         [deferred] = result["deferred"]
-        self.assertTrue(deferred["reason"].startswith("empty-delta: lot #%s" % self.lot))
-        admissions.note_deferred.assert_called_once_with(self.candidate, deferred["reason"])
+        self.assertIn("delivery without merge refused: closure refused",
+                      deferred["reason"])
+        self.assertIn("deferral note not written: journal unavailable",
+                      deferred["reason"])
+        admissions.note_deferred.assert_called_once_with(self.candidate, mock.ANY)
+        self.assertEqual(work.get(self.db, self.lot)["state"], "qa")
 
     def test_release_or_wrong_policy_is_refused(self):
         self.project.target = "release/1.0"

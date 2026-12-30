@@ -86,7 +86,8 @@ class VersionedPolicyTest(unittest.TestCase):
         with self.assertRaises(train_policy.EmptyDelta) as refused:
             self.provider()(self.item, self.row, self.base, self.repo)
         self.assertIn("empty-delta", str(refused.exception))
-        self.assertIn("ameesh work close 7 --delivered --sha " + head, str(refused.exception))
+        self.assertEqual((refused.exception.lot, refused.exception.head), (7, head))
+        self.assertNotIn("ameesh work close", str(refused.exception))
         self.assertNotIn("cannot classify", str(refused.exception))
 
     def test_a_canon_rule_that_names_deploy_is_authoritative(self):

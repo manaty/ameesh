@@ -24,16 +24,27 @@ class EmptyDelta(TrainError):
     """#11528 : le gel d'un lot n'emporte aucun fichier depuis sa cible.
 
     Un tel lot (geste d'exploitation, contenu déjà dans la cible) ne peut
-    jamais entrer dans un paquet : le refus nomme la livraison sans fusion
-    plutôt qu'un « cannot classify » rejoué à chaque passe.
+    jamais entrer dans un paquet : l'inscription active le sort du parcours
+    candidat par la livraison sans fusion (connecteur `document`, tête relue
+    en preuve), jamais un « cannot classify » rejoué à chaque passe.
     """
+
+    def __init__(self, lot, head, reason=None):
+        self.lot = int(lot)
+        self.head = str(head or "")
+        super().__init__(reason or empty_delta_reason(lot, head))
 
 
 def empty_delta_reason(lot, head) -> str:
     return ("empty-delta: lot #%s frozen at %s carries no file against the target "
-            "and can never enter a packet; deliver it without merge (operation "
-            "gesture observed): ameesh work close %s --delivered --sha %s, or "
-            "freeze the head that carries its files" % (lot, head, lot, head))
+            "and can never enter a packet" % (lot, head))
+
+
+def empty_delta_note(lot, head, target="") -> str:
+    """Le motif durable écrit au journal du lot livré hors fusion (#11528)."""
+    return ("empty-delta: lot #%s frozen at %s changes no file against the target%s; "
+            "delivered without merge (operation gesture observed) (#11528)"
+            % (lot, head, " " + str(target) if target else ""))
 
 
 def refuse_empty_delta(path, base, head, lot) -> None:
@@ -43,7 +54,7 @@ def refuse_empty_delta(path, base, head, lot) -> None:
     except canon.GitError as exc:
         raise TrainError("cannot read exact lot content: %s" % exc) from exc
     if not paths:
-        raise EmptyDelta(empty_delta_reason(lot, head))
+        raise EmptyDelta(lot, head)
 
 
 def _git(path, *args):
@@ -141,7 +152,7 @@ class Versioned:
         try:
             paths = canon.git_range_paths(path, base, head)
             if not paths:
-                raise EmptyDelta(empty_delta_reason(row["work_item_id"], head))
+                raise EmptyDelta(row["work_item_id"], head)
             if any(changed != review.normalize_path(changed) or "\ufffd" in changed
                    for changed in paths):
                 raise TrainError("Git path cannot be normalized without changing its identity")
