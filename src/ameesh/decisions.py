@@ -1892,6 +1892,24 @@ _OWNER_DECLARATIONS = ("programme/", "review-exception/", "provenance-exit/",
                        "prod-go/", "prod-op/")
 #: and any other `name/N` declaration line: doubt keeps it with the owner
 _DECLARATION_LINE_RE = re.compile(r"(?m)^\s*[A-Za-z][A-Za-z0-9_-]*/\d+\b")
+#: #11513 B (options) : owner scopes also ride on options — a key
+#: (`confirm-spend-N`, `publish`, `go`), a label scope (`stable-channel:`,
+#: `release-major:`, `roadmap-verify:`, `roadmap-date:`) or an extra field
+#: (`approved_sha256`). A free delegable decision is therefore an allowlist:
+#: single-letter keys, `{key, label}` only, and no `name-name:` scope marker in
+#: a label or the question
+_FREE_OPTION_KEY_RE = re.compile(r"[a-z]\Z")
+_SCOPE_MARKER_RE = re.compile(r"(?<![\w/-])[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+:\S")
+
+
+def _free_options(view: dict) -> bool:
+    """The options of a free decision: plain choices, no scope (#11513)."""
+    options = view.get("options") or ()
+    return bool(options) and all(
+        isinstance(o, dict) and set(o) == {"key", "label"}
+        and _FREE_OPTION_KEY_RE.match(str(o.get("key") or ""))
+        and not _SCOPE_MARKER_RE.search(str(o.get("label") or ""))
+        for o in options)
 
 
 def delegable_digest(view: dict) -> str:
@@ -1909,7 +1927,8 @@ def check_free_delegable(cfg, db, view: dict, item: dict | None) -> None:
     """#11513 : a free decision a delegate may sign — pending, on a lot of its
     project, with a recommended option, outside the owner's domains (category,
     production, migration, key, repair, replacement, structured declarations
-    such as programme/1), on a lot that
+    such as programme/1, option scopes: only plain single-letter options),
+    on a lot that
     review-class does not class sensitive or release. Read at the mark and
     again at the signature: the lot's class may change in between."""
     from . import lot_class, migration_signature, prod_go
@@ -1927,6 +1946,7 @@ def check_free_delegable(cfg, db, view: dict, item: dict | None) -> None:
             or any(view.get(k) for k in _OWNER_FIELDS)
             or any(marker in question for marker in _OWNER_DECLARATIONS)
             or _DECLARATION_LINE_RE.search(question)
+            or _SCOPE_MARKER_RE.search(question) or not _free_options(view)
             or migration_signature.cited(question)
             or prod_go.parse(question, view.get("options") or ()) or prod_go.parse_op(question)):
         raise DecisionError("delegation refuses unrelated decision authority "

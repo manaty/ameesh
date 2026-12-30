@@ -55,6 +55,17 @@ DECLARATIONS = (
 )
 
 
+OWNER_OPTIONS = (
+    [{"key": "confirm-spend-12", "label": "confirmer"}, {"key": "b", "label": "non"}],
+    [{"key": "publish", "label": "publier stable-channel:ameesh@manaty/ameesh"}],
+    [{"key": "a", "label": "go stable-channel:ameesh@manaty/ameesh"}, {"key": "b", "label": "non"}],
+    [{"key": "a", "label": "release-major:ameesh@3.0.0"}, {"key": "b", "label": "non"}],
+    [{"key": "a", "label": "roadmap-verify:ameesh#4@abc"}, {"key": "b", "label": "non"}],
+    [{"key": "a", "label": "roadmap-date:ameesh#2@abc"}, {"key": "b", "label": "non"}],
+    [{"key": "a", "label": "oui", "approved_sha256": "0" * 64}, {"key": "b", "label": "non"}],
+)
+
+
 def _view(**over):
     view = {"id": 5, "state": "pending", "project": "ameesh", "lot": 10, "requester": "dev",
             "question": "Garder le seuil à 30 s ?", "recommend": "a", "created_ts": 100.0,
@@ -167,6 +178,23 @@ class MarkDelegableTest(_Fixture):
                 self.mark()
         self.assertEqual(self.events.rows, [])
 
+    def test_owner_option_scopes_are_refused(self):
+        for options in OWNER_OPTIONS:
+            self.view = _view(options=options, recommend=options[0]["key"])
+            with self.subTest(options=options), self.assertRaisesRegex(
+                    decisions.DecisionError, "owner-reserved"):
+                self.mark()
+        self.view = _view(question="Confirmer roadmap-date:ameesh#2@abc ?")
+        with self.assertRaisesRegex(decisions.DecisionError, "owner-reserved"):
+            self.mark()
+        self.assertEqual(self.events.rows, [])
+
+    def test_plain_text_with_url_or_colon_stays_free(self):
+        self.view = _view(question="Garder le seuil (voir https://x.test/a-b:1) ? Note: oui",
+                          options=[{"key": "a", "label": "oui, cf. #11458: ok"},
+                                   {"key": "b", "label": "non"}])
+        self.assertEqual(self.mark()["agent"], "pilote")
+
     def test_stale_epoch_refuses(self):
         pilot_gesture.gate.side_effect = pilot_gesture.GestureRefused("held by pilote-2 at epoch 8")
         with self.assertRaisesRegex(decisions.DecisionError, "epoch 8"):
@@ -221,6 +249,18 @@ class SignMarkedDecisionTest(_Fixture):
             with self.subTest(question=question), self.assertRaisesRegex(
                     decisions.DecisionError, "owner-reserved"):
                 self.check()
+
+    def test_owner_option_scopes_are_refused_at_signature(self):
+        for options in OWNER_OPTIONS:
+            self.view = _view(options=options, recommend=options[0]["key"])
+            self.events.record(decisions.DELEGABLE_EVENT, "decision:5", "ameesh", {
+                "agent": "pilote", "digest": decisions.delegable_digest(self.view),
+                "signer": "bureau", "delegation": 272525})
+            key = options[0]["key"]
+            with self.subTest(options=options), self.assertRaisesRegex(
+                    decisions.DecisionError, "owner-reserved"):
+                self.check(text="%s — saisi par le bureau, délégation §10, #272525" % key,
+                           option=key)
 
     def test_mark_from_requester_does_not_cover(self):
         self.events.record(decisions.DELEGABLE_EVENT, "decision:5", "ameesh", {
