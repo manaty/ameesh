@@ -1442,8 +1442,9 @@ fi
 printf 'ameesh-agents-2\\tinstaller\\t0123456789abcdef\\tvm.sh agents retour\\t/tmp/journal.jsonl\\t%s\\n' 'a'*40 > "$(dirname "$0")/../../.retour-apres-arret"
 setsid sleep "$DUREE_UNITE" &
 echo "$!" >> "$UNITES_ETAT.pids"
-echo "poste-maj-staging-$$-redemarrer.service active $!" > "$UNITES_ETAT"
+# #11536: logged before the unit is recorded, which is what lets the stop fire.
 echo "restart handed to poste-maj-staging-$$-redemarrer"
+echo "poste-maj-staging-$$-redemarrer.service active $!" > "$UNITES_ETAT"
 sleep 30
 """
 
