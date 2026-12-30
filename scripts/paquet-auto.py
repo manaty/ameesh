@@ -4782,6 +4782,12 @@ OFFLOAD_GUEST_LANES = 4
 #: du client (file et transfert déjà déduits, B/P1 mty-amh-impl-11) et le
 #: départ du script sur le guest plus la borne du job (horloge du guest)
 OFFLOAD_FLOW_MARGIN_S = 60
+#: #11527 : une série d'unité déportée s'arrête sur le guest (`--timeout`)
+#: cette marge avant l'annulation du client (`OFFLOAD_WALL_GRACE_S` avant la
+#: borne murale) : le guest tue la série, rend son résultat authentifié et le
+#: bail est rendu, au lieu d'un client qui annule sans résultat (« lease kept
+#: until it expires », h-20261230-08 : `--timeout` 1200 s pour 321 s d'attente)
+OFFLOAD_SERIES_MARGIN_S = 20
 #: sorts du client offload (`prevalidation.classify`) qui disent que le job n'a
 #: pas été joué jusqu'au bout par le guest : la série est rejouée en local
 OFFLOAD_FALLBACK = ("no-vm", "gate-preempted")
@@ -5070,6 +5076,17 @@ def offload_unusable_engines(output: str) -> frozenset:
     return frozenset(unusable)
 
 
+def offload_series_limit(timeout: int, wall: int) -> int:
+    """#11527 : la borne du job d'une série sur le guest, sous la borne murale.
+
+    Le client annule à `wall - OFFLOAD_WALL_GRACE_S` ; le guest doit finir
+    avant (`OFFLOAD_SERIES_MARGIN_S`) pour que son résultat revienne et que le
+    bail soit rendu. `timeout` reste le plafond ; une borne murale trop courte
+    pour la marge garde au moins une seconde."""
+    return max(1, min(int(timeout),
+                      int(wall) - OFFLOAD_WALL_GRACE_S - OFFLOAD_SERIES_MARGIN_S))
+
+
 def run_tests_offloaded(worktree: Path, label: str, modules: list[str], *,
                         host: str, timeout: int, wall: int | None,
                         failfast: bool = False) -> TestRun | None:
@@ -5088,7 +5105,8 @@ def run_tests_offloaded(worktree: Path, label: str, modules: list[str], *,
         return None
     script = offload_tests_script(modules, failfast=failfast)
     bound = wall if wall is not None else timeout + 60
-    proc, outcome = _offload_call(worktree, host, script, timeout=timeout,
+    proc, outcome = _offload_call(worktree, host, script,
+                                  timeout=offload_series_limit(timeout, bound),
                                   wall=bound, snapshot=snapshot)
     seconds = time.monotonic() - start
     if proc is None:
