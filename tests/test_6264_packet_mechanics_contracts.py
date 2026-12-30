@@ -16,7 +16,7 @@ CASES = {
     'h-03-16': ('test_987_relance_hosted', 'test_l161c_failures_realtime'),
     'h-03-17': ('test_1256_ci_runners',),
     'h-03-18': ('test_l100_dev_cli', 'test_1256_ci_runners', 'test_5655_action_download'),
-    'h-05-23': ('test_503_agent_host',),
+    'h-05-23': ('test_503_contract',),
     'h-06-22': ('test_5035_move_lot_of_another',),
     'h-07-29': ('test_4322_paquet_fusion_pendant_tests',),
     'h-08-01': ('test_4217_paquet_attribution_prefixes',),

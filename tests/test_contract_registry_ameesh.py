@@ -82,6 +82,7 @@ class AmeeshRegistryTests(unittest.TestCase):
         for path in ('tests/parts/contrats.json', 'tests/parts/toujours.txt',
                      'src/ameesh/contract_selection.py', 'scripts/test-plan.py',
                      'src/ameesh/mechanics.py', 'scripts/paquet-auto.py',
+                     'tests/test_503_contract.py',
                      'tests/test_l161f_contract.py', 'tests/test_l161f_plan.py',
                      'src/ameesh/contract_plan.py',
                      'src/ameesh/prevalidation_calls.py'):

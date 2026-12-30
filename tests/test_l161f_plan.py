@@ -1020,7 +1020,7 @@ class MapTest(unittest.TestCase):
             'test_4299_agent_rename',
             'test_4322_paquet_fusion_pendant_tests',
             'test_5035_move_lot_of_another',
-            'test_503_agent_host',
+            'test_503_contract',
             'test_5588_housekeeping_retention',
             'test_5655_action_download',
             'test_5947_preflight_cli_n_moins_1',
