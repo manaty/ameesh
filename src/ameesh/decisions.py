@@ -281,7 +281,7 @@ def agent_in_ancestry(*, allow: str | None = None, chain=None, environ_of=None) 
         try:
             env = read(pid)
         except platform.NotAvailable:
-            return None
+            continue
         if not env:
             continue
         name = (env.get("AGENT_MAIL_NAME") or "").strip()
@@ -1442,7 +1442,7 @@ def format_prose(row: dict, now: float | None = None) -> list[str]:
 #: `match_option` reconnaît la forme signée, jamais un autre texte (#3454).
 AVATAR_SAISI_RE = re.compile(
     r"—\s*saisi par (?P<name>(?:le\s+|la\s+|l')?[A-Za-z0-9][A-Za-z0-9._@-]{0,127}),"
-    r"\s*délégation\s+§\s*10")
+    r"\s*délégation\s+§\s*10(?:,\s*#\d+)?")
 AVATAR_RELAY_RE = re.compile(
     r"—\s*réponse de l'owner relayée par "
     r"(?P<name>(?:le\s+|la\s+|l')?[A-Za-z0-9][A-Za-z0-9._@-]{0,127}),"
@@ -1663,6 +1663,7 @@ def validate_signed_deposit(view: dict, record: dict | None) -> None:
 #: #7631 : qui a tenu la clé owner pour une réponse signée
 SIGNED_BY_OWNER = "owner"
 SIGNED_BY_AVATAR = "avatar"
+SIGNED_BY_DELEGATED = "delegated"
 #: opérations du mode journal (#7631) : une décision qui porte sur la clé
 #: owner ou une attestation de provenance n'est jamais couverte par un grant
 OP_DECISION_SIGN = "decision-sign"
@@ -1792,6 +1793,79 @@ def avatar_answerer(cfg: Config, db, accord: dict) -> tuple[Answerer, dict]:
     return Answerer(human, "cli"), {"by": SIGNED_BY_AVATAR, "agent": name, "accord": accord}
 
 
+def delegated_signer_policy(cfg: Config) -> tuple[str, int]:
+    """Read the delegated identity from one unambiguous, readable canon."""
+    from . import canon as canon_mod
+    policies = []
+    for canon in canon_mod.load_configured(cfg):
+        if not canon.readable:
+            raise DecisionError("configured canon is unreadable")
+        federation = canon.federation or {}
+        extensions = federation.get("extensions", {})
+        if not isinstance(extensions, dict):
+            raise DecisionError("invalid canon extensions")
+        section = extensions.get("ameesh", {})
+        if not isinstance(section, dict):
+            raise DecisionError("invalid canon ameesh extension")
+        policy = section.get("delegated_decision_signer")
+        if policy is not None:
+            policies.append(policy)
+    if len(policies) != 1 or not isinstance(policies[0], dict):
+        raise DecisionError("one canon delegated decision signer is required")
+    role, decision = policies[0].get("role"), policies[0].get("decision")
+    if not isinstance(role, str) or not role.strip() or type(decision) is not int or decision <= 0:
+        raise DecisionError("invalid canon delegated decision signer")
+    return role, decision
+
+
+def delegated_answerer(cfg: Config, db) -> tuple[Answerer, dict]:
+    """Explicit section 10 delegation: only a bound bureau session."""
+    try:
+        binding = identity.require_bound(cfg, db, what="delegation")
+    except ValueError as exc:
+        raise DecisionError(str(exc)) from exc
+    if not binding.bound_to_lease or not binding.runner_id or binding.epoch is None:
+        raise DecisionError("delegation requires a live runner lease")
+    role, decision = delegated_signer_policy(cfg)
+    if binding.name != role:
+        raise DecisionError("delegation is reserved for the canon-declared signer")
+    human = avatar_human(cfg, binding.name)
+    if not human:
+        raise DecisionError("delegated signer has no declared human avatar")
+    return Answerer(human, "cli"), {"by": SIGNED_BY_DELEGATED, "agent": binding.name,
+                                    "delegation": "§10", "decision": decision}
+
+
+def check_delegation(view: dict, signer: dict, text: str, key_path: str | None,
+                            *, cfg=None, db=None, item=None, option=None) -> None:
+    """Only a re-derived, staging-only additive migration request is eligible."""
+    from . import freeze_gate, migration_signature
+    mention = "a — saisi par le %s, délégation §10, #%s" % (signer.get("agent"), signer.get("decision"))
+    if not key_path or text != mention or option != "a" or not item or db is None:
+        raise DecisionError("delegation requires a signed staging migration request")
+    if (view.get("project") != item.get("app") or not view.get("needs_signature")
+            or view.get("category") not in (None, "courante")
+            or any(view.get(k) for k in ("key_provenance", "repair_plan", "external",
+                                          "supersedes", "historical_followup_of"))):
+        raise DecisionError("delegation refuses unrelated decision authority")
+    sha = freeze_gate.frozen_head(db, int(item["id"]))
+    repo = migration_signature.lot_repository(cfg, str(item.get("app") or ""), sha)
+    if not sha or not repo:
+        raise DecisionError("delegation requires a readable frozen migration tree")
+    try:
+        migration_signature.verify_delegable_request(view, repo, sha, option)
+    except migration_signature.SignatureError as exc:
+        raise DecisionError(str(exc)) from exc
+
+
+def check_delegation_conflict(view: dict, agent: str, item: dict | None) -> None:
+    """The delegated signer cannot answer their own request or assigned work."""
+    if not agent or not item or not view.get("requester"):
+        raise DecisionError("delegation requires a requester and work item")
+    if agent in (view.get("requester"), item.get("assignee")):
+        raise DecisionError("delegation refuses the requester's or executor's own decision")
+
+
 def batch_avatar(cfg: Config, db) -> tuple[str, str]:
     """#10681 : (humain, avatar) pour `decide batch`. Mêmes gardes de session
     que `avatar_answerer` : une session d'agent liée, dont l'agent est
@@ -1919,7 +1993,7 @@ def _sign(db, view: dict, text: str, option: str | None, human: str, *,
           standing: bool = False) -> dict:
     """La preuve d'une réponse signée : approbation `mesh_approvals` (clé de
     rôle `owner`) sur l'empreinte de la réponse, CONSOMMÉE par la décision.
-    #7631 : `meta.signed_by` (owner | avatar) et `meta.accord` disent qui a
+    #7631 : `meta.signed_by` (owner | avatar | delegated) et les métadonnées associées disent qui a
     tenu la clé et sur quel accord. #7684 : avec `standing`, la signature
     passe d'abord la porte (`journal decision-sign`, action liée à la
     décision et à l'empreinte de la réponse) et y réserve le grant ; la
@@ -1979,6 +2053,9 @@ def _sign(db, view: dict, text: str, option: str | None, human: str, *,
                  "operation": decision_operation(view)},
                 **({"agent": signer["agent"], "accord": signer["accord"]}
                    if signer["by"] == SIGNED_BY_AVATAR else {}),
+                **({"agent": signer["agent"], "delegation": signer["delegation"],
+                    "delegation_decision": signer["decision"]}
+                   if signer["by"] == SIGNED_BY_DELEGATED else {}),
                 **({"standing": reservation} if reservation else {}))
     if key_path:
         try:
@@ -2690,6 +2767,22 @@ def _answer_mail(cfg: Config, db, view: dict, *, human: str,
     return int(message_id), None, True
 
 
+def _delegation_mail(cfg: Config, db, view: dict, *, human: str, signer=None, after=None) -> None:
+    """Record an idempotent, passive notice to the owner with the answer."""
+    from . import mail
+    answer = view.get("answer") or {}
+    signer = signer or {}
+    if signer.get("by") != SIGNED_BY_DELEGATED:
+        return
+    mail.send(db, signer["agent"], human,
+              "Decision #%s, lot #%s: %s (%s). Staging migration signature under delegation #%s."
+              % (view["id"], view.get("lot"), answer.get("text"),
+                 answer.get("option"), signer.get("decision")),
+              host=cfg.host, kind="notify", payload={"info": True},
+              work_item_id=str(view["lot"]) if view.get("lot") is not None else None,
+              idempotency_key="delegation-notice:%s" % view["id"], after_commit=after)
+
+
 def _replay_answer(cfg: Config, db, view: dict, *, text: str, option: str | None,
                    human: str, now: float) -> dict:
     """Rejoue une réponse identique : libère le lot s'il attend encore et
@@ -2710,6 +2803,7 @@ def _replay_answer(cfg: Config, db, view: dict, *, text: str, option: str | None
         view = latest
         lot = _release_lot(tx, view, actor=human, note=note, replay=True)
         message_id, warning, sent = _answer_mail(cfg, tx, view, human=human, after=after)
+        _delegation_mail(cfg, tx, view, human=human, after=after)
     for record in after:
         record(cfg, db)
     return {"decision": view, "lot": lot, "message_id": message_id,
@@ -2790,6 +2884,8 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
     except (prod_go.ProdGoError, prod_go.mechanics.MechanicsError) as exc:
         raise DecisionError(str(exc)) from exc
     if view["state"] != "pending":
+        if signer and signer.get("by") == SIGNED_BY_DELEGATED:
+            raise DecisionError("delegation cannot answer a closed decision")
         if validations.can_answer(db, decision_id, human):
             followup = validations.late_response(cfg, db, view, human=human,
                                                   text=text, option=option, now=now)
@@ -2807,7 +2903,15 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
                             "withdraw it and ask again with the question itself"
                             % (view["id"], view.get("question") or ""))
     standing_signature = False
-    if signer is not None:
+    if signer is not None and signer.get("by") == SIGNED_BY_DELEGATED:
+        who, expected_signer = delegated_answerer(cfg, db)
+        if signer != expected_signer or human != who.human:
+            raise DecisionError("delegation identity mismatch")
+        item = work.get(db, view["lot"]) if view.get("lot") else None
+        check_delegation_conflict(view, signer.get("agent") or "", item)
+        check_delegation(view, signer, text, key_path, cfg=cfg, db=db,
+                                item=item, option=option)
+    elif signer is not None:
         if not key_path:
             raise DecisionError("an avatar signs with the owner key (--key), on an accord "
                                 "(--accord)")
@@ -2840,7 +2944,8 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
             "option_label": _option_label(view, option), "ts": round(now, 3),
             "host": cfg.host, "proof": proof,
             **({"human_account": human_account} if human_account else {}),
-            **({"signer": signer or {"by": SIGNED_BY_OWNER}} if proof else {})}
+            **({"signer": (signer if signer and signer.get("by") != SIGNED_BY_DELEGATED
+                          else {"by": SIGNED_BY_OWNER})} if proof else {})}
         if proof:
             # #11290 : marqueur de version du client qui a contrôlé le
             # document signé ; le balayage serveur relève les preuves
@@ -2855,6 +2960,8 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
         return "\"%s\"" % fil.excerpt(text, 160)
 
     if storage.is_remote(db):
+        if signer and signer.get("by") == SIGNED_BY_DELEGATED:
+            raise DecisionError("delegation requires a direct transactional session")
         if prod_go.parse(view["question"], view["options"]) or prod_go.parse_op(view["question"]):
             raise DecisionError("production decision signing requires a direct transactional session")
         # Pas de transaction sur un exécuteur médié : la clôture est déjà UNE
@@ -2907,11 +3014,16 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
             validations.response(tx, view, human=human, text=text, now=now)
             lot = _release_lot(
                 tx, view, actor=human,
-                note="decision #%d answered by %s (%s): %s"
-                     % (view["id"], human, CHANNEL_LABELS[channel], said(view)))
+                note="decision #%d answered by %s (%s): %s%s"
+                     % (view["id"], human, CHANNEL_LABELS[channel], said(view),
+                        " — staging migration signature delegated to %s (§10, #%s)" % (signer["agent"], signer["decision"])
+                        if signer and signer.get("by") == SIGNED_BY_DELEGATED else ""))
             message_id, warning, _sent = _answer_mail(
                 cfg, tx, view, human=human, after=after)
+            _delegation_mail(cfg, tx, view, human=human, signer=signer, after=after)
     except _DecisionRace:
+        if signer and signer.get("by") == SIGNED_BY_DELEGATED:
+            raise DecisionError("delegation cannot answer a closed decision")
         latest = get(db, decision_id, now)
         if latest is not None and validations.can_answer(db, decision_id, human):
             followup = validations.late_response(cfg, db, latest, human=human,
@@ -3572,7 +3684,7 @@ def cmd_ask(cfg: Config, argv: list[str]) -> int:
     parser.add_argument("--domain", default="decision", help="configured validation authority domain")
     parser.add_argument("--category", default=None,
                         help="#11408: on a lot covered by a signed programme, the owner "
-                             "category (prod, depense, publication, donnees, securite, "
+                             "category (courante, prod, depense, publication, donnees, securite, "
                              "vie-privee); any other question goes to the pilot")
     parser.add_argument("--issue", action="append", default=[], help="related issue URL (repeatable)")
     parser.add_argument("--key-provenance", action="store_true",
@@ -3674,6 +3786,8 @@ def cmd_answer(cfg: Config, argv: list[str]) -> int:
                         help="#7631: the human's avatar signs with --key on this accord "
                              "(the go in the journal, or grant:ID for a standing "
                              "approval of decision-sign; #7684)")
+    parser.add_argument("--delegation", action="store_true",
+                        help="sign an eligible staging migration under delegation")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     decision_id = _decision_id(args.id)
@@ -3687,7 +3801,11 @@ def cmd_answer(cfg: Config, argv: list[str]) -> int:
     try:
         accord = parse_accord(args.accord)
         signer = None
-        if accord is not None:
+        if args.delegation:
+            if accord is not None or not args.key:
+                raise DecisionError("--delegation requires --key and excludes --accord")
+            who, signer = delegated_answerer(cfg, db)
+        elif accord is not None:
             who, signer = avatar_answerer(cfg, db, accord)
         else:
             who = answering_human(cfg, db)
