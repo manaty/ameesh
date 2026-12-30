@@ -67,6 +67,11 @@ class BalayageUnitesTest(_Plafond):
         a, b, (x, y) = self.scene(autres=2)
         # trois unités pour deux : le sous-lot le moins actif n'en retire pas
         self.assertIsNone(self.surplus(a, chain_apps=["nexlink"]))
+        dry = wip.sweep(self.cfg, self.db, dry_run=True)
+        self.assertEqual([int(r["item"]["id"]) for r in dry], [int(x["id"])])
+        self.assertTrue(dry[0]["dry_run"])
+        for item in (a, b, x, y):
+            self.assertEqual(self.assignee(item), "claude1")
         out = wip.sweep(self.cfg, self.db)
         self.assertEqual([int(r["item"]["id"]) for r in out], [int(x["id"])])
         self.assertIsNone(self.assignee(x))
@@ -76,3 +81,68 @@ class BalayageUnitesTest(_Plafond):
             "claude1", chain_apps=feature_chain.apps_of(self.cfg)), 2)
         # idempotent : un second passage ne trouve plus rien
         self.assertEqual(wip.sweep(self.cfg, self.db), [])
+
+    def test_dry_run_et_apply_avec_limite_selectionnent_le_meme_lot(self):
+        self.chained("nexlink")
+        a, b, (x, y) = self.scene(autres=2)
+        dry = wip.sweep(self.cfg, self.db, dry_run=True, limit=1)
+        self.assertEqual([int(r["item"]["id"]) for r in dry], [int(x["id"])])
+        self.assertTrue(dry[0]["dry_run"])
+        for item in (a, b, x, y):
+            self.assertEqual(self.assignee(item), "claude1")
+        out = wip.sweep(self.cfg, self.db, limit=1)
+        self.assertEqual([int(r["item"]["id"]) for r in out], [int(x["id"])])
+        self.assertFalse(out[0]["dry_run"])
+        self.assertIsNone(self.assignee(x))
+        for item in (a, b, y):
+            self.assertEqual(self.assignee(item), "claude1")
+
+    def test_une_exception_pont_ne_masque_pas_le_surplus(self):
+        """Une exception qui relie deux lots libres ne fausse pas le compte :
+        les unités se comptent sur les lots SANS exception."""
+        self.chained("nexlink")
+        self.agent("claude1", team="nexlink")
+        parent = self.feature("P")
+        a, e, b, c = self.lot("a"), self.lot("e"), self.lot("b"), self.lot("c")
+        self.part_of(a, parent)
+        self.part_of(e, parent)
+        self.part_of(b, e)
+        for item in (a, e, b, c):
+            self.build(item, "claude1")
+        self.aged(a, 30)
+        self.aged(b, 20)
+        self.aged(c, 10)
+        self.aged(e, 5)
+        work.assign(self.db, e["id"], "claude1", actor="human:proprio",
+                    cfg=self.cfg, wip_exception="exception pont")
+        # tous builds confondus, E relie A et B : 2 unités ; libres A, B, C :
+        # 3 unités, donc un surplus réel malgré held <= cap
+        self.assertEqual(storage.of(self.db).work.count_builds(
+            "claude1", chain_apps=["nexlink"]), 2)
+        dry = wip.sweep(self.cfg, self.db, dry_run=True)
+        self.assertEqual([int(r["item"]["id"]) for r in dry], [int(a["id"])])
+        out = wip.sweep(self.cfg, self.db)
+        self.assertEqual([int(r["item"]["id"]) for r in out], [int(a["id"])])
+        self.assertIsNone(self.assignee(a))
+        for item in (e, b, c):
+            self.assertEqual(self.assignee(item), "claude1")
+        self.assertEqual(wip.sweep(self.cfg, self.db), [])
+
+    def test_une_exception_hors_unite_n_invente_pas_de_surplus(self):
+        """Une exception dans une autre unité ne gonfle pas le compte des lots
+        libres : une seule unité libre pour un plafond de 2, rien à rendre."""
+        self.chained("nexlink")
+        self.agent("claude1", team="nexlink")
+        a, b, c, d = self.lot("a"), self.lot("b"), self.lot("c"), self.lot("d")
+        self.subfeature(a, b, c, d)
+        e, f = self.lot("e"), self.lot("f")
+        for i, item in enumerate((a, b, c, d, e, f)):
+            self.build(item, "claude1")
+            self.aged(item, 10 - i)
+        for item in (e, f):
+            work.assign(self.db, item["id"], "claude1", actor="human:proprio",
+                        cfg=self.cfg, wip_exception="exception hors unité")
+        self.assertEqual(wip.sweep(self.cfg, self.db, dry_run=True), [])
+        self.assertEqual(wip.sweep(self.cfg, self.db), [])
+        for item in (a, b, c, d, e, f):
+            self.assertEqual(self.assignee(item), "claude1")

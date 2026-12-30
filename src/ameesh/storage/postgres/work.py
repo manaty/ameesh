@@ -395,13 +395,6 @@ _WIP_LOCK = ("SELECT pg_advisory_xact_lock("
 _WIP_LOCK_PREFIX = "ameesh-wip:"
 
 
-def _ids_sql(ids) -> str:
-    """Sous-requête d'identifiants littéraux (entiers) pour `feature_chain`
-    (#11503) ; vide si `ids` l'est."""
-    return ("SELECT unnest(ARRAY[" + ", ".join(str(int(i)) for i in ids)
-            + "]::bigint[])")
-
-
 def requeued_sql(alias: str) -> str:
     """§4 : le lot `alias` a-t-il été RENDU à la file — un `build` dont le
     journal porte `interface.RETURNED_NOTE` APRÈS sa dernière attribution
@@ -2047,8 +2040,9 @@ class WorkItems(interface.WorkItems):
             else:
                 rest = [i for i in free if i != int(item_id)]
                 rows = tx.query(
-                    "SELECT " + feature_chain.units_sql(_ids_sql(free), chain)
-                    + "::int AS n, " + feature_chain.units_sql(_ids_sql(rest), chain)
+                    "SELECT " + feature_chain.units_sql(feature_chain.ids_sql(free), chain)
+                    + "::int AS n, " + feature_chain.units_sql(
+                        feature_chain.ids_sql(rest), chain)
                     + "::int AS after")
                 n, after = int(rows[0]["n"]), int(rows[0]["after"])
                 if n <= int(max_build) or after >= n:
