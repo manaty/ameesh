@@ -306,6 +306,11 @@ class Inputs:
     #: #10413 (R4) : la pointe de la cible épinglée au gel (`Target.sha`). La
     #: marque la garde ; la preuve A8 la lit avant le début du delta (#6365).
     target_tip: str = ""
+    #: #11489 : le delta du lot entre la tête du gel précédent et celle-ci,
+    #: lu hors transaction (`plan_git.rebase_identity`) : `{prior, mechanical,
+    #: detail}`, ou None sans gel précédent. Un regel mécanique (rebase seul)
+    #: ne remaille pas un siège continué dont l'avis est encore dû.
+    refreeze_delta: Optional[dict] = None
 
 
 # --------------------------------------------------------------------------
@@ -2583,7 +2588,32 @@ def prepare(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
                   provenance_exit=provenance_exit,
                   unreadable=tuple(unreadable),
                   runner_liveness=runner_liveness,
-                  basis=_prepared_basis(item, target, latest), doubts=doubts)
+                  basis=_prepared_basis(item, target, latest), doubts=doubts,
+                  refreeze_delta=_refreeze_delta(db, int(lot), freeze, repo,
+                                                 frozen_sha, read_target))
+
+
+def _refreeze_delta(db, lot: int, freeze: Mapping, repo: str, sha: str,
+                    target: str) -> Optional[dict]:
+    """#11489 : le regel change-t-il le contenu du lot depuis le gel précédent ?
+
+    Lecture Git locale, hors du verrou du gel (#3948). `mechanical` n'est vrai
+    que sur une preuve (`rebase_identity` : même commit ou diff écrasé de
+    patch-id identique depuis la base de chaque tête) ; un doute rend False,
+    et la demande de delta part comme avant."""
+    try:
+        prior = _previous_freeze(db, lot, int((freeze or {}).get("id") or 0))
+    except Exception:  # noqa: BLE001 - frise illisible : pas de preuve
+        return None
+    prior_sha = str((prior or {}).get("sha") or "").strip()
+    if not prior_sha or not repo or not target:
+        return None
+    try:
+        same = plan_git.rebase_identity(repo, prior_sha, sha, target)
+    except Exception as exc:  # noqa: BLE001 - doute : la demande part
+        same = {"mechanical": False, "detail": "%s: %s" % (type(exc).__name__, exc)}
+    return {"prior": prior_sha, "mechanical": bool(same.get("mechanical")),
+            "detail": str(same.get("detail") or "")}
 
 
 @dataclass(frozen=True)
@@ -4343,10 +4373,25 @@ def _continued_in_transaction(tx, item: Mapping, inputs: "Inputs",
     # retard. Sans base complète, aucune preuve n'est posée (lecture d'avant).
     base = plan_git.full_commit_id(inputs.base)
     migration = rd.sql_migration(inputs.paths)
+    # #11489 : delta d'auteur vide (rebase mécanique prouvé sur la tête du gel
+    # précédent) : un siège dont l'avis y était encore dû, ou bloqué, n'a rien
+    # de neuf à lire ; aucun courrier. Un siège qui y avait rendu `ok` sans
+    # report (`verdict_carry` l'a refusé) reçoit toujours sa demande : un
+    # verdict sur la tête exacte reste dû.
+    delta = getattr(inputs, "refreeze_delta", None) or {}
+    prior_sha = str((context.get("freeze") or {}).get("sha") or "")
+    mechanical = bool(delta.get("mechanical") and prior_sha
+                      and rd._same_freeze(delta.get("prior"), prior_sha))
+    reviewed = set(context.get("reviewed") or ())
+    blocked = {str(row.get("actor") or "") for row in context.get("blocked") or ()}
     sent = []
+    quiet = []
     for index, seat in enumerate(seats or ()):
         name = str((seat or {}).get("name") or "").strip()
         if not name:
+            continue
+        if mechanical and (name not in reviewed or name in blocked):
+            quiet.append(name)
             continue
         try:
             held = mail.review_requests(tx, name, lot)
@@ -4370,8 +4415,11 @@ def _continued_in_transaction(tx, item: Mapping, inputs: "Inputs",
     note = pg.continued_mark_note(
         lot, freeze, reviewers=seats, required=required, sent=sent,
         previous=context.get("freeze") or {},
-        why="reviewers unchanged at re-freeze: seats continued, one delta"
-            " request each (#8118)",
+        why=("reviewers unchanged at re-freeze: seats continued, one delta"
+             " request each (#8118)"
+             + ("; empty author delta (%s): no request to %s (#11489)"
+                % (delta.get("detail") or "mechanical", ", ".join(quiet))
+                if quiet else "")),
         authors=inputs.authors, policy_ref=inputs.policy.ref,
         base=base, unknown_authors=inputs.unknown_authors,
         canon_lowering=int((getattr(inputs.policy, "canon_lowering", None)
