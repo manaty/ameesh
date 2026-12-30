@@ -42,7 +42,7 @@ test_4259_client_literals  # #4574: client literals guard, reads src/ameesh as t
 test_4299_agent_rename  # #4299: every agent-name column of the schema is classified for the rename
 test_4322_paquet_fusion_pendant_tests  # packet merge during local tests (#6264 h-07-29)
 test_5035_move_lot_of_another  # work transition authority through CLI (#6264 h-06-22)
-test_503_agent_host  # deployment shell contract through fake SSH (#6264 h-05-23)
+test_503_contract  # deployment shell contract through fake SSH (#6264 h-05-23, reduced #11557)
 test_5588_housekeeping_retention  # #5588: additive retention index and 30-day SQL contract
 test_5655_action_download  # action-download failures and CI retry classification (#6264 h-03-18)
 test_5947_preflight_cli_n_moins_1  # #7985: préflight N-1 (vm.sh contre le CLI de la release précédente) ; le rouge d'un lot se voit avant la CI du paquet
