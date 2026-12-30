@@ -76,7 +76,11 @@ class ProofHelperTest(unittest.TestCase):
                 mock.patch("subprocess.Popen", return_value=process) as popen, \
                 mock.patch.object(proof_service, "private_path", return_value=folder.name), \
                 mock.patch("os.seteuid"), mock.patch("os.setegid"), mock.patch("os.setgroups"), \
-                mock.patch("ameesh.modules.it.snapshot_limits.store_lock", side_effect=lambda root, deadline: contextlib.nullcontext()):
+                mock.patch("ameesh.modules.it.snapshot_limits.store_lock", side_effect=lambda root, deadline: contextlib.nullcontext()), \
+                mock.patch("ameesh.modules.it.snapshot_limits.copy_timer", side_effect=lambda deadline: contextlib.nullcontext()), \
+                mock.patch("ameesh.modules.it.execution.time.monotonic", return_value=1000.0):
+            # Deterministic copy deadline and clock: no real SIGALRM or wall-clock
+            # timeout can turn this mocked call red on a loaded runner.
             execute(artifact, execution_user="worker", snapshot_root=folder.name)
         _, options = popen.call_args
         self.assertEqual(options["user"], 65534)
