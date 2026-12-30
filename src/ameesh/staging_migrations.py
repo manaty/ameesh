@@ -1451,9 +1451,10 @@ def check(path, data, policy, *, read_file, signed_decision, proves_new=None,
     owner agreement is found from the file's sum instead of being read from
     the declaration's `decision`.
 
-    #11463 (§11 bis, §17): with `programme_covers(lot)`, a migration proven
-    additive whose frozen declaration accepts previous writes
-    (``rejects_previous_writes`` false) and names its restore file needs no
+    #11463 (§11 bis, §17): with `programme_covers(lot, path, checksum)`, a
+    migration proven additive whose frozen declaration explicitly accepts
+    previous writes (``rejects_previous_writes: false``, an omitted key is
+    not covered) and names its restore file needs no
     decision of its own when the carrier lot is covered by a signed
     programme/1 (verdict truthy). Anything else (relaxation, destructive,
     unknown, rejected previous writes, no restore) keeps its decision."""
@@ -1502,8 +1503,7 @@ def check(path, data, policy, *, read_file, signed_decision, proves_new=None,
     if find_decision is not None:
         programme_why = ""
         if (programme_covers is not None and result.kind == "additive"
-                and declaration.get("rejects_previous_writes", False) is False
-                and not rejects_previous_writes):
+                and declaration.get("rejects_previous_writes", True) is False):
             try:
                 restore_ok = _restore_present(declaration, read_file)
             except Refused:
@@ -1511,7 +1511,7 @@ def check(path, data, policy, *, read_file, signed_decision, proves_new=None,
             if not restore_ok:
                 programme_why = "programme/1 not applicable: nonempty frozen *_restore.sql required"
             else:
-                covered = programme_covers(lot)
+                covered = programme_covers(lot, path, checksum)
                 if covered:
                     return Classification(
                         result.kind, result.reasons + (
@@ -1547,12 +1547,39 @@ def check(path, data, policy, *, read_file, signed_decision, proves_new=None,
 
 class _ProgrammeVerdict:
     """#11463: programme coverage of a carrier lot, truthy when covered; the
-    reason is reported either way."""
-    def __init__(self, covered, reason, decision=None):
+    reason is reported either way. `bind(path, checksum, verdict)`, when set,
+    rechecks each file against the lot's reviewed frozen head."""
+    def __init__(self, covered, reason, decision=None, bind=None):
         self.covered, self.reason, self.decision = bool(covered), reason, decision
+        self.bind = bind
 
     def __bool__(self):
         return self.covered
+
+
+def _frozen_binding(repo, frozen):
+    """#11463 (B mty-amh-impl-11): the gated file and its declaration must be
+    those of the carrier lot's frozen head whose reviews were checked: a
+    migration of the same logical name with this exact sum, declared there
+    with this checksum, ``rejects_previous_writes: false`` and a nonempty
+    restore. A later edit (new sum, re-declared) is not covered."""
+    tree = GitTree(repo, frozen)
+
+    def bind(path, checksum, verdict):
+        frozen_paths = [p for p, digest in tree.logical_sums(logical_name(path)).items()
+                        if digest == checksum]
+        if len(frozen_paths) != 1:
+            return _ProgrammeVerdict(False, "%s with this sum is not the file reviewed at "
+                                     "the lot's frozen head %s" % (path, frozen[:12]))
+        entry = (tree.policy().get("declarations") or {}).get(frozen_paths[0])
+        if (not isinstance(entry, dict) or entry.get("checksum") != checksum
+                or entry.get("rejects_previous_writes", True) is not False
+                or not _restore_present(entry, tree.read)):
+            return _ProgrammeVerdict(False, "%s: declaration differs from the one reviewed "
+                                     "at the lot's frozen head %s" % (path, frozen[:12]))
+        return _ProgrammeVerdict(True, "%s, file and declaration reviewed at %s"
+                                 % (verdict.reason, frozen[:12]), verdict.decision)
+    return bind
 
 
 class GitTree:
@@ -2943,14 +2970,23 @@ def inventory(tree, paths, *, signed_decision, allow_deferrals=False,
     # #11463: one programme coverage read per carrier lot.
     covers, probe = {}, {}
 
-    def covered(lot):
+    def covered(lot, path, checksum):
+        # The lot's coverage is read once; its binding to the reviewed frozen
+        # head (`bind`, B mty-amh-impl-11) is checked for each file.
         if lot not in covers:
             try:
                 covers[lot] = programme_covers(lot)
             except Exception as exc:  # noqa: BLE001 - doubt: not covered
                 covers[lot] = _ProgrammeVerdict(False, "coverage unreadable: %s" % exc)
-        probe["verdict"] = covers[lot]
-        return covers[lot]
+        verdict = covers[lot]
+        bind = getattr(verdict, "bind", None)
+        if verdict and bind is not None:
+            try:
+                verdict = bind(path, checksum, verdict)
+            except Exception as exc:  # noqa: BLE001 - doubt: not covered
+                verdict = _ProgrammeVerdict(False, "frozen binding unreadable: %s" % exc)
+        probe["verdict"] = verdict
+        return verdict
 
     def find_decision(path, checksum, lot, declaration):
         if lot not in lots:
@@ -3095,8 +3131,21 @@ def check_inventory(repo, sha, project, paths, *, cfg=None, connection=None, all
             cfg = config.load(register_credentials=False)
         out = programme.gate_verdict(cfg, reader(), project, lot, now=time.time(),
                                      require_reviews=programme_reviews)
-        return _ProgrammeVerdict(out.get("covered") is True, out.get("reason") or "",
-                                 out.get("decision"))
+        if out.get("covered") is not True:
+            return _ProgrammeVerdict(False, out.get("reason") or "")
+        bind = None
+        if programme_reviews:
+            # The reviews are those of the lot's frozen head: the gated file
+            # and its declaration must be the ones reviewed there.
+            from . import migration_signature
+            frozen = str(out.get("frozen") or "")
+            local = (migration_signature.lot_repository(cfg, project, frozen)
+                     if frozen else None)
+            if local is None:
+                return _ProgrammeVerdict(False, "frozen head %s of #%s not readable here"
+                                         % (frozen[:12] or "?", lot))
+            bind = _frozen_binding(local, frozen)
+        return _ProgrammeVerdict(True, out.get("reason") or "", out.get("decision"), bind)
 
     try:
         return inventory(GitTree(repo, sha), paths, signed_decision=signed_decision,

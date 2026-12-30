@@ -37,7 +37,8 @@ class GateAcceptsCoveredAdditiveTests(unittest.TestCase):
 
     def gate(self, cover=True, *, sql=ADDITIVE, declaration=None, restore="DROP TABLE public.fresh;\n",
              candidates=(), sign_at_freeze=True, raises=None):
-        entry = {"checksum": hashlib.sha256(sql.encode()).hexdigest(), "lot": LOT}
+        entry = {"checksum": hashlib.sha256(sql.encode()).hexdigest(), "lot": LOT,
+                 "rejects_previous_writes": False}
         if restore is not None:
             entry["restore"] = RESTORE
             self.repo.put(RESTORE, restore)
@@ -97,9 +98,11 @@ class GateAcceptsCoveredAdditiveTests(unittest.TestCase):
         self.assertFalse(row["allowed"])
         self.assertEqual(self.covers, [])
 
-    def test_rejects_previous_writes_false_declared_is_covered(self):
-        row = self.gate(declaration={"rejects_previous_writes": False})
-        self.assertTrue(row["allowed"], row)
+    def test_rejects_previous_writes_omitted_is_not_covered(self):
+        # B mty-amh-impl-11: the lot's contract asks for an explicit false.
+        row = self.gate(declaration={"rejects_previous_writes": None})
+        self.assertFalse(row["allowed"])
+        self.assertEqual(self.covers, [])
 
     def test_missing_restore_is_not_covered(self):
         row = self.gate(restore=None)
@@ -138,6 +141,75 @@ class GateAcceptsCoveredAdditiveTests(unittest.TestCase):
         self.assertNotIn("programme", row)
 
 
+class FrozenBindingTests(unittest.TestCase):
+    """B mty-amh-impl-11: the gated file and its declaration are those of the
+    lot's frozen head whose reviews were checked."""
+
+    def setUp(self):
+        self.repo = _Repo(self)
+
+    def commit(self, sql, *, rejects=False, restore="DROP TABLE public.fresh;\n"):
+        entry = {"checksum": hashlib.sha256(sql.encode()).hexdigest(), "lot": LOT,
+                 "restore": RESTORE}
+        if rejects is not None:
+            entry["rejects_previous_writes"] = rejects
+        self.repo.put(RESTORE, restore)
+        self.repo.put(PATH, sql)
+        self.repo.put(sm.POLICY_PATH, json.dumps({
+            "schema": "ameesh-staging-migrations/1", "sign_at_freeze": True,
+            "declarations": {PATH: entry}}))
+        return self.repo.commit()
+
+    def gate(self, reviewed, gated):
+        searched = []
+
+        def covers(lot):
+            return sm._ProgrammeVerdict(True, "covered", 42,
+                                        sm._frozen_binding(str(self.repo.path), reviewed))
+
+        def find(lot):
+            searched.append(lot)
+            return [], []
+
+        report = sm.inventory(sm.GitTree(str(self.repo.path), gated), [PATH],
+                              signed_decision=lambda *a, **k: False,
+                              find_candidates=find, programme_covers=covers)
+        return report["files"][0]
+
+    def test_file_reviewed_at_frozen_head_passes(self):
+        sha = self.commit(ADDITIVE)
+        row = self.gate(sha, sha)
+        self.assertTrue(row["allowed"], row)
+        self.assertIn("reviewed at %s" % sha[:12], row["programme"]["reason"])
+
+    def test_renumbered_same_file_passes(self):
+        reviewed = self.commit(ADDITIVE)
+        self.repo.git("mv", PATH, "supabase/migrations/950_fresh.sql")
+        text = (self.repo.path / sm.POLICY_PATH).read_text().replace(PATH, "supabase/migrations/950_fresh.sql")
+        self.repo.put(sm.POLICY_PATH, text)
+        gated = self.repo.commit()
+        report = sm.inventory(sm.GitTree(str(self.repo.path), gated), ["supabase/migrations/950_fresh.sql"],
+                              signed_decision=lambda *a, **k: False,
+                              find_candidates=lambda lot: ([], []),
+                              programme_covers=lambda lot: sm._ProgrammeVerdict(
+                                  True, "covered", 42, sm._frozen_binding(str(self.repo.path), reviewed)))
+        self.assertTrue(report["files"][0]["allowed"], report)
+
+    def test_file_changed_after_review_is_not_covered(self):
+        reviewed = self.commit(ADDITIVE)
+        gated = self.commit("CREATE TABLE public.fresh (id uuid PRIMARY KEY, x text);\n")
+        row = self.gate(reviewed, gated)
+        self.assertFalse(row["allowed"])
+        self.assertIn("is not the file reviewed at the lot's frozen head", row["reason"])
+
+    def test_declaration_changed_after_review_is_not_covered(self):
+        reviewed = self.commit(ADDITIVE, rejects=None)
+        gated = self.commit(ADDITIVE)
+        row = self.gate(reviewed, gated)
+        self.assertFalse(row["allowed"])
+        self.assertIn("declaration differs from the one reviewed", row["reason"])
+
+
 class GateVerdictTests(unittest.TestCase):
     """`programme.gate_verdict`: coverage, project of the gate, reviews."""
 
@@ -146,6 +218,7 @@ class GateVerdictTests(unittest.TestCase):
         with mock.patch.object(programme.work, "get", return_value=item), \
                 mock.patch.object(programme.work, "milestones", return_value=[]), \
                 mock.patch.object(programme, "coverage", return_value=cover), \
+                mock.patch("ameesh.freeze_gate.frozen_head", return_value="f" * 40), \
                 mock.patch("ameesh.merge_queue.review_gate_for_item",
                            return_value=gate) as reviews:
             out = programme.gate_verdict(object(), object(), project, LOT, now=0.0,
@@ -161,6 +234,7 @@ class GateVerdictTests(unittest.TestCase):
         self.assertTrue(out["covered"], out)
         self.assertEqual(out["decision"], 42)
         self.assertIn("required reviews rendered", out["reason"])
+        self.assertEqual(out["frozen"], "f" * 40)
 
     def test_reviews_missing_is_not_covered(self):
         out = self.verdict(self.COVERED, gate={"ok": False})

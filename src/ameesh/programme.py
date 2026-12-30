@@ -251,7 +251,13 @@ def gate_verdict(cfg, db, project, lot, *, now: float, require_reviews: bool = T
             return out(False, "review gate of #%s unreadable: %s" % (lot, exc))
         if not gate or gate.get("ok") is not True:
             return out(False, "required reviews of #%s not rendered on its frozen head" % lot)
+        from . import freeze_gate
+        frozen = freeze_gate.frozen_head(db, int(lot))
+        if not frozen:
+            return out(False, "#%s has no frozen head" % lot)
         reason += ", required reviews rendered"
+        # The staging gate binds each file to this reviewed head.
+        return out(True, reason, decision=cover.get("decision"), frozen=frozen)
     return out(True, reason, decision=cover.get("decision"))
 
 
