@@ -557,7 +557,52 @@ class FinishTest(unittest.TestCase):
                 cfg, object(), project, dict(report), state, slot, 100.0, "11:00",
                 FakeRules(), None, None, attested, False)
         self.assertEqual(slot["last_cutoff"], 100.0)
+        # #11487: the cutoff was announced; the final notice is not repeated.
+        send.assert_not_called()
+
+    def _announced(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        cfg = config.Config(state_dir=folder.name)
+        project = release_cutoff.ProjectRelease(
+            name="ameesh", repo=folder.name, target="main", report="bureau")
+        state = {"schema": release_cutoff.SCHEMA, "projects": {}}
+        slot = release_cutoff.project_state(state, project.name)
+        report = {"schema": release_cutoff.SCHEMA, "result": "reconciled",
+                  "project": "ameesh", "version": "1.46.0", "tag": "v1.46.0",
+                  "release_sha": SHA, "cutoff_at": 100.0, "label": "11:00",
+                  "started_at": 95.0}
+        queued = {"exit": None, "queued": True, "request": "req-1",
+                  "duration_s": 0.0, "log": "", "summary": [], "attestation": None}
+        with mock.patch.object(release_cutoff, "send_report"):
+            release_cutoff.finish(
+                cfg, object(), project, report, state, slot, 100.0, "11:00",
+                FakeRules(), None, None, queued, False)
+        return cfg, project, state, slot, report
+
+    def test_11487_failed_staging_after_announce_still_alarms(self):
+        cfg, project, state, slot, report = self._announced()
+        failed = {"exit": 1, "duration_s": 1.0, "log": "/tmp/log",
+                  "summary": [], "attestation": None}
+        with mock.patch.object(release_cutoff, "send_report") as send:
+            release_cutoff.finish(
+                cfg, object(), project, dict(report), state, slot, 100.0, "11:00",
+                FakeRules(), None, None, failed, False)
+        send.assert_called_once()
+        self.assertIs(send.call_args.kwargs.get("urgent"), True)
+
+    def test_11487_unannounced_cutoff_still_gets_its_single_notice(self):
+        cfg, project, state, slot, report = self._announced()
+        attested = {"exit": 0, "duration_s": 1.0, "log": "/tmp/log",
+                    "summary": [], "attestation": {"sha": SHA}}
+        with mock.patch.object(release_cutoff, "send_report") as send:
+            # another cutoff slot: nothing was announced for it
+            release_cutoff.finish(
+                cfg, object(), project, dict(report), state, slot, 200.0, "12:00",
+                FakeRules(), None, None, attested, False)
+        send.assert_called_once()
         self.assertIs(send.call_args.kwargs.get("urgent"), False)
+        self.assertIs(send.call_args.kwargs.get("info"), True)
 
 
 class TwoTicksTest(ReleaseFixtureMixin, unittest.TestCase):
