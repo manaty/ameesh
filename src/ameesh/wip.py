@@ -112,7 +112,12 @@ def sweep(cfg, db: Db, *, dry_run: bool = False, limit: int = DEFAULT_MAX_RETURN
     out: list = []
     if limit is not None and int(limit) <= 0:
         return out
+    from . import feature_chain
+
     cap = work.build_limit(cfg)
+    # #11503 : sous `chained_sublots`, le plafond se compte en unités (les
+    # sous-lots d'une fonctionnalité pour un), comme à la prise (#11418)
+    chain_kw = feature_chain.kwargs(cfg)
     st = storage.of(db)
     builds: dict = {}
     for row in st.operations.build_lots_activity(None):
@@ -124,10 +129,16 @@ def sweep(cfg, db: Db, *, dry_run: bool = False, limit: int = DEFAULT_MAX_RETURN
         lots = builds[agent]
         if len(lots) <= cap:
             continue
+        held = len(lots)
+        if chain_kw:
+            held = st.work.count_builds(agent, **chain_kw)
+            if held <= cap:
+                continue                # les sous-lots d'une unité ne dépassent pas
         excepted = set(st.work.wip_exceptions([int(l["id"]) for l in lots],
                                               work.WIP_EXCEPTION_MARK, work.ASSIGN_NOTES))
         free = [l for l in lots if int(l["id"]) not in excepted]
-        excess = len(free) - cap
+        # borne haute du surplus en unités (la revalidation compte exactement)
+        excess = min(len(free), held) - cap
         if excess <= 0:
             continue
         free.sort(key=lambda l: (_activity(l), int(l["id"])))
@@ -151,9 +162,9 @@ def sweep(cfg, db: Db, *, dry_run: bool = False, limit: int = DEFAULT_MAX_RETURN
                                             marker=work.WIP_EXCEPTION_MARK,
                                             prefixes=work.ASSIGN_NOTES,
                                             max_build=cap,
-                                            note=note, actor=actor)
+                                            note=note, actor=actor, **chain_kw)
             if done is None:            # lot bougé, exception, ou plus de surplus
-                if st.work.count_builds(agent) <= cap:
+                if st.work.count_builds(agent, **chain_kw) <= cap:
                     break               # l'agent est redescendu au plafond
                 continue
             rendus += 1

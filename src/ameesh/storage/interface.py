@@ -4021,7 +4021,8 @@ class WorkItems(Domain):
     @abc.abstractmethod
     def unassign_surplus(self, item_id: int, *, current: str, marker: str,
                          prefixes: Sequence[str], max_build: int, note: str,
-                         actor: str) -> dict | None:
+                         actor: str,
+                         chain_apps: list[str] | None = None) -> dict | None:
         """§4 : restitution du SURPLUS d'un agent, sous les gardes
         transactionnelles — le verrou consultatif de l'agent (`assign_capped`)
         est pris AVANT toute relecture, puis TOUTES les lignes `build` de
@@ -4037,7 +4038,12 @@ class WorkItems(Domain):
         peut se glisser dans le compte, et un lot passé en `qa`, repris ou doté
         d'une exception avant la lecture n'est pas rendu. Journal et annulation
         de la délégation en cours dans la même transaction (comme
-        `unassign`)."""
+        `unassign`).
+
+        #11503 : `chain_apps` (réglage `chained_sublots`) compte le surplus en
+        unités (comme `count_builds`/`assign_capped`) : plus de `max_build`
+        unités sans exception, et le lot rendu doit en retirer une (un
+        sous-lot dont la fonctionnalité garde un autre lot en `build` reste)."""
 
     @abc.abstractmethod
     def wip_exceptions(self, item_ids: Sequence[int], marker: str,
