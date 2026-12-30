@@ -143,6 +143,88 @@ class UniteTest(_Plafond):
             "claude1", chain_apps=["ailleurs"]), 2)
 
 
+class ClotureTest(_Plafond):
+    """Revues B de mty-amh-impl-11 et mty-amh-docs-01 (35d8f2101153) : A et B
+    parties de P, B et C parties de Q — une seule unité, quel que soit l'ordre
+    des identifiants (composante connexe, pas « un lot plus ancien »)."""
+
+    def chaine(self, ordre):
+        """Une scène par ordre, à son agent (`self.qui`)."""
+        if not hasattr(self, "_reglage"):
+            self._reglage = self.chained("nexlink")
+        self.qui = "claude-" + ordre.lower()
+        self.agent(self.qui, team="nexlink")
+        p, q = self.feature("P"), self.feature("Q")
+        lots = {nom: self.lot(nom) for nom in ordre}
+        self.part_of(lots["A"], p)
+        self.part_of(lots["B"], p)
+        self.part_of(lots["B"], q)
+        self.part_of(lots["C"], q)
+        return lots
+
+    def units(self):
+        return storage.of(self.db).work.count_builds(self.qui, chain_apps=["nexlink"])
+
+    def test_une_unite_dans_les_deux_ordres(self):
+        for ordre in ("ABC", "ACB", "BAC", "CBA"):
+            with self.subTest(ordre=ordre):
+                lots = self.chaine(ordre)
+                for lot in lots.values():
+                    self.build(lot, self.qui)
+                self.assertEqual(self.units(), 1)
+                self.assertEqual(storage.of(self.db).work.count_builds(self.qui), 3)
+
+    def test_le_lot_qui_relie_deux_unites_n_en_ajoute_pas(self):
+        # A et C en build : deux unités (aucun parent commun) ; B les relie
+        for ordre in ("ABC", "ACB"):
+            with self.subTest(ordre=ordre):
+                lots = self.chaine(ordre)
+                self.build(lots["A"], self.qui)
+                self.build(lots["C"], self.qui)
+                self.assertEqual(self.units(), 2)
+                autre = self.lot("ailleurs")
+                self.assertIsNone(self.capped(autre, self.qui))
+                self.assertIsNotNone(self.capped(lots["B"], self.qui))
+                self.build(lots["B"], self.qui)
+                self.assertEqual(self.units(), 1)
+
+    def test_suite_atteinte_par_la_cloture_rejoint(self):
+        # A et B en build (une unité, P), plus un autre lot : C (Q, avec B)
+        # rejoint l'unité au plafond 2, dans les deux ordres
+        for ordre in ("ABC", "ACB"):
+            with self.subTest(ordre=ordre):
+                lots = self.chaine(ordre)
+                self.build(lots["A"], self.qui)
+                self.build(lots["B"], self.qui)
+                self.build(self.lot("ailleurs"), self.qui)
+                self.assertIsNotNone(self.capped(lots["C"], self.qui))
+
+    def test_lot_non_demarre_relie_par_la_cloture(self):
+        # A non démarré à claude1 ; C n'a pas de parent commun avec A mais B,
+        # ouvert à claude1, les relie : A ne retient pas la prise de C
+        for ordre in ("ABC", "ACB"):
+            with self.subTest(ordre=ordre):
+                lots = self.chaine(ordre)
+                self.db.execute("UPDATE work_items SET assignee = %s WHERE id IN (%s, %s)",
+                                (self.qui, lots["A"]["id"], lots["B"]["id"]))
+                self.build(lots["B"], self.qui)
+                self.assertIsNotNone(self.capped(lots["C"], self.qui, max_build=5,
+                                                 queued=True))
+
+    def test_sans_reglage_trois_lots(self):
+        self.agent("claude1", team="nexlink")
+        p, q = self.feature("P"), self.feature("Q")
+        a, b, c = self.lot("A"), self.lot("B"), self.lot("C")
+        self.part_of(a, p)
+        self.part_of(b, p)
+        self.part_of(b, q)
+        self.part_of(c, q)
+        for lot in (a, b, c):
+            self.build(lot, "claude1")
+        self.assertEqual(storage.of(self.db).work.count_builds(
+            "claude1", chain_apps=feature_chain.apps_of(self.cfg)), 3)
+
+
 class PassePriseTest(_Plafond):
     """Revue B de mty-amh-docs-01 : la passe de prise (`auto_take`) relit le
     plafond avant `assign_capped` — elle compte les unités aussi."""

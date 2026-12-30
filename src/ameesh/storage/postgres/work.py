@@ -1828,8 +1828,12 @@ class WorkItems(interface.WorkItems):
         self.db.query(PENDING_LOCK, (assignee,))
         same = ""
         if chain is not None and item_id:
-            same = ("   AND NOT EXISTS (SELECT 1 FROM work_items pt WHERE pt.id = %s AND "
-                    + feature_chain.same_unit_sql("work_items", "pt", chain) + ")")
+            # revues B (35d8f2101153) : la même unité est la composante
+            # connexe, à travers les lots ouverts de l'agent et `item_id`
+            members = ("SELECT mo.id FROM work_items mo WHERE mo.assignee = %s"
+                       "   AND mo.state NOT IN " + _CLOSED + " UNION SELECT %s::bigint")
+            same = ("   AND NOT " + feature_chain.same_component_sql(
+                "%s::bigint", "work_items.id", members, chain))
         rows = self.db.query(
             ("SELECT id FROM work_items WHERE assignee = %%s AND started_at IS NULL"
              "   AND type <> 'follow-up'"
@@ -1838,7 +1842,8 @@ class WorkItems(interface.WorkItems):
              "   AND id <> %%s" % (
                  _CLOSED, _WAITING_ON_OTHERS, _start_defers("work_items", "%s")))
             + same + " ORDER BY id LIMIT 1",
-            (assignee, today, int(item_id or 0)) + ((int(item_id),) if same else ()))
+            (assignee, today, int(item_id or 0))
+            + ((assignee, int(item_id), int(item_id)) if same else ()))
         return int(rows[0]["id"]) if rows else None
 
     def _reassign(self, item_id, assignee, current, state, note, actor) -> dict | None:
@@ -1938,13 +1943,15 @@ class WorkItems(interface.WorkItems):
                     f" WHERE assignee = %s AND state = '{lifecycle.IN_PROGRESS}'",
                     (str(assignee),))
             else:
+                # revues B (35d8f2101153) : `joined` = le lot n'ajoute pas
+                # d'unité aux composantes de ses `build` (il peut en relier)
                 rows = tx.query(
-                    "SELECT " + feature_chain.build_units_sql("%s", chain) + "::int AS n,"
-                    " EXISTS (SELECT 1 FROM work_items w, work_items t"
-                    "  WHERE t.id = %s AND w.assignee = %s"
-                    f"   AND w.state = '{lifecycle.IN_PROGRESS}' AND "
-                    + feature_chain.same_unit_sql("w", "t", chain) + ") AS joined",
-                    (str(assignee), int(item_id), str(assignee)))
+                    "SELECT n, after <= n AS joined FROM (SELECT "
+                    + feature_chain.build_units_sql("%s", chain) + "::int AS n, "
+                    + feature_chain.units_sql(feature_chain.builds_sql("%s")
+                                              + " UNION SELECT %s::bigint", chain)
+                    + "::int AS after) u",
+                    (str(assignee), str(assignee), int(item_id)))
             if rows and int(rows[0]["n"]) >= int(max_build) and not rows[0]["joined"]:
                 return None
             return WorkItems(tx)._assign_locked(
