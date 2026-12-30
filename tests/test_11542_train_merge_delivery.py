@@ -78,7 +78,8 @@ class TrainMergeDeliveryTest(PgTestCase):
                         " WHERE id = %s", [at, mid])
         return mid
 
-    def train_merge(self, member_frozen_id, member_frozen, *, when):
+    def train_merge(self, member_frozen_id, member_frozen, *, when,
+                    first_parent=None):
         tree = self.git("rev-parse", member_frozen + "^{tree}")
         lot = int(self.item["id"])
         message = ("Integration train\n\n"
@@ -96,7 +97,18 @@ class TrainMergeDeliveryTest(PgTestCase):
                    GIT_AUTHOR_DATE="@%d +0000" % int(when),
                    GIT_COMMITTER_DATE="@%d +0000" % int(when))
         proc = subprocess.run(["git", "-C", self.repo, "commit-tree", tree,
-                               "-p", self.base, "-p", member_frozen],
+                               "-p", first_parent or self.base, "-p", member_frozen],
+                              input=message, text=True, capture_output=True, env=env)
+        if proc.returncode != 0:
+            raise AssertionError("commit-tree: %s" % proc.stderr)
+        return proc.stdout.strip()
+
+    def target_commit(self, message, parent, *, when):
+        env = dict(os.environ, GIT_AUTHOR_DATE="@%d +0000" % int(when),
+                   GIT_COMMITTER_DATE="@%d +0000" % int(when))
+        tree = self.git("rev-parse", parent + "^{tree}")
+        proc = subprocess.run(["git", "-C", self.repo, "commit-tree", tree,
+                               "-p", parent],
                               input=message, text=True, capture_output=True, env=env)
         if proc.returncode != 0:
             raise AssertionError("commit-tree: %s" % proc.stderr)
@@ -113,16 +125,62 @@ class TrainMergeDeliveryTest(PgTestCase):
                                       dry_run=True)
         entry = self.entry(report)
         self.assertEqual(entry["result"], "would-merge", entry)
-        self.assertEqual((entry["how"], entry["ref"]), ("ancestor", self.frozen))
+        self.assertEqual((entry["how"], entry["ref"]), ("ancestor", self.carrier))
         self.assertIn("integration train %s" % self.carrier[:12], entry["detail"])
         self.assertEqual(work.get(self.db, self.item["id"])["state"], "qa")
         report = plan_git.sync_merges(self.db, self.repo, target="origin/develop")
         entry = self.entry(report)
         self.assertEqual(entry["result"], "merged", entry)
+        self.assertEqual((entry["how"], entry["ref"]), ("ancestor", self.carrier))
         self.assertIn(work.get(self.db, self.item["id"])["state"], work.MERGED_STATES)
         merged = [mark for mark in work.milestones(self.db, self.item["id"])
                   if mark["kind"] == "merged" and not mark.get("annulled")]
-        self.assertEqual([mark["sha"] for mark in merged], [self.frozen])
+        self.assertEqual([mark["sha"] for mark in merged], [self.carrier])
+
+    def test_train_delivery_carrier_skips_commits_before_and_after_the_merge(self):
+        between = self.target_commit("entre", self.base,
+                                     when=self.frozen_commit_ts - 1800)
+        carrier = self.train_merge(self.frozen_id, self.frozen,
+                                   when=self.frozen_commit_ts + 1,
+                                   first_parent=between)
+        after = self.target_commit("apres", carrier,
+                                   when=self.frozen_commit_ts + 100)
+        self.git("update-ref", "refs/heads/develop", after)
+        self.git("update-ref", "refs/remotes/origin/develop", after)
+        delivery = plan_git._train_delivery(
+            self.repo, self.frozen, "origin/develop",
+            lot=self.item["id"], frozen_id=self.frozen_id)
+        self.assertIsNotNone(delivery)
+        self.assertEqual(delivery["sha"], carrier)
+        report = plan_git.sync_merges(self.db, self.repo, target="origin/develop",
+                                      dry_run=True)
+        entry = self.entry(report)
+        self.assertEqual((entry["result"], entry["how"], entry["ref"]),
+                         ("would-merge", "ancestor", carrier))
+        self.assertIn("integration train %s" % carrier[:12], entry["detail"])
+
+    def test_sync_merges_retention_guards_name_the_train_merge_sha(self):
+        self.register("dev-a", "claude")
+        work.note(self.db, self.item["id"], "hold: passe réelle due", actor="dev-a")
+        entered = plan_git.entered_in(self.repo, self.carrier, "origin/develop")
+        self.assertFalse(entered(self.frozen_commit_ts - 300))
+        self.assertTrue(entered(self.freeze_ts + 10))
+        report = plan_git.sync_merges(self.db, self.repo, target="origin/develop",
+                                      dry_run=True)
+        entry = self.entry(report)
+        self.assertEqual((entry["result"], entry["ref"], entry["retention"]["what"]),
+                         ("would-withhold", self.carrier, "hold"))
+        self.assertIn(self.carrier[:12], entry["detail"])
+        self.assertEqual(work.get(self.db, self.item["id"])["state"], "qa")
+        report = plan_git.sync_merges(self.db, self.repo, target="origin/develop")
+        entry = self.entry(report)
+        self.assertEqual((entry["result"], entry["ref"], entry["retention"]["what"]),
+                         ("withheld", self.carrier, "hold"))
+        self.assertIn(self.carrier[:12], entry["detail"])
+        self.assertEqual(work.get(self.db, self.item["id"])["state"], "qa")
+        merged = [mark for mark in work.milestones(self.db, self.item["id"])
+                  if mark["kind"] == "merged" and not mark.get("annulled")]
+        self.assertEqual(merged, [])
 
     def test_refrozen_same_head_after_the_train_merge_is_not_a_delivery(self):
         second_id = self.freeze_milestone(self.frozen, at=self.freeze_ts + 600)

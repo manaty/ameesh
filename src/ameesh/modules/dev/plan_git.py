@@ -862,7 +862,9 @@ def probe(repo: str, sha: str, target: str, *, lot: int | None = None,
     #11542 : une fusion du train d'intégration porte une date déterministe
     (date des parents + 1 s) antérieure à sa poussée réelle : la lecture par
     date la croit présente au gel. Quand le porteur est une fusion du train
-    qui nomme ce gel (`frozen_id`), la livraison est reconnue (#11436).
+    qui nomme ce gel (`frozen_id`), la livraison est reconnue (#11436), et
+    `ref` est le commit de fusion du train lui-même (le commit réellement
+    entré dans la cible), pas la tête gelée qu'il porte.
 
     #1825 : une preuve par le contenu est annulée par un revert postérieur
     (`reverted_content`) — une tête ancêtre de la cible dont la fusion a été
@@ -895,23 +897,26 @@ def probe(repo: str, sha: str, target: str, *, lot: int | None = None,
         # commit d'un autre lot, déjà dans main, gelé sans commit propre). La
         # marque `frozen_absent` (branche cible absente au gel) lève le doute.
         train = None
-        if frozen_at and _target_branch(target) not in set(frozen_absent) \
-                and _was_ancestor_at(repo, frozen, target, frozen_at):
+        if frozen_id is not None:
             train = _train_delivery(repo, frozen, target, lot=lot,
                                     frozen_id=frozen_id)
-            if train is None:
-                return {"merged": False, "how": None, "ref": None,
-                        "detail": "%s was already an ancestor of %s when frozen: no own "
-                                  "commit, not a delivery" % (frozen[:12], target)}
+        if frozen_at and _target_branch(target) not in set(frozen_absent) \
+                and _was_ancestor_at(repo, frozen, target, frozen_at) \
+                and train is None:
+            return {"merged": False, "how": None, "ref": None,
+                    "detail": "%s was already an ancestor of %s when frozen: no own "
+                              "commit, not a delivery" % (frozen[:12], target)}
         stopped = reverted_content(repo, frozen, target, lot=lot)
         if stopped:
             return {"merged": False, "how": "reverted", "ref": None,
                     "detail": "%s is an ancestor of %s, but %s reverts its content"
                               % (frozen[:12], target, stopped["ref"][:12])}
         detail = "%s is an ancestor of %s" % (frozen[:12], target)
+        ref = frozen
         if train is not None:
+            ref = train["sha"]
             detail += " through the integration train %s" % train["sha"][:12]
-        return {"merged": True, "how": "ancestor", "ref": frozen,
+        return {"merged": True, "how": "ancestor", "ref": ref,
                 "detail": detail}
     base = _out(repo, "merge-base", frozen, head)
     if not base:
@@ -3418,7 +3423,11 @@ def _train_delivery(repo: str, frozen: str, target: str, *,
     head = _commit(repo, _target_ref(repo, target))
     if head is None:
         return None
-    out = _out(repo, "rev-list", "--first-parent", "--reverse",
+    # --ancestry-path : sur la chaîne première-parente, les commits qui
+    # contiennent déjà `frozen` sont ceux depuis son porteur (une fusion
+    # antérieure de la cible, sans lien avec ce gel, précède le porteur mais
+    # n'est pas un descendant du gel). Le plus ancien est donc le porteur.
+    out = _out(repo, "rev-list", "--first-parent", "--ancestry-path", "--reverse",
                "%s..%s" % (frozen, head))
     if not out:
         return None
@@ -3734,6 +3743,37 @@ def _published_branch_state(repo: str, branch: str, tip: str,
                            % (branch, str(value)[:12], str(tip)[:12]))
 
 
+def _content_proof(repo: str, sha: str, target: str, *,
+                   at_ts: float | None = None, absent=(),
+                   lot: int | None = None,
+                   frozen_id: int | None = None) -> dict | None:
+    """#1005/#11542 : preuve par ancêtre d'un gel dans la cible.
+
+    Rend `{"frozen", "target", "carrier"}` ou None pour un gel absent ou
+    refusé (#2784). `carrier` est le commit de fusion du train qui a porté le
+    gel dans la cible quand c'en est un (#11436), sinon None : la preuve
+    porte alors sur `frozen` lui-même (fusion `--no-ff` ou avance rapide)."""
+    frozen = full_commit_id(sha)
+    if not frozen:
+        return None
+    target = _target_ref(repo, target)
+    head = _commit(repo, target)
+    if head is None:
+        return None
+    if not _is_ancestor(repo, frozen, head):
+        return None
+    train = None
+    if frozen_id is not None:
+        train = _train_delivery(repo, frozen, target, lot=lot,
+                                frozen_id=frozen_id)
+    if at_ts and _target_branch(target) not in set(absent) \
+            and _was_ancestor_at(repo, frozen, target, at_ts) \
+            and train is None:
+        return None
+    return {"frozen": frozen, "target": target,
+            "carrier": train["sha"] if train else None}
+
+
 def _content_ancestor(repo: str, sha: str, target: str, *,
                       at_ts: float | None = None, absent=(),
                       lot: int | None = None,
@@ -3750,22 +3790,12 @@ def _content_ancestor(repo: str, sha: str, target: str, *,
     autre arbre. Et un gel déjà ancêtre de la cible **quand il a été posé**
     (`at_ts`) n'a aucun commit propre : ce n'est pas une livraison (#2784),
     sauf si la marque `absent` dit que la branche cible ne le portait pas au
-    gel (une avance rapide ultérieure est alors une vraie livraison)."""
-    frozen = full_commit_id(sha)
-    if not frozen:
-        return False
-    target = _target_ref(repo, target)
-    head = _commit(repo, target)
-    if head is None:
-        return False
-    if not _is_ancestor(repo, frozen, head):
-        return False
-    if at_ts and _target_branch(target) not in set(absent) \
-            and _was_ancestor_at(repo, frozen, target, at_ts) \
-            and _train_delivery(repo, frozen, target, lot=lot,
-                                frozen_id=frozen_id) is None:
-        return False
-    return True
+    gel (une avance rapide ultérieure est alors une vraie livraison).
+
+    #11542 : une fusion du train qui nomme ce gel (`frozen_id`) est une
+    livraison malgré sa date déterministe antérieure au gel (#11436)."""
+    return _content_proof(repo, sha, target, at_ts=at_ts, absent=absent,
+                          lot=lot, frozen_id=frozen_id) is not None
 
 
 def _content_carrier(repo: str, sha: str, target: str) -> tuple[dict | None, bool]:
@@ -4004,11 +4034,13 @@ def _sweep_target(repo: str, lot: int, row: dict, branch: str | None, target: st
     # déclarée), la preuve n'est qu'un résidu signalé : rien à qualifier.
     content = None
     reverted = None
-    if freeze_sha and cited is None and not held and not (found and found["merged"]) \
-            and _content_ancestor(
-                repo, freeze_sha, target, at_ts=(freeze or {}).get("at_ts"),
-                absent=freeze_absent((freeze or {}).get("note")),
-                lot=lot, frozen_id=(freeze or {}).get("id")):
+    proof = None
+    if freeze_sha and cited is None and not held and not (found and found["merged"]):
+        proof = _content_proof(
+            repo, freeze_sha, target, at_ts=(freeze or {}).get("at_ts"),
+            absent=freeze_absent((freeze or {}).get("note")),
+            lot=lot, frozen_id=(freeze or {}).get("id"))
+    if proof is not None:
         # #1825 : la tête gelée reste ancêtre de la cible quand sa fusion a
         # été annulée par un revert — le contenu n'y est plus, rien n'est livré
         reverted = reverted_content(repo, freeze_sha, target, lot=lot, branch=branch,
@@ -4038,12 +4070,22 @@ def _sweep_target(repo: str, lot: int, row: dict, branch: str | None, target: st
                               % (freeze_sha[:12], target, MAX_CARRIER_SCAN))
         held = partial[1] if partial else unreadable
         if reverted is None and not held:
-            content = {"merged": True, "how": "content-ancestor", "ref": freeze_sha,
+            carrier = proof.get("carrier")
+            ref = carrier or freeze_sha
+            detail = ("the last freeze %s is an ancestor of %s (content)"
+                      % (freeze_sha[:12], target))
+            note = ("the last freeze %s entered %s as an ancestor (content)"
+                    % (freeze_sha[:12], target))
+            if carrier:
+                detail = ("the last freeze %s is an ancestor of %s through the "
+                          "integration train %s (content)"
+                          % (freeze_sha[:12], target, carrier[:12]))
+                note = ("the last freeze %s entered %s through the integration "
+                        "train %s (content)"
+                        % (freeze_sha[:12], target, carrier[:12]))
+            content = {"merged": True, "how": "content-ancestor", "ref": ref,
                        "tip": None, "ahead": False, "kind": "content",
-                       "detail": "the last freeze %s is an ancestor of %s (content)"
-                                 % (freeze_sha[:12], target),
-                       "note": "the last freeze %s entered %s as an ancestor (content)"
-                               % (freeze_sha[:12], target)}
+                       "detail": detail, "note": note}
             if freeze.get("id") is not None:
                 content["frozen_id"] = int(freeze["id"])
     if held and cited is None and (partial or not proven):
