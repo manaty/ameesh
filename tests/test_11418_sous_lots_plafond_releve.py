@@ -88,6 +88,87 @@ class PlafondTest(_Plafond):
             self.capped(c, "claude1", max_build=5, queued=True)
 
 
+class UniteTest(_Plafond):
+    """Revues B de mty-amh-impl-11 et mty-amh-docs-01 (a8a26237f75a) : l'unité
+    est la relation du contrat (`same_feature_sql`), pas une clé à un niveau."""
+
+    def test_hierarchie_imbriquee_une_unite(self):
+        # P parent, B part_of P, S part_of B : same_feature(B, S) — une unité
+        self.chained("nexlink")
+        self.agent("claude1", team="nexlink")
+        parent = self.feature("P")
+        b, s, autre = self.lot("B"), self.lot("S"), self.lot("ailleurs")
+        self.part_of(b, parent)
+        self.part_of(s, b)
+        self.build(b, "claude1")
+        self.build(autre, "claude1")
+        self.assertEqual(storage.of(self.db).work.count_builds(
+            "claude1", chain_apps=["nexlink"]), 2)
+        self.assertIsNotNone(self.capped(s, "claude1"))
+        self.build(s, "claude1")
+        self.assertEqual(storage.of(self.db).work.count_builds(
+            "claude1", chain_apps=["nexlink"]), 2)
+        self.assertEqual(storage.of(self.db).work.count_builds("claude1"), 3)
+
+    def test_plusieurs_parents_un_parent_commun_suffit(self):
+        self.chained("nexlink")
+        self.agent("claude1", team="nexlink")
+        p1, p2 = self.feature("P1"), self.feature("P2")
+        a, c = self.lot("A"), self.lot("C")
+        # A est partie de P1 et P2, C de P2 seul : P2 commun (min(parent) = P1
+        # les séparait)
+        for parent in (p1, p2):
+            self.part_of(a, parent)
+        self.part_of(c, p2)
+        self.build(a, "claude1")
+        self.build(self.lot("ailleurs"), "claude1")
+        self.assertIsNotNone(self.capped(c, "claude1"))
+        with self.subTest("lot non démarré"):
+            d = self.lot("D")
+            self.part_of(d, p2)
+            self.db.execute("UPDATE work_items SET assignee = 'claude1' WHERE id = %s",
+                            (d["id"],))
+            e = self.lot("E")
+            self.part_of(e, p2)
+            self.assertIsNotNone(self.capped(e, "claude1", max_build=5, queued=True))
+
+    def test_sans_reglage_le_compte_reste_par_lot(self):
+        self.agent("claude1", team="nexlink")
+        a, b = self.lot("a"), self.lot("b")
+        self.subfeature(a, b)
+        self.build(a, "claude1")
+        self.build(b, "claude1")
+        self.assertEqual(storage.of(self.db).work.count_builds("claude1"), 2)
+        self.assertEqual(storage.of(self.db).work.count_builds(
+            "claude1", chain_apps=["ailleurs"]), 2)
+
+
+class PassePriseTest(_Plafond):
+    """Revue B de mty-amh-docs-01 : la passe de prise (`auto_take`) relit le
+    plafond avant `assign_capped` — elle compte les unités aussi."""
+
+    def scene(self):
+        """Deux sous-lots en `build` parqués (réveil futur : l'agent est au
+        repos, #5037) ; un lot d'ailleurs est libre."""
+        self.agent("claude1", team="nexlink")
+        a, b = self.lot("sous-lot a"), self.lot("sous-lot b")
+        self.subfeature(a, b)
+        self.build(a, "claude1")
+        self.build(b, "claude1")
+        self.db.execute("UPDATE work_items SET wake_at = now() + interval '1 hour'"
+                        " WHERE id = ANY(%s)", ([a["id"], b["id"]],))
+        return self.lot("autre lot", priority=1)
+
+    def test_deux_sous_lots_en_build_laissent_prendre(self):
+        self.chained("nexlink")
+        autre = self.scene()
+        self.assertEqual(self.taken(), [autre["id"]])
+
+    def test_sans_reglage_le_plafond_retient(self):
+        self.scene()
+        self.assertEqual(self.taken(), [])
+
+
 class ReleveTest(_Plafond):
     def scene(self):
         """A gelé (qa) → B (build) → C (intake), tous de claude1 ; claude1

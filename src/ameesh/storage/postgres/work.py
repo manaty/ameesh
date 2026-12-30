@@ -1828,9 +1828,8 @@ class WorkItems(interface.WorkItems):
         self.db.query(PENDING_LOCK, (assignee,))
         same = ""
         if chain is not None and item_id:
-            same = ("   AND " + feature_chain.feature_key_sql("work_items", chain)
-                    + " <> (SELECT " + feature_chain.feature_key_sql("pt", chain)
-                    + " FROM work_items pt WHERE pt.id = %s)")
+            same = ("   AND NOT EXISTS (SELECT 1 FROM work_items pt WHERE pt.id = %s AND "
+                    + feature_chain.same_unit_sql("work_items", "pt", chain) + ")")
         rows = self.db.query(
             ("SELECT id FROM work_items WHERE assignee = %%s AND started_at IS NULL"
              "   AND type <> 'follow-up'"
@@ -1897,12 +1896,19 @@ class WorkItems(interface.WorkItems):
                                         previous_reviewers, rows[0], actor)
         return rows[0]
 
-    def count_builds(self, assignee) -> int:
+    def count_builds(self, assignee, *, chain_apps=None) -> int:
         """§4 canon (owner 14/10/2026) : les lots en `build` de l'agent, tous
-        projets confondus."""
-        rows = self.db.query(
-            "SELECT count(*)::int AS n FROM work_items"
-            f" WHERE assignee = %s AND state = '{lifecycle.IN_PROGRESS}'", (str(assignee),))
+        projets confondus. #11418 : sous réglage (`chain_apps`), les unités —
+        les sous-lots d'une fonctionnalité comptent pour un."""
+        from ... import feature_chain
+        chain = feature_chain.of_apps(chain_apps)
+        if chain is None:
+            rows = self.db.query(
+                "SELECT count(*)::int AS n FROM work_items"
+                f" WHERE assignee = %s AND state = '{lifecycle.IN_PROGRESS}'", (str(assignee),))
+        else:
+            rows = self.db.query("SELECT " + feature_chain.build_units_sql("%s", chain)
+                                 + "::int AS n", (str(assignee),))
         return int(rows[0]["n"]) if rows else 0
 
     def assign_capped(self, item_id, assignee, *, current, note, actor,
@@ -1920,7 +1926,7 @@ class WorkItems(interface.WorkItems):
         et le plafond §4 sont vérifiés sous le même verrou.
 
         #11418 : sous réglage (`chain_apps`), les sous-lots d'une
-        fonctionnalité comptent pour UNE unité (`feature_chain.feature_key_sql`)
+        fonctionnalité comptent pour UNE unité (`feature_chain.same_unit_sql`)
         et un sous-lot d'une fonctionnalité déjà comptée n'en ajoute pas."""
         from ... import feature_chain
         chain = feature_chain.of_apps(chain_apps)
@@ -1933,14 +1939,12 @@ class WorkItems(interface.WorkItems):
                     (str(assignee),))
             else:
                 rows = tx.query(
-                    "SELECT count(DISTINCT " + feature_chain.feature_key_sql("w", chain)
-                    + ")::int AS n,"
-                    " coalesce(bool_or(" + feature_chain.feature_key_sql("w", chain)
-                    + " = (SELECT " + feature_chain.feature_key_sql("t", chain)
-                    + " FROM work_items t WHERE t.id = %s)), false) AS joined"
-                    " FROM work_items w"
-                    f" WHERE w.assignee = %s AND w.state = '{lifecycle.IN_PROGRESS}'",
-                    (int(item_id), str(assignee)))
+                    "SELECT " + feature_chain.build_units_sql("%s", chain) + "::int AS n,"
+                    " EXISTS (SELECT 1 FROM work_items w, work_items t"
+                    "  WHERE t.id = %s AND w.assignee = %s"
+                    f"   AND w.state = '{lifecycle.IN_PROGRESS}' AND "
+                    + feature_chain.same_unit_sql("w", "t", chain) + ") AS joined",
+                    (str(assignee), int(item_id), str(assignee)))
             if rows and int(rows[0]["n"]) >= int(max_build) and not rows[0]["joined"]:
                 return None
             return WorkItems(tx)._assign_locked(

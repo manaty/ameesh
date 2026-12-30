@@ -3977,9 +3977,11 @@ class WorkItems(Domain):
         `not_holder_identity`, `not_holder_host` ou `not_proved`."""
 
     @abc.abstractmethod
-    def count_builds(self, assignee: str) -> int:
+    def count_builds(self, assignee: str, *,
+                     chain_apps: list[str] | None = None) -> int:
         """§4 (owner 14/10/2026) : les lots en `build` de l'agent, tous projets
-        confondus."""
+        confondus. #11418 : `chain_apps` (réglage `chained_sublots`) compte les
+        unités — les sous-lots d'une fonctionnalité pour un."""
 
     @abc.abstractmethod
     def assign_capped(self, item_id: int, assignee: str, *, current: str | None,

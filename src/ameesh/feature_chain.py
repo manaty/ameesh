@@ -161,23 +161,42 @@ def returned_sql(alias: str) -> str:
             "                          AND (" + starts + ")), 0))")
 
 
-def feature_key_sql(alias: str, chain: "Chain | None") -> str:
-    """Expression SQL : l'unité du lot `alias` aux plafonds du §4 (#11418).
+def same_unit_sql(left: str, right: str, chain: "Chain | None") -> str:
+    """Prédicat SQL : `left` et `right` sont une même unité aux plafonds du §4
+    (#11418) — deux sous-lots d'une même fonctionnalité au sens du contrat de
+    l'enchaînement (`same_feature_sql`, celui d'`exempt_sql` et de la relève),
+    dans un projet au réglage. `false` sans réglage : chaque lot est son
+    unité, le compte d'avant.
 
-    Sous réglage, les sous-lots d'une fonctionnalité — parties (`part_of`)
-    d'un même parent, et ce parent lui-même — partagent la clé `f<parent>` ;
-    tout autre lot est sa propre unité, `l<id>`. Sans réglage : `l<id>`
-    partout, le compte d'avant."""
-    own = "('l' || " + alias + ".id::text)"
+    Revues B de mty-amh-impl-11 et mty-amh-docs-01 (a8a26237f75a) : une clé
+    `part_of` à un niveau divergeait du contrat (hiérarchie imbriquée,
+    plusieurs parents) ; la relation elle-même est lue."""
     if chain is None or not chain.apps:
-        return own
-    return ("(CASE WHEN lower(btrim(" + alias + ".app)) IN ("
-            + ", ".join(_literal(app) for app in chain.apps) + ")"
-            " THEN 'f' || coalesce((SELECT min(fk.other_id) FROM work_item_links fk"
-            "                       WHERE fk.kind = 'part_of'"
-            "                         AND fk.work_item_id = " + alias + ".id),"
-            "                      " + alias + ".id)::text"
-            " ELSE " + own + " END)")
+        return "false"
+    apps = ", ".join(_literal(app) for app in chain.apps)
+    return ("(lower(btrim(" + left + ".app)) IN (" + apps + ")"
+            " AND lower(btrim(" + right + ".app)) = lower(btrim(" + left + ".app))"
+            " AND " + same_feature_sql(left, right) + ")")
+
+
+def build_units_sql(assignee_param: str, chain: "Chain | None") -> str:
+    """Expression SQL : le nombre d'unités §4 des lots en `build` de l'agent
+    `assignee_param` (un paramètre `%s`, ou une expression). Sans réglage :
+    le nombre de lots. Sous réglage : un lot `build` ne compte pas quand un
+    lot `build` plus ancien de l'agent est de la même unité
+    (`same_unit_sql`) — une chaîne de sous-lots reliés compte pour un."""
+    from . import work_lifecycle as lifecycle
+
+    def mine(alias: str) -> str:
+        return ("btrim(" + alias + ".assignee) = btrim(" + assignee_param + ")"
+                " AND " + alias + ".state = '" + lifecycle.IN_PROGRESS + "'")
+    if chain is None or not chain.apps:
+        return "(SELECT count(*) FROM work_items ub WHERE " + mine("ub") + ")"
+    return ("(SELECT count(*) FROM work_items ub WHERE " + mine("ub") +
+            " AND NOT EXISTS (SELECT 1 FROM work_items uo"
+            "  WHERE btrim(uo.assignee) = btrim(ub.assignee)"
+            "   AND uo.state = '" + lifecycle.IN_PROGRESS + "'"
+            "   AND uo.id < ub.id AND " + same_unit_sql("uo", "ub", chain) + "))")
 
 
 def frozen_sql(alias: str) -> str:
