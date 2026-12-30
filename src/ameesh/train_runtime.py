@@ -17,7 +17,7 @@ from .train import (DispatchNotSent, MemberDeferred, SCHEMA, TrainError,
 class Runtime:
     def __init__(self, *, ledger, repository, ci, fires, admissions, target,
                  policy, notify, inventory=None, enrollment=None, migrations=None,
-                 prevalidation=None):
+                 settlement=None, prevalidation=None):
         target = merge_queue._remote_branch(target)
         if ledger.key != land.lock_key(repository.project, target) or fires.ledger is not ledger:
             raise TrainError("runtime adapters must share the exact target reservation")
@@ -36,6 +36,9 @@ class Runtime:
         self.target_branch, self.policy, self.notify = target, policy, notify
         self.inventory, self.enrollment = inventory, enrollment
         self.migrations = migrations
+        #: #11542 : livraison des membres sur la tête promue (port optionnel,
+        #: même contrat secondaire que `migrations` : jamais révocatoire).
+        self.settlement = settlement
         #: #2644 : la prévalidation de la composition, appelée avant toute
         #: publication ; None = pas d'accroche (banc, mode sans train).
         if prevalidation is not None and not callable(prevalidation):
@@ -469,6 +472,7 @@ class Runtime:
                            effect=lambda: self.repository.promote(
                                plan, key=self.ledger.key, epoch=epoch, owner=self.ledger.owner))
         self._migrations_landed(plan)
+        self._members_landed(plan)
 
     def reconcile(self, plan, fire, epoch):
         self._belongs(plan)
@@ -476,6 +480,7 @@ class Runtime:
         receipt = self.fires.reconcile(plan, fire["id"], epoch, target=self.target)
         if receipt is not None:
             self._migrations_landed(plan)
+            self._members_landed(plan)
         return receipt
 
     def _migrations_landed(self, plan):
@@ -488,6 +493,17 @@ class Runtime:
             errors = [str(exc)]
         if errors:
             self.notify("migration landing record incomplete: " + "; ".join(errors), plan)
+
+    def _members_landed(self, plan):
+        """#11542 : livrer chaque membre sur la tête promue ; jamais révocatoire."""
+        if self.settlement is None:
+            return
+        try:
+            errors = self.settlement.landed(plan, path=self.repository.clone.path)
+        except Exception as exc:  # noqa: BLE001 - the merge fact stays written
+            errors = [str(exc)]
+        if errors:
+            self.notify("train member landing record incomplete: " + "; ".join(errors), plan)
 
     def quarantine(self, rows, reason, epoch):
         self._held(epoch)

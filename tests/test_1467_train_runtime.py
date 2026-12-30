@@ -22,6 +22,7 @@ class MigrationReconcileTest(unittest.TestCase):
                 runtime.fires.reconcile.return_value = receipt
                 runtime.migrations = mock.Mock()
                 runtime.migrations.landed.return_value = []
+                runtime.settlement = None
                 runtime.notify = mock.Mock()
                 plan = dict(source="github.com/o/r", target="main",
                             migrations=[dict(work_item_id=1, reserved=525, landed=517)])
@@ -30,6 +31,32 @@ class MigrationReconcileTest(unittest.TestCase):
                     runtime.migrations.landed.assert_not_called()
                 else:
                     runtime.migrations.landed.assert_called_once_with(
+                        plan, path=runtime.repository.clone.path)
+
+
+class SettlementReconcileTest(unittest.TestCase):
+    def test_member_settlement_requires_a_confirmed_receipt(self):
+        for receipt in (None, {"state": "landed"}):
+            with self.subTest(receipt=receipt):
+                runtime = object.__new__(train_runtime.Runtime)
+                runtime.repository = mock.Mock(source="github.com/o/r")
+                runtime.target_branch = "main"
+                runtime.ledger = mock.Mock()
+                runtime.ledger.acquire.return_value = 7
+                runtime.fires = mock.Mock()
+                runtime.fires.reconcile.return_value = receipt
+                runtime.migrations = None
+                runtime.settlement = mock.Mock()
+                runtime.settlement.landed.return_value = []
+                runtime.notify = mock.Mock()
+                plan = dict(source="github.com/o/r", target="main", head="a" * 40,
+                            members=[dict(work_item_id=1, generation=1, target="main",
+                                          frozen_id=3, frozen_sha="b" * 40)])
+                self.assertIs(runtime.reconcile(plan, {"id": "fire"}, 7), receipt)
+                if receipt is None:
+                    runtime.settlement.landed.assert_not_called()
+                else:
+                    runtime.settlement.landed.assert_called_once_with(
                         plan, path=runtime.repository.clone.path)
 
 
@@ -189,6 +216,18 @@ class TrainRuntimeTest(PgTestCase):
         outcome = self.engine.step(3602)
         self.assertEqual(outcome["result"], "landed", outcome)
         self.assertIn("migration landing record incomplete: record unavailable",
+                      self.memory.notices)
+
+    def test_member_settlement_failure_never_revokes_the_merge(self):
+        settlement = mock.Mock()
+        settlement.landed.return_value = ["lot #1 not closed: db down"]
+        self.engine = self.engine_for(self.runtime_for(settlement=settlement))
+        plan, _ = self.ready()
+        outcome = self.engine.step(3602)
+        self.assertEqual(outcome["result"], "landed", outcome)
+        settlement.landed.assert_called_once_with(
+            plan, path=self.repository.clone.path)
+        self.assertIn("train member landing record incomplete: lot #1 not closed: db down",
                       self.memory.notices)
 
     def test_ci_rerun_after_engine_green_before_effect_retains_claim_without_push(self):

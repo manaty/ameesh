@@ -349,6 +349,34 @@ class TrainRunnerTest(PgTestCase):
         self.assertIsNone(passage.epoch)
         self.assertEqual(self.notices, [])
 
+    def test_train_landing_delivers_its_members_without_a_branch_sweep(self):
+        """#11542 : la fusion du train solde chaque membre sur la tête promue,
+        sans attendre le balayage des branches ni une PR."""
+        passage = self.passage()
+        result = passage.step(self.db, self.now)
+        self.assertEqual(result["result"], "ci", result)
+        plan = result["plan"]
+        self.assertEqual(passage.step(self.db, self.now + 1)["result"], "awaiting-fire")
+        runtime = passage.runtime(self.db)
+        with mock.patch.object(work, "corrector", return_value="pilot"):
+            runtime.fires.give(plan, actor="pilot")
+        with mock.patch.object(train_fire.Fires, "_still_pilot", return_value=True):
+            result = passage.step(self.db, self.now + 2)
+        self.assertEqual(result["result"], "landed", result)
+        lot = plan["members"][0]["work_item_id"]
+        item = work.get(self.db, lot)
+        self.assertIn(item["state"], work.MERGED_STATES, item)
+        merged = [mark for mark in work.milestones(self.db, lot)
+                  if mark["kind"] == "merged" and not mark.get("annulled")]
+        self.assertEqual([mark["sha"] for mark in merged], [plan["head"]])
+        notes = [event["note"] for event in work.events(self.db, lot)]
+        self.assertTrue(any("merge seen by the integration train of main" in note
+                            for note in notes), notes)
+        queue = next(row for row in self.ops.queue(None)
+                     if int(row["work_item_id"]) == lot)
+        self.assertEqual((queue["state"], queue["landing_sha"]),
+                         ("landed", plan["head"]))
+
     def test_packet_enrollment_keeps_its_generation_through_cutoff_and_fresh_passage(self):
         original = self.ops.queue(None)[0]
         item_id = original["work_item_id"]
