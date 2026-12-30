@@ -6175,7 +6175,17 @@ class Notifier:
                     briefs.setdefault("thread:%s" % name,
                                       alert_briefs._slo_breach(alert, desk=name,
                                                                by_name=by_name))
+            relauncher = None
             if kind == "slo_breach":
+                # #11490 (B impl-11) : le relanceur se choisit sur tous les
+                # gardiens du palier, déjà servis compris, et se garde d'une
+                # passe à l'autre : une remise partielle ou un gardien revenu
+                # plus tard le lit en `info`, sans devenir second relanceur.
+                relauncher = alert_briefs.slo_palier_relauncher(
+                    alert, set(briefs) | covered, by_name,
+                    kept=(entry or {}).get("relauncher"),
+                    avatar_names=(avatar,) if avatar else (),
+                    desk_names=route_names)
                 briefs = {n: t for n, t in briefs.items() if n not in covered}
             if kind == "vm_adapter_drift" and alert.get("sha") and briefs:
                 # #10257 : le courrier « Staging actif » du même commit porte
@@ -6296,6 +6306,7 @@ class Notifier:
             # #6642 (accepté par mesh-design, #207423) : ne pas l'ajouter pour
             # mesurer — `lot`, `step` et `level` sont dans le payload.
             delivered = []
+            woken_slo: list = []
             vehicle_passive: set = set()
             suppressed: set = set()
             # #7625 : un compte rendu de pause budget ne se répète pas tant que
@@ -6328,7 +6339,7 @@ class Notifier:
             quiet = alert_briefs.quiet_modes(
                 alert, briefs, by_name,
                 avatar_names=(avatar,) if avatar else (),
-                desk_names=route_names, now=now)
+                desk_names=route_names, now=now, relauncher=relauncher)
             for name, text in sorted(briefs.items()):
                 if not self._effects_open():
                     break
@@ -6387,6 +6398,9 @@ class Notifier:
                     # empêche sa relance doit survivre à une coupure.
                     if not self.dry_run:
                         self.delivery_dirty = True
+                    if kind == "slo_breach" and mode == "wake" \
+                            and not name.startswith("thread:"):
+                        woken_slo.append(name)
                     if (kind == "slo_breach" and mode != "wake"
                             and alert_briefs.slo_vehicle_wait(alert, name)):
                         vehicle_passive.add(name)
@@ -6430,6 +6444,14 @@ class Notifier:
                                  "vehicle_passive": sorted(
                                      (set((entry or {}).get("vehicle_passive") or ())
                                       - set(delivered)) | vehicle_passive)}
+                # #11490 : le relanceur du palier, relu aux passes suivantes ;
+                # sans relanceur nommé (un seul gardien servi), celui qui a été
+                # réveillé l'est de fait : un gardien revenu ensuite lit en
+                # `info` au lieu de relancer une seconde fois.
+                if not relauncher and len(woken_slo) == 1:
+                    relauncher = woken_slo[0]
+                if relauncher:
+                    sent[key]["relauncher"] = relauncher
             elif entry is None:
                 reset_rebriefed = None
                 if kind == "budget_pause_long":

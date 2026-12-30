@@ -96,3 +96,99 @@ class SloRelauncherTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --------------------------------------------------------------------------
+# B impl-11 (#60255) : remise partielle, gardien revenu à la passe suivante
+# --------------------------------------------------------------------------
+
+from unittest import mock as _mock  # noqa: E402
+
+from ameesh import notify  # noqa: E402
+
+from . import test_789_slo_alerts as _slo_bench  # noqa: E402
+from . import test_789_slo_alerts_notify as _notify_bench  # noqa: E402
+
+
+class SloRelauncherAcrossPassesTest(_slo_bench._Base):
+    """Le relanceur se garde d'une passe à l'autre : le gardien servi plus tard
+    lit en `info`, jamais un second réveil au même palier (P1, niveau 3 :
+    bureau et auditeur, le scénario de #11414/#11407). Banc de #789 t2, sans
+    en rejouer les cas."""
+
+    def setUp(self):
+        super().setUp()
+        self.desk = "%s/desktop-11490-%s.log" % (self.tmp, self._testMethodName)
+        self.logs: list = []
+        self.now = time.time()
+
+    notifier = _notify_bench.NotifyLivreTest.notifier
+    p1 = _notify_bench.NotifyLivreTest.p1
+
+    def lease(self, name, live):
+        self.db.execute(
+            "UPDATE agent_registry SET lease_expires_at = now() + %s * interval '1 hour'"
+            " WHERE name = %s", (1 if live else -1, name))
+
+    def deliver(self):
+        # un seul notificateur d'une passe à l'autre : son registre de remise
+        # est celui d'un exécuteur réel
+        if getattr(self, "_notifier", None) is None:
+            self._notifier = self.notifier(types=["long_turn"])
+        with _mock.patch.object(notify.avatars, "from_canons",
+                                return_value={"human:owner": "bureau"}):
+            self._notifier.run_pass(self.db, current=self.slo())
+
+    def mails(self):
+        return [(r["recipient"], r["payload"] or {}) for r in self.db.query(
+            "SELECT recipient, payload FROM agent_mailbox ORDER BY id")]
+
+    def woken(self):
+        return [name for name, payload in self.mails()
+                if name in ("bureau", "auditeur") and not payload.get("info")]
+
+    def test_une_passe_un_seul_reveil(self):
+        self.p1()
+        self.deliver()
+        self.assertEqual(self.woken(), ["bureau"])
+        info = dict(self.mails())["auditeur"]
+        self.assertEqual(info["relauncher"], "bureau")
+
+    def test_auditeur_revenu_lit_en_info(self):
+        self.p1()
+        self.lease("auditeur", False)
+        self.deliver()
+        self.assertEqual(self.woken(), ["bureau"])
+        self.lease("auditeur", True)
+        self.deliver()
+        self.assertEqual(self.woken(), ["bureau"])
+        self.assertEqual(dict(self.mails())["auditeur"].get("relauncher"), "bureau")
+
+    def test_bureau_revenu_apres_l_auditeur_lit_en_info(self):
+        # l'ordre §9 nommerait le bureau ; l'auditeur déjà réveillé le reste
+        self.p1()
+        self.lease("bureau", False)
+        self.deliver()
+        self.assertEqual(self.woken(), ["auditeur"])
+        self.lease("bureau", True)
+        self.deliver()
+        self.assertEqual(self.woken(), ["auditeur"])
+        self.assertEqual(dict(self.mails())["bureau"].get("relauncher"), "auditeur")
+
+
+class PalierRelauncherTest(unittest.TestCase):
+    def test_le_relanceur_retenu_reste_tant_qu_il_est_gardien(self):
+        alert = _alert(agent=None)
+        self.assertEqual(alert_briefs.slo_palier_relauncher(
+            alert, {"bureau", "auditeur"}, BY_NAME, kept="auditeur",
+            avatar_names=("bureau",)), "auditeur")
+        self.assertEqual(alert_briefs.slo_palier_relauncher(
+            alert, {"bureau", "auditeur"}, BY_NAME, kept="parti",
+            avatar_names=("bureau",)), "bureau")
+        self.assertIsNone(alert_briefs.slo_palier_relauncher(
+            alert, {"bureau"}, BY_NAME, avatar_names=("bureau",)))
+
+    def test_relanceur_fixe_vaut_pour_un_seul_gardien_a_servir(self):
+        modes = alert_briefs.quiet_modes(_alert(agent=None), {"auditeur": "b"}, BY_NAME,
+                                         relauncher="bureau")
+        self.assertEqual(modes["auditeur"]["payload"]["relauncher"], "bureau")

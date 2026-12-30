@@ -1550,7 +1550,8 @@ OPERATOR_GESTURE_TYPES = ("mail_undeliverable",)
 
 
 def quiet_modes(alert: dict, names, by_name: dict, *,
-                avatar_names=(), desk_names=(), now: float | None = None) -> dict:
+                avatar_names=(), desk_names=(), now: float | None = None,
+                relauncher: str | None = None) -> dict:
     """#7443 : par destinataire, le mode de son courrier et la raison du choix.
 
     Rend `{nom: {"payload": {...}, "reason": "..."}}`. Le mode se lit dans le
@@ -1593,7 +1594,11 @@ def quiet_modes(alert: dict, names, by_name: dict, *,
     (`staging_executor_stale`, que la passe ou le tick suivant rafraîchit) et
     les candidats prêts laissés dehors par un créneau
     (`packet_ready_waiting`, que le créneau suivant reprend). Une urgence ou
-    une criticité garde son réveil."""
+    une criticité garde son réveil.
+
+    #11490 : `relauncher` est le relanceur du palier fixé par l'appelant sur
+    tous les gardiens du palier (`slo_palier_relauncher`), déjà servis
+    compris ; sans lui, il se choisit parmi `names`."""
     # Les textes routés portent aussi une escalade de secours (#3036).
     escalated = {name for name, body in names.items()
                  if "Escalated from level " in body} if isinstance(names, dict) else set()
@@ -1626,7 +1631,7 @@ def quiet_modes(alert: dict, names, by_name: dict, *,
         # relanceur ; les autres le lisent en `info` (#11414, #11407 relancés
         # dans la même minute par le bureau et l'auditeur).
         return (slo_relaunch_modes(alert, names, by_name, avatar_names=avatar_names,
-                                   desk_names=desk_names)
+                                   desk_names=desk_names, relauncher=relauncher)
                 if kind == "slo_breach" else {})
     if kind in DESK_COPY_INFO_TYPES and not alert.get("critical"):
         desks = set(_desk_names(alert, by_name, avatar_names, desk_names))
@@ -1710,7 +1715,7 @@ def quiet_modes(alert: dict, names, by_name: dict, *,
     if kind != "slo_breach":
         return {}
     return slo_relaunch_modes(alert, names, by_name, avatar_names=avatar_names,
-                              desk_names=desk_names)
+                              desk_names=desk_names, relauncher=relauncher)
 
 
 def slo_relauncher(alert: dict, names, by_name: dict, *,
@@ -1758,17 +1763,37 @@ def slo_relaunch_due(alert: dict) -> float | None:
     return round(since + (level_ + 1) * target, 3)
 
 
+def slo_palier_relauncher(alert: dict, names, by_name: dict, *, kept=None,
+                          avatar_names=(), desk_names=()) -> str | None:
+    """#11490 : le relanceur d'un palier, sur tous ses gardiens (déjà servis
+    compris). Celui déjà retenu à une passe précédente (`kept`) le reste tant
+    qu'il est gardien du palier ; un seul gardien : aucun relanceur à nommer."""
+    names = sorted({name for name in names if not str(name).startswith("thread:")})
+    if len(names) < 2:
+        return None
+    if kept and kept in names:
+        return kept
+    return slo_relauncher(alert, names, by_name, avatar_names=avatar_names,
+                          desk_names=desk_names)
+
+
 def slo_relaunch_modes(alert: dict, names, by_name: dict, *,
-                       avatar_names=(), desk_names=()) -> dict:
+                       avatar_names=(), desk_names=(),
+                       relauncher: str | None = None) -> dict:
     """#11490 : une alerte SLO à plusieurs gardiens ne réveille que son
     relanceur (`slo_relauncher`) ; les autres la reçoivent en `info`, sans
     l'urgence, avec le nom du relanceur et l'échéance : ils ne relancent que
-    si rien n'a bougé à cette échéance (`with_relauncher`)."""
+    si rien n'a bougé à cette échéance (`with_relauncher`). Un relanceur fixé
+    par l'appelant (`relauncher`, déjà servi peut-être) vaut même quand il ne
+    reste qu'un gardien à servir à cette passe."""
     names = [name for name in names if not name.startswith("thread:")]
-    if len(names) < 2:
+    if relauncher:
+        woken = relauncher
+    elif len(names) < 2:
         return {}
-    woken = slo_relauncher(alert, names, by_name, avatar_names=avatar_names,
-                           desk_names=desk_names)
+    else:
+        woken = slo_relauncher(alert, names, by_name, avatar_names=avatar_names,
+                               desk_names=desk_names)
     if woken is None:
         return {}
     payload = {"info": True, "urgent": False, "relauncher": woken}
@@ -1776,7 +1801,7 @@ def slo_relaunch_modes(alert: dict, names, by_name: dict, *,
     if due is not None:
         payload["relaunch_due_ts"] = due
     return {name: {"payload": dict(payload),
-                   "reason": "info: %s relaunches this SLO" % woken}
+                   "reason": "%s relaunches this SLO" % woken}
             for name in names if name != woken}
 
 

@@ -87,7 +87,7 @@ class SloNoActionTest(unittest.TestCase):
         # #11490 : le gardien non relanceur lit en `info`, le relanceur nommé.
         self.assertEqual(modes["pilot"], {
             "payload": {"info": True, "urgent": False, "relauncher": "dev1"},
-            "reason": "info: dev1 relaunches this SLO"})
+            "reason": "dev1 relaunches this SLO"})
 
 
 class CiVerdictPilotTest(unittest.TestCase):
