@@ -2219,9 +2219,26 @@ def work_rows(db, *, state: str | None = None, assignee: str | None = None,
     return db_mod.batched(db, lire)
 
 
+#: #11496 : la fenêtre du journal de `work show` par défaut (les plus récents).
+WORK_SHOW_EVENTS = 100
+
+
+def _show_events_limit(args) -> int | None:
+    """#11496 : la fenêtre du journal demandée à `work show` (`None` = tout)."""
+    if getattr(args, "all", False):
+        return None
+    n = getattr(args, "events", None)
+    return WORK_SHOW_EVENTS if n is None else max(0, int(n))
+
+
 def work_detail(cfg: Config, db, lot_id: int, repo: str | None = None,
-                target: str | None = None) -> dict | None:
-    """The object of `ameesh work show --json` (also `GET /api/v1/lots/{id}`)."""
+                target: str | None = None,
+                events_limit: int | None = WORK_SHOW_EVENTS) -> dict | None:
+    """The object of `ameesh work show --json` (also `GET /api/v1/lots/{id}`).
+
+    #11496 : `events_limit` borne le journal (les plus récents d'abord) ;
+    `None` le rend en entier. `events_truncated` dit explicitement si des
+    événements plus anciens ont été laissés hors de la fenêtre."""
     from . import canon as canon_mod, incident_references, merge_queue, plan, stagnation
     intervals = incident_references.load(cfg)
 
@@ -2231,8 +2248,16 @@ def work_detail(cfg: Config, db, lot_id: int, repo: str | None = None,
             return None
         # #4349 : le nom générique du cycle de vie, à côté de l'état v1.
         item["lifecycle"] = work_lifecycle.lifecycle_name(item["state"])
+        # #11496 : une ligne de plus que la fenêtre dit si le journal est tronqué
+        raw = work.events(db, lot_id,
+                          None if events_limit is None else int(events_limit) + 1)
+        truncated = events_limit is not None and len(raw) > int(events_limit)
+        if truncated:
+            raw = raw[:int(events_limit)]
         item["events"] = incident_references.attached_lot_events(
-            lot_id, work.events(db, lot_id), intervals)
+            lot_id, raw, intervals)
+        item["events_limit"] = events_limit
+        item["events_truncated"] = truncated
         item["milestones"] = work.milestones(db, lot_id)
         # #10177 : l'acteur du dernier jalon `closed`, à côté de
         # `close_reason` — une fermeture mécanique et une décision se
@@ -3161,7 +3186,8 @@ def _cmd_work(cfg: Config, args: argparse.Namespace) -> int:
             from . import estimates, lot_measures, packet_link, resolutions
             item = work_detail(cfg, db, args.id,
                                repo=getattr(args, "git_dir", None),
-                               target=getattr(args, "freeze_target", None))
+                               target=getattr(args, "freeze_target", None),
+                               events_limit=_show_events_limit(args))
             if item is None:
                 print(USAGE_HINT % ("%s %s not found" % (v.noun, args.id)),
                       file=sys.stderr)
@@ -3426,6 +3452,9 @@ def _cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                 print("  %s  %-14s %-12s %s" % (
                     _fmt_moment(event.get("created_ts")), event["state"],
                     (event.get("actor") or "—")[:12], event["note"]))
+            if item.get("events_truncated"):
+                print("  … older events not shown (the %d most recent): "
+                      "--all for the whole journal (#11496)" % item["events_limit"])
             return 0
         if args.work_command == "migration":
             from . import migration_reservations
@@ -5340,6 +5369,14 @@ def build_parser(vocabulary=None, only: str | None = None) -> argparse.ArgumentP
                               "projects (repeat it; `-` reads one key per line on stdin; "
                               "at most %d keys)" % work.MAX_UNIQUE_REFS)
     pw_show.add_argument("--json", action="store_true")
+    pw_show_events = pw_show.add_mutually_exclusive_group()
+    pw_show_events.add_argument("--all", action="store_true",
+                                help="#11496: the whole journal, not only the %d most "
+                                     "recent events" % WORK_SHOW_EVENTS)
+    pw_show_events.add_argument("--events", type=int, default=None, metavar="N",
+                                help="#11496: the N most recent events (default %d); "
+                                     "`events_truncated` says whether older ones remain"
+                                     % WORK_SHOW_EVENTS)
     pw_show.add_argument("--git-dir", default=None, metavar="D",
                          help="#1905: local repository used to carry a verdict across a "
                               "mechanically constant rebase")

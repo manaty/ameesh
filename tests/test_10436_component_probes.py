@@ -233,18 +233,24 @@ class ReleaseTagTest(unittest.TestCase):
         self.repo = GitRepo()
         self.addCleanup(self.repo.close)
 
-    def test_first_release_tag_carrying_the_content_wins(self):
+    def test_last_release_tag_carrying_the_content_wins(self):
+        # #11486 : contenu inchangé sur trois tags → le dernier le nomme.
         first, second = helper_text(), helper_text().replace("test", "autre")
         self.repo.commit("deploy/helper.py", first, "v1.0.0")
+        self.repo.commit("deploy/other.py", "x\n", "v1.0.1")
+        self.repo.commit("deploy/other.py", "y\n", "v1.0.2")
         self.repo.commit("deploy/helper.py", second, "v1.1.0")
-        # Le contenu initial revient dans une release ultérieure : c'est
-        # toujours la première qui le porte qui nomme l'empreinte.
-        self.repo.commit("deploy/helper.py", first, "v2.0.0")
         found = cp.release_fingerprints(self.repo.path, "deploy/helper.py")
-        self.assertEqual("v1.0.0", found[hashlib.sha256(
+        self.assertEqual("v1.0.2", found[hashlib.sha256(
             first.encode()).hexdigest()])
         self.assertEqual("v1.1.0", found[hashlib.sha256(
             second.encode()).hexdigest()])
+        # Le contenu initial revient dans une release ultérieure : c'est
+        # la plus récente qui le porte qui nomme l'empreinte.
+        self.repo.commit("deploy/helper.py", first, "v2.0.0")
+        found = cp.release_fingerprints(self.repo.path, "deploy/helper.py")
+        self.assertEqual("v2.0.0", found[hashlib.sha256(
+            first.encode()).hexdigest()])
 
     def test_annotated_tags_are_peeled(self):
         content = helper_text()

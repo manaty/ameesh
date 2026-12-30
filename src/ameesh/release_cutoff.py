@@ -5691,6 +5691,11 @@ def finish(cfg, db, project: ProjectRelease, report: dict, state: dict,
             body += "\n\nRapport JSON: %s" % path
             send_report(cfg, db, project, body, report, urgent=False, info=True)
         return report
+    # #11487 : la coupure de ce créneau a déjà été annoncée (« staging en
+    # cours ») ; l'avis final n'en est que la répétition (le courrier « Staging
+    # actif » du même commit porte les hôtes et le geste de rattrapage, #10017).
+    announced = bool(state_slot.get("staging_queued_request")) \
+        and state_slot.get("staging_queued_cutoff") == at
     state_slot["last_cutoff"] = at
     state_slot["last_label"] = label
     state_slot["last_result"] = result
@@ -5722,5 +5727,12 @@ def finish(cfg, db, project: ProjectRelease, report: dict, state: dict,
             path, (staging or {}).get("log", "—"))
         # #10453: a release tagged and active in staging asks no gesture.
         urgent = not report["staging_ok"] or result == "refused-red"
-        send_report(cfg, db, project, body, report, urgent=urgent, info=not urgent)
+        if announced and not urgent:
+            # #11487 : un seul avis par version ; seul un échec se redit.
+            print("release: %s already announced at its cutoff, final notice "
+                  "not mailed (report %s)" % (report.get("version", "?"), path),
+                  file=sys.stderr)
+        else:
+            send_report(cfg, db, project, body, report, urgent=urgent,
+                        info=not urgent)
     return report

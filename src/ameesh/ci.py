@@ -5764,6 +5764,40 @@ def cancel_plan(db, cfg, item_id: int, *, api, all_runs: bool = False,
                     % reference[:12])}
 
 
+def _jobs_tally(jobs) -> dict:
+    """#11477 : ce qu'une annulation jette, compté sur les jobs du run.
+
+    `green` : jobs terminés verts (parts déjà payées, rejouées par la
+    recomposition) ; `red` : terminés non verts ni sautés ; `flight` : jobs
+    encore en file ou en cours, dont le verdict est perdu."""
+    tally = {"green": 0, "red": 0, "flight": 0}
+    for job in jobs or ():
+        if str(job.get("status") or "") != "completed":
+            tally["flight"] += 1
+        elif job.get("conclusion") == "success":
+            tally["green"] += 1
+        elif job.get("conclusion") not in ("skipped", "neutral"):
+            tally["red"] += 1
+    return tally
+
+
+def _jobs_discarded(api, repo: str, run_id) -> str:
+    """#11477 : la mesure jointe à la trace `ci-cancel`, jamais fatale.
+
+    Une lecture impossible ou tronquée (plus de 100 jobs) le dit au lieu
+    d'un compte faux."""
+    try:
+        data = api("repos/%s/actions/runs/%s/jobs?per_page=100" % (repo, run_id)) or {}
+    except Exception:  # noqa: BLE001 - la mesure ne retient pas l'annulation
+        return "jobs unread"
+    jobs = data.get("jobs") or ()
+    if int(data.get("total_count") or 0) > len(jobs):
+        return "jobs truncated (%s)" % data.get("total_count")
+    tally = _jobs_tally(jobs)
+    return "discarded: %d green job(s), %d red, %d in flight" % (
+        tally["green"], tally["red"], tally["flight"])
+
+
 def _cancel_runs(gh, repo: str, runs: list[dict], *, say=print, on_cancel=None) -> int:
     """Annule les runs (POST …/cancel) ; rend le nombre d'échecs, jamais fatal."""
     failed = 0
@@ -6526,9 +6560,14 @@ def cmd_ci_cancel(cfg, args) -> int:
         for row in report["runs"]:
             print("  would cancel run %s (%s)" % (row["id"], row["url"] or ""))
         return 0
+    #: #11477 : les jobs sont lus avant l'annulation (après, tout ce qui
+    #: tournait se lit « cancelled ») ; la trace dit les parts vertes jetées.
+    discarded = {row["id"]: _jobs_discarded(api, report["repo"], row["id"])
+                 for row in report["runs"]}
+
     def record_cancel(row):
-        work.note(db, args.id, "ci-cancel: run %s — %s (%s)" %
-                  (row["id"], report["why"], report["repo"]))
+        work.note(db, args.id, "ci-cancel: run %s — %s (%s); %s" %
+                  (row["id"], report["why"], report["repo"], discarded[row["id"]]))
 
     failed = _cancel_runs(gh, report["repo"], report["runs"], on_cancel=record_cancel)
     return 1 if failed else 0
