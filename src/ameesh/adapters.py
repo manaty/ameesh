@@ -137,6 +137,24 @@ SUMMARY_MAX_CHARS = 16_000
 END_OF_TURN_MARK = "== end of turn"
 SUMMARY_CUT_NOTE = ("\n\n[Summary cut by the runner: %d characters kept out of %d "
                     "(limit %d); the rest is lost.]")
+#: #11507 : borne du brief de rotation, en jetons estimés, au premier tour de
+#: la session neuve — « repart presque pleine après rotation » : un résumé
+#: d'agent pouvait peser jusqu'au plafond d'octets sans borne en jetons.
+ROTATION_BRIEF_MAX_TOKENS = 8_000
+#: #11507 : estimateur prudent du brief : un jeton pour trois octets UTF-8,
+#: comme le repli de facturation de `relay.settle`.
+ROTATION_BRIEF_BYTES_PER_TOKEN = 3
+
+
+def estimate_tokens(text: str) -> int:
+    """Jetons estimés d'un texte : un jeton pour trois octets UTF-8.
+
+    Estimateur conservateur de la même convention que `relay.settle` : il ne
+    sous-estime pas un texte dense en caractères multi-octets. La borne du
+    brief de rotation s'applique à cette mesure, publiée au premier tour de
+    la session neuve (`decision.rotation.brief_tokens`)."""
+    raw = (text or "").encode("utf-8")
+    return (len(raw) + ROTATION_BRIEF_BYTES_PER_TOKEN - 1) // ROTATION_BRIEF_BYTES_PER_TOKEN
 
 
 def bound_summary(text: str, limit: int = SUMMARY_MAX_CHARS) -> str:

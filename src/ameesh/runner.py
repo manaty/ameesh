@@ -1241,6 +1241,9 @@ class AgentWorker(threading.Thread):
         #: version sont ajoutées à la publication. None : rien à publier.
         self._turn_adapter_request: dict | None = None
         self._last_rotation_observation: dict | None = None
+        #: #11507 : jetons estimés du brief de rotation mesuré au premier tour
+        #: de la session neuve (None tant qu'aucun brief n'en a ouvert une)
+        self._rotation_brief_tokens: int | None = None
         #: CTX-04b (#4971) : `C_last`/`O_last` du dernier tour mesuré, pour la
         #: projection de fenêtre ; None après une compaction (la prochaine
         #: mesure tranche, §4.2)
@@ -10511,15 +10514,52 @@ class AgentWorker(threading.Thread):
 
         #538 : les règles de travail du canon de l'agent sont relues MAINTENANT,
         quel que soit l'auteur du résumé : un brief préparé à l'avance (origine
-        `ameesh`) ne fige pas des règles périmées (verdict codex #510 r2, P2)."""
+        `ameesh`) ne fige pas des règles périmées (verdict codex #510 r2, P2).
+
+        #11507 : le brief ENTIER — cadre, règles et résumé — tient dans
+        `adapters.ROTATION_BRIEF_MAX_TOKENS` (jetons estimés). Les règles
+        gardent leur place d'abord ; le résumé est coupé par la queue au-delà,
+        jamais le cadre."""
         if not self.resume_summary:
             return ""
         from . import reprise
+        plafond = (adapters.ROTATION_BRIEF_MAX_TOKENS
+                   * adapters.ROTATION_BRIEF_BYTES_PER_TOKEN)
+        cadre = len(adapters.resume_prompt(
+            "", origin=self.resume_origin).encode("utf-8"))
         resume = reprise.with_process_rules(
             self.cfg, self._with_election_brief(self.resume_summary), agent=self.name,
             canon_id=self._canon_id(),
-            host=(self.agent or {}).get("host") or self.cfg.host)
-        return adapters.resume_prompt(resume, origin=self.resume_origin)
+            host=(self.agent or {}).get("host") or self.cfg.host,
+            limit=min(reprise.BRIEF_MAX_BYTES, max(0, plafond - cadre)))
+        out = adapters.resume_prompt(resume, origin=self.resume_origin)
+        for _ in range(16):
+            depasse = len(out.encode("utf-8")) - plafond
+            if depasse <= 0 or not resume:
+                break
+            # l'échappement des balises dans le résumé peut ajouter des octets
+            # après la borne du bloc : on recoupe la queue du corps (le résumé).
+            resume = reprise.clip_brief(
+                resume, max(0, len(resume.encode("utf-8")) - depasse - 2))
+            out = adapters.resume_prompt(resume, origin=self.resume_origin)
+        return out
+
+    def _note_rotation_brief(self, ouverture: str) -> None:
+        """#11507 : mesure en jetons du brief de rotation, au premier tour de la
+        session neuve qui l'a reçu.
+
+        La mesure est publiée dans `turn.context.decision.rotation.brief_tokens`
+        (le tour qui suit la rotation), et journalisée."""
+        if not ouverture or not self.resume_summary:
+            return
+        jetons = adapters.estimate_tokens(ouverture)
+        self._rotation_brief_tokens = jetons
+        obs = self._last_rotation_observation
+        if isinstance(obs, dict):
+            obs["brief_tokens"] = jetons
+        log_async("[%s] rotation brief: %d tokens (max %d, origin %s)"
+                  % (self.name, jetons, adapters.ROTATION_BRIEF_MAX_TOKENS,
+                     self.resume_origin))
 
     def _ouverture(self) -> str:
         """Ce qui ouvre la consigne du prochain tour : le résumé de rotation
@@ -12517,6 +12557,8 @@ class AgentWorker(threading.Thread):
         # les deux, règles bornées comprises.
         with self._preparing("session opening and canon"):
             resume = self._ouverture()
+        if not session:
+            self._note_rotation_brief(resume)
         effort = "" if emprunte else (self._state_read("effort")
                                       or self.agent.get("effort") or "")
         # Tier (L26) : passé par le descripteur du harnais (Codex :
