@@ -511,7 +511,7 @@ class Passage:
         body = ("Train %s (%s) en pause : plan %s, lots %s.\n"
                 "Runs : %s\n"
                 "Diagnostiquer le rouge puis ajouter sur un lot du plan une note commençant par la liste complète des fautifs : "
-                "train-faults: %s lots=[<lot>,<lot>]; <motif>. "
+                "train-faults: %s lots=[<lot>,<lot>]; <motif> (ou lots=[] si aucun lot n'est fautif : la pause se lève et le paquet recompose). "
                 "Retirer ou remettre en file tous les fautifs pour permettre la recomposition."
                 % (self.project.name, self.project.target, plan_id,
                    ", ".join("#" + lot for lot in lots) or "aucun",

@@ -136,6 +136,28 @@ class TrainAdmissionsTest(PgTestCase):
         self.assertEqual(self.admissions.plan_faults(dict(plan, id="b" * 64)), set())
         self.assertEqual(self.admissions.plan_faults({"id": plan_id}), set())
 
+    def test_11541_empty_fault_list_is_a_complete_declaration_with_reason(self):
+        """La note `lots=[]; motif` est valide et rend son motif au moteur."""
+        other = self.enqueue()
+        entry_id, other_id = self.entry["work_item_id"], other["work_item_id"]
+        plan_id = "25d1a5fb" + "a" * 56
+        plan = {"id": plan_id, "members": [self.entry, other]}
+        self.ops.note(other_id, "validated",
+                      "train-faults: %s lots=[]; instable : rouge sans lien"
+                      % plan_id[:8], "orchestrator")
+        declaration = self.admissions.plan_fault_declaration(plan)
+        self.assertEqual(declaration["lots"], set())
+        self.assertEqual(declaration["reason"], "instable : rouge sans lien")
+        self.assertEqual(declaration["plan"], plan_id)
+        self.assertEqual(self.admissions.plan_faults(plan), set())
+        # Une déclaration non vide plus récente remplace la liste vide.
+        self.ops.note(entry_id, "validated",
+                      "train-faults: %s lots=[%d]; fautif" % (plan_id[:8], entry_id),
+                      "orchestrator")
+        declaration = self.admissions.plan_fault_declaration(plan)
+        self.assertEqual(declaration["lots"], {entry_id})
+        self.assertEqual(declaration["reason"], "fautif")
+
     def test_same_sha_requeue_invalidates_previous_admission(self):
         self.ops.queue_add(self.entry["work_item_id"], target="main", frozen_sha=HEAD,
                            note="new generation", actor="fixture", source=self.admissions.source)
