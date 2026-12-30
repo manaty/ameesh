@@ -79,8 +79,9 @@ BRIEFED_TYPES = ("host_disk_soon_full", "host_unsampled", "staging_interrupted",
                  # #8459 : `sortir` a échoué, la liste synchrone du hub est
                  # peut-être vide ; l'adaptateur rejoue à chaque tick
                  "host_release_standby_exit_failed",
-                 # #6014 : un train en pause depuis plus d'un jour ne
-                 # redémarre pas seul ; le pilote du projet doit trancher
+                 # #6014/#11541 : un train en pause au-delà de la cadence
+                 # déclarée du projet ne redémarre pas seul ; le pilote du
+                 # projet doit trancher
                  "train_paused",
                  # #7889 : un train figé hors phase terminale depuis plus
                  # d'un jour tient la réservation ; le pilote du projet

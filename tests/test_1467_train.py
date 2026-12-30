@@ -39,6 +39,8 @@ class MemoryPorts:
         self.edges = []
         #: #8096: ensemble complet des fautifs déclaré pour le plan paused.
         self.faults = set()
+        #: #11541: déclaration complète détaillée (liste vide et motif).
+        self.fault_declaration = None
 
     def acquire(self, epoch):
         if epoch is not None:
@@ -72,6 +74,13 @@ class MemoryPorts:
 
     def plan_faults(self, plan):
         return set(self.faults)
+
+    def plan_fault_declaration(self, plan):
+        if self.fault_declaration is not None:
+            return copy.deepcopy(self.fault_declaration)
+        if self.faults:
+            return {"lots": set(self.faults), "reason": ""}
+        return None
 
     def target(self):
         return self.base

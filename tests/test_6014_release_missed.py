@@ -240,21 +240,23 @@ class TrainPausedAlertTest(unittest.TestCase):
         def query(self, *args, **kwargs):
             return self.rows
 
-    def test_paused_for_less_than_a_day_is_not_alerted(self):
+    def test_paused_for_less_than_the_alert_threshold_is_not_alerted(self):
         db = self.Db([{"target_key": "nexlink:develop", "revision": 133,
                        "document": {"phase": "paused", "started_ts": 1000.0,
                                     "failures": 1}}])
-        self.assertEqual(exploitation._train_paused(db, 1000.0 + 23 * 3600), [])
+        # #11541 : sans cadence lisible, le seuil est le repli horaire.
+        self.assertEqual(exploitation._train_paused(db, 1000.0 + 59 * 60), [])
 
-    def test_paused_for_more_than_a_day_raises_one_alert(self):
+    def test_paused_for_more_than_the_alert_threshold_raises_one_alert(self):
         db = self.Db([{"target_key": "nexlink:develop", "revision": 133,
                        "document": {"phase": "paused", "started_ts": 1000.0,
                                     "failures": 1}}])
-        alerts = exploitation._train_paused(db, 1000.0 + 25 * 3600)
+        alerts = exploitation._train_paused(db, 1000.0 + 61 * 60)
         self.assertEqual(len(alerts), 1)
         alert = alerts[0]
         self.assertEqual(alert["type"], "train_paused")
         self.assertEqual(alert["project"], "nexlink")
+        self.assertEqual(alert["threshold"], 1)
         self.assertIn("still paused", alert["detail"])
         self.assertIn("train_paused", alert_briefs.BRIEFED_TYPES)
         self.assertIn("release_project_undeclared", alert_briefs.BRIEFED_TYPES)

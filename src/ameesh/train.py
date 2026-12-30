@@ -704,8 +704,17 @@ class Engine:
                 # être promu et n'a plus de raison d'attendre un abandon
                 # manuel du pilote. Le service l'invalide sous son bail, avec
                 # la trace du membre, et la passe suivante recompose sans lui.
+                # #11541 : une déclaration complète à liste vide `lots=[]`
+                # (aucun lot fautif) lève la pause, journalise son motif et
+                # recompose aussitôt les membres courants.
                 # Sans lecture complète des membres, on reste en pause.
-                left = self._paused_members_left(state)
+                try:
+                    declaration = self._paused_fault_declaration(state.get("plan"))
+                except (TrainError, KeyError, TypeError, ValueError):
+                    return {"result": "paused"}
+                if declaration is not None and not declaration["lots"]:
+                    return self._paused_no_fault(state, declaration, now)
+                left = self._paused_members_left(state, declaration=declaration)
                 if left is not None:
                     return self._paused_invalidated(state, left, now)
                 return {"result": "paused"}
@@ -1424,7 +1433,33 @@ class Engine:
                 named.add(lot)
         return named
 
-    def _paused_members_left(self, state):
+    def _paused_fault_declaration(self, plan):
+        """#11541 : dernière déclaration complète de fautifs du plan paused.
+
+        Rend `{lots, reason, ...}` (liste vide comprise : aucun lot fautif),
+        ou None sans déclaration valide. Les erreurs de lecture remontent :
+        l'appelant garde la pause (fail-closed). Un port sans la lecture
+        détaillée garde l'ancien `plan_faults` (ensemble non vide seulement).
+        """
+        reader = getattr(self.ports, "plan_fault_declaration", None)
+        if callable(reader):
+            declaration = reader(plan)
+            if declaration is None:
+                return None
+            if not isinstance(declaration, dict):
+                raise TrainError("invalid fault declaration document")
+            lots = declaration.get("lots")
+            if not isinstance(lots, (list, tuple, set, frozenset)):
+                raise TrainError("invalid fault declaration lots")
+            return dict(declaration, lots={int(lot) for lot in lots},
+                        reason=str(declaration.get("reason") or ""))
+        faults = getattr(self.ports, "plan_faults", None)
+        if not callable(faults):
+            return None
+        lots = {int(lot) for lot in faults(plan)}
+        return {"lots": lots, "reason": ""} if lots else None
+
+    def _paused_members_left(self, state, declaration=None):
         """#8096 : lots dont le départ prouve que le plan paused est mort.
 
         Un plan en pause après un rouge ne sera jamais promu tel quel. Le
@@ -1435,6 +1470,8 @@ class Engine:
           (`plan_faults`) ont quitté : un retrait partiel, un marqueur posé lot
           par lot, ou le retrait d'un innocent alors qu'un fautif reste, ne
           prouve rien et garde la pause.
+        #11541 : la déclaration à liste vide est traitée avant (`_paused_no_fault`)
+        et ne passe pas ici.
         Le retour est la liste des lots partis, ou None sans preuve suffisante
         (ou lecture incomplète : port sans `entries`, document ou erreur),
         fail-closed.
@@ -1470,9 +1507,8 @@ class Engine:
             return left
         try:
             named = self._paused_named_culprits(state, plan)
-            faults = getattr(self.ports, "plan_faults", None)
-            if callable(faults):
-                named |= set(faults(plan))
+            if declaration is not None:
+                named |= set(declaration["lots"])
             member_ids = {int(row["work_item_id"]) for row in members}
         except (TrainError, KeyError, TypeError, ValueError):
             return None
@@ -1496,6 +1532,36 @@ class Engine:
         state["error"] = why
         state["invalidated"] = dict(at_ts=now, previous_phase="paused", reason=why,
                                     members=list(left), plan=plan.get("id"))
+        state["recompose"] = dict(at_ts=now, previous_phase="paused", plan=plan.get("id"),
+                                  reason=why)
+        state["phase"] = "invalidated"
+        state = self._save(state)
+        self.ports.notify(why, state)
+        return {"result": "invalidated", "error": why, "plan": state["plan"],
+                "invalidated": state["invalidated"]}
+
+    def _paused_no_fault(self, state, declaration, now):
+        """#11541 : lève une pause déclarée sans fautif (`lots=[]; <motif>`).
+
+        La déclaration complète dit qu'aucun lot du plan n'est en cause
+        (rouge instable, infra, §3) : le plan ne sera pas promu, il est
+        invalidé sans promotion avec le motif journalisé dans l'état et le
+        journal, puis la passe suivante recompose aussitôt les membres
+        courants (`recompose`, #8096/#9866)."""
+        plan = state.get("plan") or {}
+        reason = declaration.get("reason") or "motif non fourni"
+        why = ("paused plan can no longer be promoted: complete train-faults "
+               "declaration lots=[] for plan %s: no lot is at fault (%s); "
+               "invalidated without promotion, recomposition due (#11541)"
+               % (plan.get("id") or "?", reason))
+        details = {"lots": [], "reason": reason}
+        for key in ("event", "lot"):
+            if declaration.get(key) is not None:
+                details[key] = declaration[key]
+        state["error"] = why
+        state["invalidated"] = dict(at_ts=now, previous_phase="paused", reason=why,
+                                    members=[], plan=plan.get("id"),
+                                    fault_declaration=details)
         state["recompose"] = dict(at_ts=now, previous_phase="paused", plan=plan.get("id"),
                                   reason=why)
         state["phase"] = "invalidated"
@@ -1730,8 +1796,10 @@ class Engine:
             self.ports.notify("build/beta packet CI red (plan %s): factual diagnosis "
                               "unknown; no automatic diagnostic CI. To declare the "
                               "complete set of culprits, write a note beginning "
-                              "train-faults: %s lots=[<lot>,<lot>]; <reason>; the "
-                              "pause lifts only when every declared culprit has left."
+                              "train-faults: %s lots=[<lot>,<lot>]; <reason> (or "
+                              "lots=[] when no lot is at fault: the pause then "
+                              "lifts and the packet recomposes); the pause lifts "
+                              "only when every declared culprit has left."
                               % (state["plan"]["id"][:8], state["plan"]["id"][:8]), state)
             return {"result": "paused"}
         if state["failures"] >= self.policy.max_failures:

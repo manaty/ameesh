@@ -225,6 +225,9 @@ class Admissions:
     #: #8096 : déclaration COMPLÈTE et atomique des fautifs d'un plan paused,
     #: en tête de la note d'un de ses membres :
     #: `train-faults: <identifiant du plan> lots=[<id>,<id>...]; <motif libre>`.
+    #: #11541 : la liste vide `lots=[]; <motif>` est une déclaration valide
+    #: (aucun lot fautif : rouge instable, infra, §3) ; elle lève la pause et
+    #: le moteur invalide le plan sans promotion en journalisant le motif.
     #: Un marqueur posé lot par lot est partiel par construction : une passe
     #: entre deux retours verrait un ensemble incomplet et lèverait la pause
     #: alors qu'un fautif reste (B cx2 #231037). La déclaration donne d'un seul
@@ -233,30 +236,33 @@ class Admissions:
     _FAULTS = re.compile(
         r"^\s*" + re.escape(FAULT_PREFIX)
         + r"\s*([0-9a-f]{8,64})(?![0-9a-f])"
-        + r"\s+lots=\[([0-9]+(?:\s*,\s*[0-9]+)*)\]\s*;", re.I)
+        + r"\s+lots=\[\s*([0-9]+(?:\s*,\s*[0-9]+)*)?\s*\]\s*;"
+        + r"[ \t]*(.*)", re.I)
 
-    def plan_faults(self, plan) -> set:
-        """#8096 : ensemble complet des fautifs déclaré pour CE plan paused.
+    def plan_fault_declaration(self, plan) -> dict | None:
+        """#8096/#11541 : dernière déclaration complète des fautifs du plan.
 
         Le journal des membres est persistant ; seule une note commençant par
         `train-faults: <plan> lots=[<id>,...]; <motif>` déclare l'ensemble,
         atomiquement (la liste est close entre crochets et `;` : une liste
-        mal formée est ignorée, jamais interprétée partiellement).
+        mal formée est ignorée, jamais interprétée partiellement). Une liste
+        vide `lots=[]` est valide et rend `lots: set()` avec son motif : le
+        moteur lève alors la pause et recompose.
         Une note qui cite seulement l'identifiant (retrait pour dépendance,
         note ordinaire) ou un marqueur par lot ne prouve rien : une passe entre
         deux retours invoquerait la pause sur un ensemble incomplet (B cx2
-        #45468, #231037). La déclaration la plus récente pour ce plan fait foi.
-        L'ensemble rendu contient les fautifs déclarés, partis ou non : le
-        moteur n'invalide que si TOUS sont membres du plan et ont quitté.
+        #45468, #231037). La déclaration la plus récente pour ce plan fait foi ;
+        une déclaration plus récente mais illisible qui nomme le plan ne
+        retombe jamais sur l'ancienne.
         """
         if not isinstance(plan, dict) or not isinstance(plan.get("id"), str):
-            return set()
+            return None
         plan_id = plan["id"].lower()
         if len(plan_id) < 12:
-            return set()
+            return None
         members = plan.get("members")
         if not isinstance(members, list):
-            return set()
+            return None
         best = None
         for row in members:
             lot = row.get("work_item_id") if isinstance(row, dict) else None
@@ -276,15 +282,36 @@ class Admissions:
                     # Une déclaration illisible qui nomme ce plan ne prouve
                     # rien et ne retombe jamais sur une déclaration antérieure.
                     if plan_id[:8] in note.lower() and (best is None or key > best[0]):
-                        best = (key, set())
+                        best = (key, None)
                     continue
                 if not plan_id.startswith(match.group(1).lower()):
                     continue
+                raw = (match.group(2) or "").strip()
                 declared = {int(part) for part in
-                            re.split(r"\s*,\s*", match.group(2))}
-                if declared and (best is None or key > best[0]):
-                    best = (key, declared)
-        return set() if best is None else set(best[1])
+                            re.split(r"\s*,\s*", raw)} if raw else set()
+                if best is None or key > best[0]:
+                    best = (key, {
+                        "plan": plan_id,
+                        "lots": declared,
+                        "reason": (match.group(3) or "").strip(),
+                        "event": key,
+                        "lot": lot,
+                    })
+        if best is None or best[1] is None:
+            return None
+        declaration = best[1]
+        return dict(declaration, lots=set(declaration["lots"]))
+
+    def plan_faults(self, plan) -> set:
+        """#8096 : ensemble complet des fautifs déclaré pour CE plan paused.
+
+        Même lecture que `plan_fault_declaration` ; la liste vide rend
+        l'ensemble vide (aucun lot fautif). L'ensemble rendu contient les
+        fautifs déclarés, partis ou non : le moteur n'invalide que si TOUS
+        sont membres du plan et ont quitté.
+        """
+        declaration = self.plan_fault_declaration(plan)
+        return set(declaration["lots"]) if declaration else set()
 
     # -- packet-cutoff admission (#2965) -------------------------------------
 
