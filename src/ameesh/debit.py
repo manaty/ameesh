@@ -28,7 +28,8 @@ humaines explicites (geste owner, go encore requis, décision owner due ou non
 signée, retour de l'owner, login/2FA, lot `waiting_human`) sont listées à part
 et ne font pas sortir 2 : le canon ne vise que les attentes d'agent. Une
 simple mention d'une règle ou d'une consigne de l'owner ne suffit pas, et un
-`hold_undeployed` n'est jamais humain. #3447 : les lots réservés à un exécutant
+`hold_undeployed` n'est humain que si une demande `ameesh decide` ouverte cite
+le lot (champ `lot` ou `#N` de son texte, #11479). #3447 : les lots réservés à un exécutant
 externe déclaré (`external_executor`) sont, de même, listés à part (« attentes
 externes ») : ce n'est ni un lot sans assigné ni une attente d'agent, et ce
 n'est pas `--check` qui la pousse. #6105 : pour un `system:…` déclaré, la
@@ -996,6 +997,7 @@ _HUMAN_WAIT_RE = re.compile("|".join(_HUMAN_WAIT_PATTERNS), re.I)
 #: qu'il connaît et ne retient que les identifiants qu'une lecture de
 #: décisions connaît. Sans identifiant retrouvé, la déclaration reste une
 #: attente humaine : rien ne prouve qu'elle est finie.
+_LOT_REF_RE = re.compile(r"#(\d+)\b")
 _DECISION_REF_RE = re.compile(r"(?:#|d[ée]cision\s+)(\d+)\b", re.I)
 #: #9888 : une retenue de l'assigné qui réclame une décision de l'owner, même
 #: quand la formule n'est pas celle que `_HUMAN_WAIT_RE` reconnaît (« décision
@@ -1014,8 +1016,8 @@ def _human_wait(state: str | None, *texts: Any) -> bool:
 
     Seul un état `waiting_human` ou une formule d'attente explicite compte ;
     une règle ou une consigne de l'owner citée au passage ne suffit pas. Un
-    `hold_undeployed` n'est jamais humain (canon §11 bis) — l'appelant le
-    tranche avant d'appeler ce prédicat."""
+    `hold_undeployed` n'est humain que sous une demande owner ouverte qui
+    cite le lot (#11479) — l'appelant le tranche avant ce prédicat."""
     if state == "waiting_human":
         return True
     return any(_HUMAN_WAIT_RE.search(str(text or "")) for text in texts)
@@ -2185,12 +2187,29 @@ def build(*, items: Iterable[Mapping[str, Any]],
     #: décision ouverte la maintient. Un identifiant absent de cette lecture
     #: (numéro de lot, décision trop ancienne) ne prouve aucune clôture.
     decision_states: dict[int, str] = {}
+    #: #11479 : les demandes ouvertes qui citent chaque lot, par son champ
+    #: `lot` ou par un `#N` de leur texte.
+    decisions_citing: dict[int, set[int]] = {}
     for request in decisions or ():
         try:
             decision_states[int(request.get("id"))] = "pending"
         except (TypeError, ValueError):
             pass
+        # #11479 : une demande cite aussi les lots qu'elle débloque dans son
+        # texte (#272195, portée par #11374, lève les holds de #11324/#11363).
+        cited = {int(match.group(1)) for match in _LOT_REF_RE.finditer(" ".join(
+            [str(request.get("question") or ""), str(request.get("why") or "")]
+            + [str((option or {}).get("label") or "")
+               for option in request.get("options") or ()
+               if isinstance(option, dict)]))}
         lot = request.get("lot")
+        if isinstance(lot, int) and not isinstance(lot, bool):
+            cited.add(lot)
+        try:
+            for number in cited:
+                decisions_citing.setdefault(number, set()).add(int(request.get("id")))
+        except (TypeError, ValueError):
+            pass
         if not isinstance(lot, int) or isinstance(lot, bool):
             continue
         open_decisions.setdefault(lot, []).append(dict(request))
@@ -2726,6 +2745,10 @@ def build(*, items: Iterable[Mapping[str, Any]],
                 entry["decision_claimed"] = bool(
                     _human_wait(state, note)
                     or _OWNER_DECISION_RE.search(note))
+            if undeployed and decisions_citing.get(ident):
+                # #11479 : la pose attend une décision owner ouverte qui cite
+                # le lot (#11324, #11363 sous #272195) : attente humaine.
+                entry["undeployed_decision_ids"] = sorted(decisions_citing[ident])
             if declared is not None:
                 entry["external"] = declared
             if rejected_external is not None:
@@ -3320,8 +3343,10 @@ def build(*, items: Iterable[Mapping[str, Any]],
         # canon §11 bis : un correctif fusionné non déployé se traite sans
         # l'owner ; même une note qui cite une règle ou un go de l'owner ne
         # rend pas cette attente humaine (revue dev1 du 24/10, B1).
+        # #11479 : seule une demande `ameesh decide` ouverte qui cite le lot
+        # la rend humaine (la pose attend la réponse), jamais une note.
         if row.get("undeployed"):
-            human = False
+            human = bool(row.get("undeployed_decision_ids"))
         elif self_hold:
             # #9888 : seule une demande de décision réellement ouverte du lot
             # rend le self-hold humain, jamais une simple formule.
@@ -3354,9 +3379,13 @@ def build(*, items: Iterable[Mapping[str, Any]],
                 component = None
             add_wait("hold_undeployed", row, row["since_ts"],
                      component or row.get("by") or "?",
-                     GESTURES["hold_undeployed"], level=2,
+                     ("attendre la décision owner citée : " + ", ".join(
+                         "#%d" % ident for ident in row["undeployed_decision_ids"]))
+                     if human else GESTURES["hold_undeployed"], level=2,
                      version=row.get("version"), component=component,
-                     human=human, **dependents_of(row["lot"]))
+                     human=human, **({"decision_ids": row["undeployed_decision_ids"]}
+                                     if human else {}),
+                     **dependents_of(row["lot"]))
         elif row.get("pilot") and state == lifecycle.VALIDATED:
             # #6089 : le quorum a validé le lot sous un hold de pilote, qui
             # lui survit (#5758). La condition du hold peut être remplie sans

@@ -122,7 +122,8 @@ pilote avant l'échéance, même si la file reste vide ; un lot démarrable ou
 retenu par l'empreinte qui attend encore reste, lui, un geste dû. Une simple
 mention d'une règle ou d'une consigne de l'owner, ou d'une décision déjà
 signée, ne classe pas l'attente humaine ; un `hold_undeployed` ne l'est jamais
-(canon §11 bis). #7847 : un `hold_undeployed` n'est reconnu que si le `#N`
+(canon §11 bis), sauf sous une demande `ameesh decide` encore ouverte qui cite
+le lot, par son champ `lot` ou un `#N` de son texte (#11479). #7847 : un `hold_undeployed` n'est reconnu que si le `#N`
 cité est un lot réellement fusionné (jalon `merged`/`delivered` ou état du
 journal `merged`/`delivered`/`promoted`). Un `#N` cité dont la fusion n'est
 pas constatée (lot encore ouvert, ou fermé sans fusion) n'a pas de correctif
