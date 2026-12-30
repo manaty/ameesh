@@ -1223,7 +1223,7 @@ class PaquetAutoBanc(unittest.TestCase):
         specs, prior = paquet_auto.composition_snapshot(
             self.repo, head, "banc")
         self.assertEqual(specs, [([7], "a" * 12)])
-        self.assertEqual(prior, {4, 6})
+        self.assertEqual(set(prior), {4, 6})  # #11508 : {lot: motif}
 
     def test_manifeste_nomme_les_p1_admis_a_la_recomposition(self) -> None:
         composition = paquet_auto.Composition(

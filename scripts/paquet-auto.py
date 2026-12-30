@@ -2947,17 +2947,15 @@ def kept_ci_started(worktree: Path, carrier: int, head: str) -> KeptCI:
     return KeptCI(True, min(starts) if starts else 0.0, checked_ts)
 
 
-def parse_discarded_lots(text: str) -> set[int]:
-    """#9889 : les lots déjà écartés au manifeste de la composition conservée.
+def parse_discarded_motives(text: str) -> dict[int, str]:
+    """#11508 : `{lot: motif}` des écartés au manifeste de la composition conservée.
 
-    Un lot qui y figure était déjà prêt (ou en erreur, ou exclu) quand la
-    composition a été décidée : il a été considéré et n'est pas un P1 « devenu
-    prêt depuis ». Un P1 qui n'y figure pas et n'est pas membre est un candidat
-    à l'exception, sous réserve de la date de ses jalons. Seul le premier lot
-    de la ligne est sujet ; un id cité dans le motif est une référence, jamais
-    une exclusion.
+    Même lecture que `parse_discarded_lots` ; le motif est la seconde cellule
+    de la ligne. h-20261229-05 : sans lui, la recomposition écrivait « déjà
+    écarté au départ de la composition » et la cause d'origine de #11407 était
+    perdue au manifeste.
     """
-    lots: set[int] = set()
+    motives: dict[int, str] = {}
     section = ""
     for line in text.splitlines():
         stripped = line.strip()
@@ -2968,17 +2966,47 @@ def parse_discarded_lots(text: str) -> set[int]:
             continue
         match = DISCARDED_ROW_RE.match(stripped)
         if match:
-            lots.add(int(match.group(1)))
-    return lots
+            cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+            motives.setdefault(int(match.group(1)),
+                               cells[1] if len(cells) > 1 else "")
+    return motives
+
+
+def parse_discarded_lots(text: str) -> set[int]:
+    """#9889 : les lots déjà écartés au manifeste de la composition conservée.
+
+    Un lot qui y figure était déjà prêt (ou en erreur, ou exclu) quand la
+    composition a été décidée : il a été considéré et n'est pas un P1 « devenu
+    prêt depuis ». Un P1 qui n'y figure pas et n'est pas membre est un candidat
+    à l'exception, sous réserve de la date de ses jalons. Seul le premier lot
+    de la ligne est sujet ; un id cité dans le motif est une référence, jamais
+    une exclusion.
+    """
+    return set(parse_discarded_motives(text))
+
+
+#: #11508 : le motif d'origine cité par une recomposition (une seule fois,
+#: même après plusieurs recompositions).
+PRIOR_MOTIVE_MARK = "motif d'origine : "
+
+
+def _prior_motive(motive: str) -> str:
+    """#11508 : la cause d'origine d'un écarté, sans empiler les recompositions."""
+    text = " ".join(str(motive or "").split())
+    if PRIOR_MOTIVE_MARK in text:
+        text = text.rsplit(PRIOR_MOTIVE_MARK, 1)[1].rstrip(")").strip()
+    return text
 
 
 def composition_snapshot(repo: Path, reference: str, name: str, *,
                          target: str | None = None, carrier: int = 0
-                         ) -> tuple[list[tuple[list[int], str]], set[int]]:
-    """#9889 : membres composés et lots déjà écartés au manifeste conservé."""
+                         ) -> tuple[list[tuple[list[int], str]], dict[int, str]]:
+    """#9889 : membres composés et lots déjà écartés au manifeste conservé.
+
+    #11508 : les écartés sont rendus avec leur motif (`{lot: motif}`)."""
     text = composition_manifest(repo, reference, name,
                                 target=target, carrier=carrier)
-    return parse_composition_table(text), parse_discarded_lots(text)
+    return parse_composition_table(text), parse_discarded_motives(text)
 
 
 def composition_specs(repo: Path, reference: str, name: str, *,
@@ -3039,7 +3067,7 @@ def keep_composition(candidates: list[Candidate],
                      specs: list[tuple[list[int], str]], *,
                      worktree: Path,
                      already_discarded: set[int],
-                     prior_discarded: set[int] | None = None,
+                     prior_discarded: set[int] | dict[int, str] | None = None,
                      base: str = "",
                      kept_ci: KeptCI | None = None,
                      refresh: list[int] | tuple[int, ...] = ()
@@ -3073,7 +3101,10 @@ def keep_composition(candidates: list[Candidate],
     illisible (pas de preuve) sont distingués.
     """
     kept_ci = kept_ci or KeptCI()
-    prior_discarded = set(prior_discarded or ())
+    # #11508 : un ensemble (appelant antérieur) ne porte aucun motif.
+    prior_motives = (dict(prior_discarded) if isinstance(prior_discarded, dict)
+                     else dict.fromkeys(prior_discarded or (), ""))
+    prior_discarded = set(prior_motives)
     refreshed = {int(lot) for lot in refresh or ()}
     base = base or rev(worktree, "HEAD") or ""
     by_lot = {candidate.lot: candidate for candidate in candidates}
@@ -3178,10 +3209,16 @@ def keep_composition(candidates: list[Candidate],
                 "(%s) ne fusionne pas proprement sur la base %s ; coupure "
                 "suivante" % (candidate.source[:12], base[:12])))
             continue
-        detail = ("déjà écarté au départ de la composition ; non admis, "
-                  "coupure suivante" if candidate.lot in prior_discarded
-                  else "hors de la composition conservée ; non admis, coupure "
-                       "suivante")
+        if candidate.lot in prior_discarded:
+            # #11508 : la cause d'origine reste au manifeste ; sans elle, la
+            # ligne ne dit plus pourquoi le lot prêt n'a pas été composé.
+            prior = _prior_motive(prior_motives.get(candidate.lot, ""))
+            detail = ("déjà écarté au départ de la composition (%s%s) ; non "
+                      "admis, coupure suivante"
+                      % (PRIOR_MOTIVE_MARK, prior or "motif non relu au manifeste"))
+        else:
+            detail = ("hors de la composition conservée ; non admis, coupure "
+                      "suivante")
         discarded.append(Discarded(candidate.lot, KEEP_READY_REASON, detail))
     return members, discarded
 
@@ -8464,7 +8501,15 @@ def _waiting_manifest_lines(entries: list[dict] | None) -> list[str]:
             continue
         causes = [cause for cause in entry.get("causes") or ()
                   if isinstance(cause, dict)]
-        if not lot or not causes:
+        if not lot:
+            continue
+        if not causes:
+            # #11508 : un validé non composé a toujours sa ligne, même sans
+            # cause calculée : l'absence de motif se voit, elle n'efface pas
+            # le lot du manifeste.
+            rows.append("| #%d | %s | %s |" % (
+                lot, "motif non calculé : aucune cause rendue par "
+                "paquet-candidats", "signaler au pilote (lot non prêt sans cause)"))
             continue
         motives: list[str] = []
         gestures: list[str] = []
