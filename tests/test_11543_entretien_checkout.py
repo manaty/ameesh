@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import pathlib
 import subprocess
@@ -97,13 +98,15 @@ class CheckoutTest(unittest.TestCase):
         self._branche_pr("refs/pull/7/head")
         self._tmp_pack()
         stamp = self.checkout / ".git" / ".ameesh-entretien"
-        avant_stamp = stamp.read_text()
-        # Moins de 6 h : refs et tmp partent, pas de nouveau gc.
+        # Moins de 6 h : refs et tmp partent, pas de nouveau gc, mais le
+        # besoin de gc est persisté (`differe`).
         recent = disque._entretenir_checkout(self.checkout, maintenant=time.time() + 60)
         self.assertIn("gc différé", recent["sortie"])
         self.assertEqual(disque._refs_git_mortes(self.checkout), ([], None))
-        self.assertEqual(stamp.read_text(), avant_stamp)
-        # Essai : aucune suppression ni écriture.
+        etat = json.loads(stamp.read_text())
+        self.assertTrue(etat["differe"])
+        avant_essai = stamp.read_text()
+        # Essai : aucune suppression ni écriture (même avec ref morte + gc dû).
         self._branche_pr("refs/pull/9/head")
         self._tmp_pack()
         essai = disque._entretenir_checkout(
@@ -114,7 +117,32 @@ class CheckoutTest(unittest.TestCase):
         self.assertEqual(len(refs), 1)
         self.assertTrue((self.checkout / ".git" / "objects" / "pack"
                          / "tmp_pack_abandon").exists())
-        self.assertEqual(stamp.read_text(), avant_stamp)
+        self.assertEqual(stamp.read_text(), avant_essai)
+
+    def test_gc_differe_persiste_sans_nouvelle_ref_morte(self):
+        """B de revue : refs retirées pendant les 6 h, puis plus aucune ref.
+
+        Le besoin de gc est relu dans `.git/ameesh-entretien` : au passage
+        suivant (6 h après), un seul pack et zéro objet lâche ne doivent pas
+        faire croire que tout est compact.
+        """
+        self._branche_pr()
+        disque._entretenir_checkout(self.checkout)
+        stamp = self.checkout / ".git" / ".ameesh-entretien"
+        base = json.loads(stamp.read_text())["ts"]
+        self._branche_pr("refs/pull/2/head")
+        self._git("gc", "--prune=now", "--quiet")
+        disque._entretenir_checkout(self.checkout, maintenant=base + 60)
+        self.assertTrue(json.loads(stamp.read_text())["differe"])
+        self.assertEqual(disque._refs_git_mortes(self.checkout), ([], None))
+        with mock.patch.object(disque, "_etat_objets_git", return_value=(1, 0)), \
+                mock.patch.object(disque, "_commande_git_longue",
+                                  return_value=(0, "", "")) as gc:
+            apres = disque._entretenir_checkout(self.checkout,
+                                                maintenant=base + 7 * 3600)
+        gc.assert_called_once()
+        self.assertIn("gc fait", apres["sortie"])
+        self.assertFalse(json.loads(stamp.read_text())["differe"])
 
     def test_verrou_git_present_saute_la_passe(self):
         self._branche_pr()
@@ -150,7 +178,7 @@ class CheckoutTest(unittest.TestCase):
         self.assertIn("gc non conclu", resultat["sortie"])
         stamp = self.checkout / ".git" / ".ameesh-entretien"
         self.assertTrue(stamp.is_file())
-        self.assertFalse(__import__("json").loads(stamp.read_text())["ok"])
+        self.assertFalse(json.loads(stamp.read_text())["ok"])
         # La passe suivante avant 6 h ne relance pas un gc lourd.
         with mock.patch.object(disque, "_commande_git_longue") as gc:
             again = disque._entretenir_checkout(self.checkout,

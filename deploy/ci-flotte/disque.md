@@ -74,8 +74,10 @@ refs `refs/remotes/pull` et `refs/pull` par `git update-ref --stdin` avec
 l'ancien oid, les `tmp_*` sous `.git/objects`, puis lance `git reflog expire
 --expire=now --all` et `git gc --prune=now` (150 s maximum, groupe de
 processus tué au délai). Le gc est espacé de 6 h par checkout (fichier
-`.git/ameesh-entretien`), ou anticipé au-delà de 20 packs ou 10 000 objets
-lâches. Branches locales, tags, HEAD et arbre de travail restent intacts ;
+`.git/ameesh-entretien`, qui persiste aussi `differe` : un gc dû après
+suppression de refs reste dû au passage suivant même sans nouvelle ref morte),
+ou anticipé au-delà de 20 packs ou 10 000 objets lâches. Branches locales,
+tags, HEAD et arbre de travail restent intacts ;
 un verrou git présent fait sauter la passe. La minuterie ne touche jamais
 aux checkouts : un `git gc` concurrent d'un fetch pourrait casser un job, et
 un job est le seul propriétaire de son checkout pendant son étape.

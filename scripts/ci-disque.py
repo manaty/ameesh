@@ -2004,7 +2004,8 @@ def _etat_objets_git(checkout: Path):
     return None
 
 
-def _lire_horodatage_git(chemin: Path) -> float | None:
+def _lire_horodatage_git(chemin: Path) -> dict | None:
+    """État du dernier gc : `ts`, `ok`, `differe` (#11543, B de revue)."""
     try:
         if chemin.is_symlink():
             return None
@@ -2015,15 +2016,20 @@ def _lire_horodatage_git(chemin: Path) -> float | None:
         brut = json.loads(chemin.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    ts = brut.get("ts") if isinstance(brut, dict) else None
-    if isinstance(ts, (int, float)) and not isinstance(ts, bool):
-        return float(ts)
-    return None
+    if not isinstance(brut, dict):
+        return None
+    ts = brut.get("ts")
+    if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+        return None
+    return {"ts": float(ts), "ok": bool(brut.get("ok")),
+            "differe": bool(brut.get("differe"))}
 
 
-def _ecrire_horodatage_git(chemin: Path, maintenant: float, ok: bool) -> None:
+def _ecrire_horodatage_git(chemin: Path, ts: float, ok: bool,
+                           differe: bool = False) -> None:
     try:
-        _ecrire_etat(chemin, {"ts": maintenant, "ok": bool(ok)})
+        _ecrire_etat(chemin, {"ts": ts, "ok": bool(ok),
+                              "differe": bool(differe)})
     except OSError:
         pass
 
@@ -2082,9 +2088,14 @@ def _entretenir_checkout(chemin: Path, dry_run: bool = False,
         return resultat("%s — %s" % (etiquette, " ; ".join(details)))
     packs, laches = etat
     horodatage = gitdir / ".ameesh-entretien"
-    dernier = _lire_horodatage_git(horodatage)
+    precedent = _lire_horodatage_git(horodatage)
+    dernier = precedent["ts"] if precedent else None
+    differe = bool(precedent and precedent.get("differe"))
     recent = dernier is not None and 0 <= maintenant - dernier < AGE_GIT_ENTRETIEN_H * 3600
-    besoin = packs > 1 or laches > 0 or refs_retirees > 0
+    # Un gc différé (refs retirées dans la fenêtre des 6 h) reste dû même si
+    # les refs ont disparu au passage suivant : `differe` est persisté
+    # jusqu'au gc effectif (B de revue #11543).
+    besoin = packs > 1 or laches > 0 or refs_retirees > 0 or differe
     gc_du = (packs > MAX_PACKS_GIT or laches > MAX_OBJETS_LACHES_GIT
              or (besoin and not recent))
     if dry_run:
@@ -2106,13 +2117,17 @@ def _entretenir_checkout(chemin: Path, dry_run: bool = False,
         code, _, err = _commande_git_longue(
             ["git", "-C", str(chemin), "gc", "--prune=now", "--quiet"],
             timeout=DELAI_GC_GIT_S)
-        _ecrire_horodatage_git(horodatage, maintenant, code == 0)
+        _ecrire_horodatage_git(horodatage, maintenant, code == 0,
+                               differe=code != 0)
         if code == 0:
             details.append("gc fait (%d pack(s), %d objet(s) lâche(s) avant)"
                            % (packs, laches))
         else:
             details.append("gc non conclu : %s" % (err.strip() or "code %d" % code))
     else:
+        _ecrire_horodatage_git(
+            horodatage, dernier if dernier is not None else maintenant,
+            bool(precedent and precedent.get("ok")), differe=True)
         details.append("gc différé (%d pack(s), %d objet(s) lâche(s))"
                        % (packs, laches))
     apres = _taille_arbre(gitdir)
