@@ -7232,6 +7232,13 @@ class AgentWorker(threading.Thread):
         if issue == "done":
             self.agent = dict(agent, status="idle", status_text="")
             log_async("[%s] pause lifted (%s)" % (self.name, texte))
+            # #11493 : la pause est notée au fil (« No turn until … ») ; sa
+            # levée aussi, y compris celle d'une pause posée par l'exécuteur
+            # précédent (bureau, 29/12 : 34 s de pause lues jusqu'à 16:10).
+            # La fenêtre courte n'a pas de note de pause, pas de levée non plus.
+            if not account_window.is_short_window(texte):
+                self._fil_note("Pause lifted: %s. Turns resume." % texte,
+                               meta={"action": "pause_lifted", "raison": texte})
 
     def turn_harness(self) -> str:
         """L242b (3) : le harnais de ce tour (`account_turn._harness`) — le

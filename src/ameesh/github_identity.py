@@ -1106,7 +1106,8 @@ if refusal is not None:
                    "published" % exc.__class__.__name__)
     if refused:
         _say(refused)
-        sys.exit(1)
+        # #11484 : non concluant (lecture GitHub) = 75, à relancer ; contenu = 1
+        sys.exit(75 if getattr(refused, "inconclusive", False) else 1)
     if _stdin:
         import tempfile
         _fh = tempfile.TemporaryFile()

@@ -20,7 +20,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ameesh import ci_parts, radar, role_timers
+from ameesh import ci_parts, prevalidation_calls, radar, role_timers
 from ameesh.modules.nexlink import packet_ci
 
 from .test_1651_ci_parts import FAKE_BWRAP
@@ -160,6 +160,29 @@ class TempDirHonouredTest(unittest.TestCase):
         self.assertEqual(os.listdir(self.decoy), [])
         self.assertEqual(os.listdir(self.unit_tmp), [])
 
+
+
+class PrevalidationScratchTest(unittest.TestCase):
+    """#11494 : sans TMPDIR sur disque, les arbres de prévalidation vont sous
+    l'état ameesh (`<état>/tmp`), jamais en `/tmp/ameesh-prevalidation-*`."""
+
+    def test_scratch_parent_never_falls_back_to_shared_tmp(self):
+        state = tempfile.mkdtemp(dir=os.path.expanduser("~"),
+                                 prefix=".ameesh-test-11494-")
+        self.addCleanup(lambda: __import__("shutil").rmtree(state, True))
+        for tmpdir in (None, "/tmp", "/tmp/sous"):
+            env = {"AMEESH_STATE": state}
+            if tmpdir is not None:
+                env["TMPDIR"] = tmpdir
+            with mock.patch.dict(os.environ, env, clear=False):
+                if tmpdir is None:
+                    os.environ.pop("TMPDIR", None)
+                parent = prevalidation_calls._scratch_parent()
+            self.assertEqual(parent, os.path.join(os.path.realpath(state), "tmp"),
+                             tmpdir)
+        with mock.patch.dict(os.environ, {"TMPDIR": state}):
+            self.assertEqual(prevalidation_calls._scratch_parent(),
+                             os.path.realpath(state))
 
 if __name__ == "__main__":
     unittest.main()
