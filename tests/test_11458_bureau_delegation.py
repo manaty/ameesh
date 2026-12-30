@@ -15,12 +15,12 @@ class BureauDelegationTest(unittest.TestCase):
     def test_explicit_category_and_reserved_categories(self):
         for category in (None, "prod", "depense", "publication", "donnees", "securite", "vie-privee", "unknown"):
             with self.subTest(category=category), self.assertRaises(decisions.DecisionError):
-                decisions.check_bureau_delegation(dict(self.view, category=category), self.signer, self.text, "key")
+                decisions.check_delegation(dict(self.view, category=category), self.signer, self.text, "key")
         for declaration in ("prod-go/1", "prod-op/1", "programme/1"):
             with self.subTest(declaration=declaration), self.assertRaises(decisions.DecisionError):
-                decisions.check_bureau_delegation(dict(self.view, question=declaration), self.signer, self.text, "key")
+                decisions.check_delegation(dict(self.view, question=declaration), self.signer, self.text, "key")
         with self.assertRaises(decisions.DecisionError):
-                decisions.check_bureau_delegation(self.view, self.signer, "a", "key")
+                decisions.check_delegation(self.view, self.signer, "a", "key")
 
     def test_only_verified_frozen_migration_is_allowed(self):
         from ameesh import freeze_gate
@@ -30,20 +30,20 @@ class BureauDelegationTest(unittest.TestCase):
         with mock.patch.object(freeze_gate, "frozen_head", return_value="abc"), \
              mock.patch.object(migration_signature, "lot_repository", return_value="repo"), \
              mock.patch.object(migration_signature, "verify_delegable_request") as verify:
-            decisions.check_bureau_delegation(view, self.signer, text, "key", cfg=None,
+            decisions.check_delegation(view, self.signer, text, "key", cfg=None,
                                               db=object(), item=item, option="a")
             verify.assert_called_once_with(view, "repo", "abc", "a")
             for bad in (dict(view, project="other"), dict(view, category="prod"), dict(view, key_provenance=True),
                         dict(view, repair_plan={"key": "reserved"})):
                 with self.subTest(view=bad), self.assertRaises(decisions.DecisionError):
-                    decisions.check_bureau_delegation(bad, self.signer, text, "key", cfg=None,
+                    decisions.check_delegation(bad, self.signer, text, "key", cfg=None,
                                                       db=object(), item=item, option="a")
 
     def test_requester_cannot_grant_delegation_with_category(self):
         # A free request may declare a category; that declaration is not an
         # independently authorized decision type (mesh-design #272577).
         with self.assertRaises(decisions.DecisionError):
-            decisions.check_bureau_delegation(self.view, self.signer, self.text, "key")
+            decisions.check_delegation(self.view, self.signer, self.text, "key")
 
     def test_requester_and_executor_cannot_sign_own_work(self):
         agent = "delegated-agent"
@@ -59,10 +59,10 @@ class BureauDelegationTest(unittest.TestCase):
             with self.subTest(name=name), mock.patch.object(identity, "require_bound", return_value=identity.Binding(name=name, source="runner", runner_id="runner", epoch=1, ok=True)), \
                  mock.patch.object(decisions, "delegated_signer_policy", return_value=("bureau", 272525)):
                 with self.assertRaises(decisions.DecisionError):
-                    decisions.bureau_answerer(None, None)
+                    decisions.delegated_answerer(None, None)
         with mock.patch.object(identity, "require_bound", return_value=identity.Binding(name="bureau", source="runner", runner_id="runner", epoch=1, ok=True)), mock.patch.object(decisions, "avatar_human", return_value="human:owner"), \
              mock.patch.object(decisions, "delegated_signer_policy", return_value=("bureau", 272525)):
-            who, signer = decisions.bureau_answerer(None, None)
+            who, signer = decisions.delegated_answerer(None, None)
             self.assertEqual(who.human, "human:owner")
             self.assertEqual(signer, self.signer)
 
@@ -86,13 +86,13 @@ class BureauDelegationTest(unittest.TestCase):
                         identity.Binding(name="bureau", source="runner", ok=True)):
             with self.subTest(binding=binding), mock.patch.object(identity, "require_bound", return_value=binding), \
                  self.assertRaises(decisions.DecisionError):
-                decisions.bureau_answerer(None, None)
+                decisions.delegated_answerer(None, None)
 
     def test_self_declared_bureau_is_not_bound(self):
         binding = identity.Binding(name="bureau", source="explicit", ok=True)
         with mock.patch.object(identity, "resolve_binding", return_value=binding):
             with self.assertRaises(decisions.DecisionError):
-                decisions.bureau_answerer(None, None)
+                decisions.delegated_answerer(None, None)
 
     def test_category_and_signer_are_in_signed_document(self):
         a = decisions.answer_digest(self.view, self.text, "a", "human:owner", self.signer)
@@ -204,8 +204,8 @@ class BureauSignedIntegrationTest(_Base):
         view = self.ask(category="courante", needs_signature=True)
         signer = {"by": "delegated", "agent": "bureau", "delegation": "§10", "decision": 272525}
         who = decisions.Answerer("human:alice", "cli")
-        with mock.patch.object(decisions, "bureau_answerer", return_value=(who, signer)), \
-             mock.patch.object(decisions, "check_bureau_delegation"):
+        with mock.patch.object(decisions, "delegated_answerer", return_value=(who, signer)), \
+             mock.patch.object(decisions, "check_delegation"):
             result = self.answer(view["id"], "a — saisi par le bureau, délégation §10, #272525", key_path=self.private, signer=signer)
         signed = result["decision"]
         self.assertEqual(signed["answer"]["signer"], signer)
