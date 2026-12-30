@@ -623,7 +623,10 @@ class MakePlanCalibrationTest(unittest.TestCase):
         kw.setdefault("base_ref", "")
         kw.setdefault("head_ref", "")
         kw.setdefault("priority", True)
-        nature = {"version_only": False, "docs_only": False, "why": "", "files": []}
+        # #11381 : un paquet qui touche le pilote psql garde la liste pilote,
+        # donc la forme 12 + 12 que ce test route (le contrat seul : test_3749).
+        nature = {"version_only": False, "docs_only": False, "why": "",
+                  "files": ["src/ameesh/db.py"]}
         with mock.patch.object(plan, "classify", return_value=dict(self.state)), \
                 mock.patch.object(plan, "nature", return_value=nature):
             return plan.make_plan(event, {}, NOW, contract_policy=None, **kw)

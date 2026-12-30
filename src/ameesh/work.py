@@ -503,7 +503,11 @@ def check_wait_note(cfg, db, actor: str, text: str, *,
             "quote it (\"hold:\" between quotes or backticks) if it is a "
             "citation (#5735)" % buried)
     if planned_waits.is_hold_note(text):
-        if claims_pilot(cfg, db, actor):
+        # #11411 : sur un lot de programme, cause typée ou refus du hold de vague
+        from . import programme_holds
+        pilot = claims_pilot(cfg, db, actor)
+        programme_holds.check_hold(cfg, db, item_id, text, pilot=pilot)
+        if pilot:
             return corrector(cfg, db, actor, what="hold", history=False)
         return actor
     return actor

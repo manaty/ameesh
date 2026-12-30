@@ -239,6 +239,9 @@
         #11408 : couverture d'un lot par une signature programme/1, choix
         tranché par le pilote sur un lot couvert, bilan des décisions owner
         par semaine et catégorie ;
+  ameesh programme open <decision> [--depends F=P] | holds [--project P] | lift-answered
+        #11411 : tous les lots d'une signature en une fois (rejouable), bilan
+        des heures de hold par cause et projet, levée des holds typés répondus ;
   ameesh progress [--json] [--html FILE | --serve [--port 8765]] [--project P] [--since 24h]
         progress: {works}, agents, milestones, budget (schema ameesh-progress/1);
         --serve: the page served locally, read-only, with a Refresh button (L304);
@@ -252,6 +255,7 @@
         record --signed : hors runner (bureau/owner), attestation signée par une
         clé owner (#4485), sans PID local ni ameesh sur l'hôte du commit ;
   ameesh psql-nocturne dispatch       daily bounded psql workflow dispatch (#7483);
+  ameesh psql-nocturne watch          #11381 : nuit psql rouge ou absente → lot de cause racine au pilote;
   ameesh receipt verify       approval receipts (spec §8);
   ameesh refusal emit --reason "…"   #5529 : preuve positive qu'un harnais a
         refusé le tour avant tout appel fournisseur (ameesh-refusal/1), lue

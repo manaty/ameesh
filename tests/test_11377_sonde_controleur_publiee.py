@@ -76,8 +76,9 @@ class SondeHorsSequence(unittest.TestCase):
 
     def test_controller_probe_is_read_at_its_published_class(self):
         shared = self.published()
-        # adapter-catchup n'est pas porté par la classe controleur
-        self.assertEqual({"adapter-reinstall"}, set(shared["ctl"]))
+        # #11374 : adapter-catchup est aussi porté par la classe controleur
+        self.assertEqual({"adapter-reinstall", "adapter-catchup"},
+                         set(shared["ctl"]))
 
     def test_unknown_published_class_proves_nothing(self):
         self.assertEqual({}, self.published(host_class="inventee"))
@@ -116,7 +117,8 @@ class PublicationSeule(unittest.TestCase):
         self.assertEqual(1, len(rows))
         self.assertEqual("staging-components:ctl", rows[0]["object"])
         self.assertEqual("controleur", rows[0]["data"]["class"])
-        self.assertEqual({"adapter-reinstall"}, set(rows[0]["data"]["readings"]))
+        self.assertEqual({"adapter-reinstall", "adapter-catchup"},
+                         set(rows[0]["data"]["readings"]))
 
     def test_sequence_host_is_left_to_its_reconcile_pass(self):
         self.assertEqual((None, []), self.run_publish("vm-1"))

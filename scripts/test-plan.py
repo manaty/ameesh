@@ -1467,6 +1467,54 @@ def psql_pr_modules(pilot: list[str], always: list[str]) -> list[str]:
     return sorted(set(pilot) | set(always))
 
 
+#: #11381 (29/12, mesh-design, option a) : sur 9 paquets verts, les 216
+#: modules psql (liste pilote ~75 000 s + contrat ~12 500 s) pesaient autant
+#: que les 2 219 modules psycopg (~86 000 s), à 4,3x leur coût psycopg : la
+#: CI d'un paquet restait à 38-75 min contre les 30 du canon §6. Un paquet ne
+#: passe plus que le contrat sous psql ; la liste pilote reste sur les PR de
+#: lot qui la déclenchent et dans le nocturne `psql_full` (suite entière).
+#: Un paquet qui touche le pilote psql, l'interface de stockage ou la liste
+#: elle-même la garde en entier ; des fichiers changés inconnus aussi.
+PSQL_PILOT_PATHS = ("src/ameesh/db.py", "src/ameesh/storage/",
+                    "tests/parts/pilote-psql.txt")
+
+
+def psql_packet_contract_only(branches: tuple[str, ...] | list[str],
+                              files: list[str] | None) -> tuple[bool, str]:
+    """#11381 : psql d'un paquet réduit au contrat, et pourquoi.
+
+    Vrai seulement pour une branche d'intégration (`integration/**`) sans
+    branche de release, dont les fichiers changés sont connus et ne touchent
+    aucun chemin de `PSQL_PILOT_PATHS` ; tout doute garde la liste pilote."""
+    names = [_branch(b) for b in branches if b]
+    if not any(b.startswith("integration/") for b in names):
+        return False, "not a package: psql keeps its pilot list"
+    if any(b.startswith("release/") for b in names):
+        return False, "release branch: psql keeps its pilot list"
+    if files is None:
+        return False, "package diff unknown: psql keeps its pilot list"
+    touched = sorted(f for f in files if f.startswith(PSQL_PILOT_PATHS))
+    if touched:
+        return False, ("package touches the psql driver, storage or pilot list "
+                       f"({', '.join(touched[:3])}): psql keeps its pilot list")
+    return True, ("package: psql runs the contract only, the pilot list runs "
+                  "in the nightly psql_full (#11381)")
+
+
+def packet_driver_counts(weighed: dict[str, dict[str, float]],
+                         pool: int) -> dict[str, int]:
+    """#11381 : les places du pool partagées entre pilotes au poids mesuré.
+
+    Le contrat seul sous psql pèse ~1/8 de psycopg : 12 + 12 parts laisseraient
+    psycopg à son mur d'avant. Chaque pilote reçoit au moins une part."""
+    totals = {d: sum(w.values()) for d, w in weighed.items()}
+    psql = totals.get("psql", 0.0)
+    whole = psql + totals.get("psycopg", 0.0)
+    n_psql = round(pool * psql / whole) if whole > 0 else pool // 2
+    n_psql = max(1, min(pool - 1, n_psql))
+    return {"psycopg": pool - n_psql, "psql": n_psql}
+
+
 def recent_failures(card: dict | None, now: datetime.datetime) -> dict[str, str]:
     if not card:
         return {}
@@ -3154,11 +3202,20 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
         calibration_info = {"applied": False,
                             "why": "réglage explicite AMEESH_CI_HOSTS prioritaire"}
     pending: dict[str, tuple[list[str], int, dict[str, float] | None]] = {}
+    contract_only, contract_only_why = (
+        (False, "") if lot or psql_full or chosen_set is not None
+        else psql_packet_contract_only(branches, plan.get("files")))
+    if not lot and not psql_full and chosen_set is None:
+        plan["psql_packet"] = {"contract_only": contract_only,
+                               "why": contract_only_why}
     for driver, (n_pr, n_other) in PARTS.items():
         selected = modules
         if driver == "psql" and lot:
             selected = psql_pr_modules(read_list(PILOT_FILE, modules, required=True),
                                        always)
+        elif driver == "psql" and contract_only:
+            # #11381 : paquet sans changement du pilote psql : le contrat seul.
+            selected = sorted(set(contract))
         elif driver == "psql" and not psql_full:
             # #3749 : hors lot (paquet, main, release), psql passe sa liste
             # pilote et tout le contrat ; la suite psql entière est nocturne.
@@ -3221,6 +3278,13 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
         plan["parts"][driver] = []
         if not skip:
             pending[driver] = (selected, n, weighed)
+    if contract_only and set(pending) == set(PARTS) and all(
+            w is not None for _, _, w in pending.values()):
+        counts = packet_driver_counts(
+            {d: w for d, (_, _, w) in pending.items()},
+            sum(n_other for _, n_other in PARTS.values()))
+        pending = {d: (s, counts[d], w) for d, (s, _, w) in pending.items()}
+        plan["psql_packet"]["parts"] = counts
     dealt: dict[str, list[tuple[str, float]]] = {}
     #: #11077 : la poussée sur main qui refait la suite complète (arbre non
     #: qualifié) tourne hébergée (`ubuntu-24.04` épinglée, hors flotte de 24 runners) :
@@ -3326,8 +3390,11 @@ def make_plan(event: str, card: dict | None, now: datetime.datetime | None = Non
                 and _pull_number(ref) in _parse_prio_prs(
                     os.environ.get("AMEESH_CI_PRIO_PRS", "")
                     if prio_prs is None else prio_prs))))
-    full_matrix = (len(plan["parts"].get("psycopg", [])) >= PARTS["psycopg"][1]
-                   and len(plan["parts"].get("psql", [])) >= PARTS["psql"][1])
+    #: #11381 : un paquet au contrat psql seul garde le pool entier, autrement
+    #: réparti (ex. 21 psycopg + 3 psql) : la matrice pleine se compte en total.
+    full_matrix = (sum(len(ps) for ps in plan["parts"].values())
+                   >= sum(n_other for _, n_other in PARTS.values())
+                   and all(plan["parts"].get(d) for d in PARTS))
     plan["conclusion"] = {
         "priority_pool": pool_prio,
         "full_matrix": full_matrix,
@@ -3623,9 +3690,17 @@ def summary(plan: dict) -> str:
                     f"~{psql_full_target_s():.0f} s under the {PSQL_FULL_PLAFOND_MIN} min "
                     f"job timeout; the 06Z window admits at most {PSQL_FULL_PARTS_MAX} "
                     f"parts ({PSQL_FULL_ADMISSIONS} × {PSQL_FULL_WAVES} waves, #8292)")
+        elif sel.get("mode") == "full" and (plan.get("psql_packet") or {}).get("contract_only"):
+            counts = plan["psql_packet"].get("parts") or {}
+            lines.append(f"* psql (#11381): contract only, {psql_n} module(s); the pilot "
+                         "list and the whole suite under psql run at night "
+                         f"(psql-nocturne.yml); pool {counts.get('psycopg', '?')} psycopg "
+                         f"+ {counts.get('psql', '?')} psql parts")
         elif sel.get("mode") == "full":
+            why = (plan.get("psql_packet") or {}).get("why")
             lines.append(f"* psql (#3749): pilot list + contract, {psql_n} module(s); "
-                         "the whole suite under psql runs at night (psql-nocturne.yml)")
+                         "the whole suite under psql runs at night (psql-nocturne.yml)"
+                         + (f" — {why}" if why else ""))
         if sel.get("mode") == "impacted":
             #: #10243 : le compte d'un lot a été relevé pour tenir sous le
             #: plafond du job ; le résumé dit de combien.

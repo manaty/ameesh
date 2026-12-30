@@ -6,6 +6,7 @@ import contextlib
 import dataclasses
 import io
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -17,7 +18,7 @@ from ameesh import adapters, db as db_mod, mail, registry
 from ameesh import runner as runner_mod
 from ameesh.runner import AgentWorker, Runner, attach_owner, run_attach
 
-from .support import FAKEBIN, PgTestCase
+from .support import FAKEBIN, PgTestCase, scaled
 
 #: Sentinelle du journal asynchrone. La file d'`ameesh.runner._journal` est
 #: FIFO : la voir traverser le puits prouve que tous les messages précédents
@@ -174,6 +175,34 @@ class AttachTest(_AgentFixture):
     def _env(self) -> dict:
         return {"AMEESH_BIN_DIR": FAKEBIN, "AMEESH_TEST_LOG": self.turns_log}
 
+    def _attach(self, *args, **kwargs) -> int:
+        """`run_attach` hors du fil principal (#11462).
+
+        Sur le fil principal, `run_attach` pose ses gestionnaires SIGTERM,
+        SIGHUP et SIGINT (#7121/#7676) pour le processus entier. Sous
+        `scripts/test-parts.py`, le SIGTERM de l'échéance d'une part (#8291)
+        visait alors le test en cours : l'attache sortait « detached » (3) et
+        le test rendait un échec au flux au lieu d'une part coupée, non
+        concluante (paquets #11447 et #11459 du 29/12, `restants` compris).
+        Ces tests ne portent pas sur les signaux : hors du fil principal,
+        aucun gestionnaire n'est posé, et l'arrêt du lanceur reste le sien.
+        """
+        resultat: list = []
+
+        def lance() -> None:
+            try:
+                resultat.append(run_attach(*args, **kwargs))
+            except BaseException as exc:  # noqa: BLE001 — relevé dans le test
+                resultat.append(exc)
+
+        fil = threading.Thread(target=lance, daemon=True, name="test-attach")
+        fil.start()
+        fil.join(timeout=scaled(120.0))
+        self.assertFalse(fil.is_alive(), "run_attach n'a pas rendu la main")
+        if isinstance(resultat[0], BaseException):
+            raise resultat[0]
+        return resultat[0]
+
     def test_attach_prend_le_bail_idle_puis_le_rend(self):
         """Un bail vivant sans tour en cours est repris : la réclamation
         automatique est suspendue, l'ancien exécuteur est fencé par l'epoch."""
@@ -212,7 +241,7 @@ class AttachTest(_AgentFixture):
             "UPDATE agent_registry SET status = 'running', "
             "status_text = 'tour en cours' WHERE name = 'att'")
         with mock.patch.dict(os.environ, self._env(), clear=False):
-            code = run_attach(self.cfg, self.db, "att", ttl=30)
+            code = self._attach(self.cfg, self.db, "att", ttl=30)
         self.assertEqual(code, 3)
         row = registry.get(self.db, "att")
         self.assertEqual(row["lease_owner"], "runner-actif")
@@ -239,16 +268,24 @@ class AttachTest(_AgentFixture):
             "UPDATE agent_registry SET status = 'running', current_prompt = 'tour en cours' "
             "WHERE name = 'att'")
 
+        avant = signal.getsignal(signal.SIGTERM)
+        pendant: list = []
+
         def finir() -> None:
             time.sleep(0.5)
+            # #11462 : pendant l'attente du tour, le SIGTERM du processus
+            # reste celui du lanceur (échéance d'une part, #8291)
+            pendant.append(signal.getsignal(signal.SIGTERM))
             self.db.execute(
                 "UPDATE agent_registry SET status = 'idle', current_prompt = NULL "
                 "WHERE name = 'att'")
 
         threading.Thread(target=finir, daemon=True).start()
         with mock.patch.dict(os.environ, self._env(), clear=False):
-            code = run_attach(self.cfg, self.db, "att", wait=True, ttl=30)
+            code = self._attach(self.cfg, self.db, "att", wait=True, ttl=30)
         self.assertEqual(code, 0)
+        self.assertEqual(pendant, [avant],
+                         "l'attache a pris le SIGTERM du processus de test")
         self.assertIsNone(registry.get(self.db, "att")["lease_owner"])
 
     def test_attach_cli_route(self):
@@ -278,7 +315,7 @@ class AttachTest(_AgentFixture):
                 mock.patch.object(registry, "renew",
                                   side_effect=db_mod.DbError("panne SQL")):
             debut = time.monotonic()
-            code = run_attach(self.cfg, self.db, "att", ttl=5)
+            code = self._attach(self.cfg, self.db, "att", ttl=5)
             ecoule = time.monotonic() - debut
         self.assertLess(ecoule, 30.0,
                         "la session interactive a survécu à l'échéance "

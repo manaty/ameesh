@@ -63,8 +63,9 @@ class Registre(unittest.TestCase):
         agents = {c.name for c in REAL.for_host_class("agents")}
         self.assertNotIn("vm-adapter", agents)
         self.assertNotIn("adapter-reinstall", agents)
+        # #11374 : adapter-catchup suit aussi le contrôleur (bureau-goal).
         self.assertEqual({"vm-adapter", "adapter-reinstall",
-                          "runtime-controleur"},
+                          "adapter-catchup", "runtime-controleur"},
                          {c.name for c in REAL.for_host_class("controleur")})
 
     def test_catchup_helper_stays_on_agent_vms(self):

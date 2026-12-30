@@ -327,7 +327,10 @@ def report(db, *, project: Optional[str] = None, since_ts: float, now: float,
 USAGE = """\
 usage: ameesh programme coverage <lot> [--json]
        ameesh programme choose <lot> --reason "…" [--as <actor>]
-       ameesh programme report [--project P] [--since 30d] [--json]"""
+       ameesh programme report [--project P] [--since 30d] [--json]
+       ameesh programme open <decision> [--depends F=P[,P…]]… [--as <actor>] [--json]
+       ameesh programme holds [--project P] [--since 30d] [--json]
+       ameesh programme lift-answered [--json]"""
 
 
 def main(argv=None) -> int:
@@ -351,6 +354,20 @@ def main(argv=None) -> int:
     rep.add_argument("--project", default=None)
     rep.add_argument("--since", default="30d", help="window, in days (30d)")
     rep.add_argument("--json", action="store_true")
+    # #11411 : tout le périmètre en une fois, holds typés et leur bilan
+    opened = sub.add_parser("open", help="create every lot of a signed programme at once")
+    opened.add_argument("decision", type=int)
+    opened.add_argument("--depends", action="append", default=[],
+                        help="<feature>=<prerequisite>[,…] (repeatable)")
+    opened.add_argument("--as", dest="actor", default=None)
+    opened.add_argument("--json", action="store_true")
+    held = sub.add_parser("holds", help="hold hours per project and cause")
+    held.add_argument("--project", default=None)
+    held.add_argument("--since", default="30d", help="window, in days (30d)")
+    held.add_argument("--json", action="store_true")
+    lift = sub.add_parser("lift-answered",
+                          help="lift the typed holds whose decision is no longer pending")
+    lift.add_argument("--json", action="store_true")
     if not argv or argv[0] == "help":
         parser.print_help()
         return 0
@@ -370,6 +387,9 @@ def main(argv=None) -> int:
             print("pilot choice recorded on #%d (programme %s, decision #%s)"
                   % (out["lot"], out["programme"], out["decision"]))
             return 0
+        if args.command in ("open", "holds", "lift-answered"):
+            from . import programme_holds
+            return _holds_command(cfg, db, args, now, programme_holds)
         days = str(args.since).strip().rstrip("dD")
         if not days.isdigit() or int(days) <= 0:
             print("refused: --since is a number of days (e.g. 30d)", file=sys.stderr)
@@ -391,3 +411,46 @@ def main(argv=None) -> int:
     except db_mod.DbError as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 1
+
+
+def _holds_command(cfg, db, args, now, holds) -> int:
+    """#11411 : `open`, `holds` et `lift-answered`."""
+    import sys
+    if args.command == "open":
+        actor = work.corrector(cfg, db, args.actor, what="programme open", history=False)
+        out = holds.open_programme(cfg, db, args.decision, depends=args.depends,
+                                   actor=actor, now=now)
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2, sort_keys=True))
+            return 0
+        print("programme %s (%s, decision #%d), part of #%d:"
+              % (out["programme"], out["project"], out["decision"], out["carrier"]))
+        for entry in out["lots"]:
+            print("  %-24s #%d %s%s" % (entry["feature"], entry["lot"],
+                                       "created" if entry["created"] else "existing",
+                                       " · depends on %s" % ", ".join(entry["depends"])
+                                       if entry["depends"] else ""))
+        return 0
+    if args.command == "lift-answered":
+        out = holds.lift_answered(cfg, db, now=now)
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2, sort_keys=True))
+        for entry in [] if args.json else out:
+            print("#%d: hold lifted, decision #%d %s"
+                  % (entry["lot"], entry["decision"], entry["state"]))
+        return 0
+    days = str(args.since).strip().rstrip("dD")
+    if not days.isdigit() or int(days) <= 0:
+        print("refused: --since is a number of days (e.g. 30d)", file=sys.stderr)
+        return 2
+    out = holds.report(cfg, db, project=args.project,
+                       since_ts=now - int(days) * 86400, now=now)
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2, sort_keys=True))
+        return 0
+    for name, row in out["projects"].items():
+        print("%s  %.1f h" % (name, row["hours"]))
+        for cause, entry in sorted(row["causes"].items(), key=lambda kv: -kv[1]["hours"]):
+            print("    %-10s %7.1f h  %3d hold(s)  %3d lot(s)"
+                  % (cause, entry["hours"], entry["holds"], len(entry["lots"])))
+    return 0
