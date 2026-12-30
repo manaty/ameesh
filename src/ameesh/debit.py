@@ -104,6 +104,13 @@ découpage, perte au reset par compte. `--check` sort aussi 2 quand un projet
 a au moins `file.repos_part` de ses agents réveillables au repos depuis
 `file.repos_s` (bloc mécanique du canon) et qu'aucun lot de découpage n'a moins
 d'une heure : une file vide n'est pas « rien à signaler ».
+
+#11512 : `--check` sort aussi 2 sur un **arrêt silencieux**
+(`silent_stops`, module `debit_silent`) : lot `validated` sans ligne
+`merge_queue` sur une cible à file, sans paquet depuis 2 h sur une cible à
+paquet, ou dont la branche a dépassé le gel ; lot `build` sous le hold de son
+porteur dont la réponse est arrivée depuis 15 min ; lot `qa` sans verdict sur
+son dernier gel depuis 75 min. Chaque ligne nomme le geste et qui le doit.
 """
 from __future__ import annotations
 
@@ -5384,6 +5391,14 @@ def _read(db, *, cfg, now, hours, wait_s, ci_hours, ci_slow_s, canons,
                    canon_repos=_canon_repos(cfg, unreadable),
                    plans=plans, proofs=proofs)
     annotate_candidate_causes(db, cfg, report, milestones, unreadable)
+    # #11512 : validé sans file ni paquet, hold de build répondu, qa sans
+    # verdict — trois arrêts que `--check` dit avec le geste dû.
+    from . import debit_silent
+    report["silent_stops"] = debit_silent.read(
+        db, cfg=cfg, report=report, items=items, milestones=milestones,
+        events=events, packets=packets, train_packets=train_packets, now=now,
+        unreadable=unreadable)
+    report["totals"]["silent_stops"] = len(report["silent_stops"])
     report["capacity"] = read_capacity(db, cfg=cfg, now=now, hours=hours, turns=turns,
                                        canons=canons, unreadable=unreadable,
                                        roadmap_notes=roadmap_notes,
@@ -5815,6 +5830,8 @@ def format_text(report: Mapping[str, Any]) -> str:
                 (report.get("throughput") or {}).get("merges_total", 0),
                 report.get("hours") or 0, totals.get("lots", 0))]
     lines.extend(_capacity_text(report.get("capacity")))
+    from . import debit_silent
+    lines.extend(debit_silent.format_lines(report.get("silent_stops")))
     waits = report.get("slow_waits") or []
     if waits:
         lines.append("")
@@ -6089,7 +6106,9 @@ def build_parser() -> argparse.ArgumentParser:
                              "due ; aucun « rien à signaler »), ou si un "
                              "projet a file.repos_part de ses agents réveillables "
                              "au repos sans lot de découpage de moins d'une heure "
-                             "(#3256)")
+                             "(#3256), ou sur un arrêt silencieux : validé sans "
+                             "file ni paquet ou tête déplacée, hold de build "
+                             "répondu, qa sans verdict (#11512)")
     parser.add_argument("--canon", action="append", default=None,
                         help="racine d'un canon à lire pour les appareils (répétable)")
     parser.add_argument("--installed", default=None,
@@ -6139,7 +6158,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(format_text(report))
         if args.check and (report["totals"].get("slow_waits")
-                           or report["totals"].get("capacity_alerts")):
+                           or report["totals"].get("capacity_alerts")
+                           or report["totals"].get("silent_stops")):
             return 2
         return 0
     except DebitError as exc:
