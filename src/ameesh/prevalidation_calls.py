@@ -1722,7 +1722,7 @@ def contract_fallback(prepared: Prepared, params, *, head: str, base: str,
     own_diff: list[str] = []
     for key, entry in own_impact.items():
         name = str(key)
-        if name in changed_tests or name in own_diff or name not in tree_modules:
+        if name in own_diff or name not in tree_modules:
             continue
         if isinstance(entry, (list, tuple)) and entry \
                 and str(entry[0]) in ("P0", "P1"):
