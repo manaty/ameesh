@@ -77,7 +77,7 @@ class GraceFollowsLiveLeaseTest(base.ReportTest):
                 self.report(cfg=cfg, now=now, holders=[
                     holder(expires_at=iso(now + 45.0))]).assert_not_called()
 
-    def test_lease_expired_beyond_the_margin_is_urgent(self):
+    def test_lease_expired_beyond_the_margin_sends_one_notice(self):
         cfg = self.cfg()
         self.assert_transient(self.report(cfg=cfg, now=NOW, holders=[holder()]))
         last = NOW + 600.0
@@ -86,7 +86,8 @@ class GraceFollowsLiveLeaseTest(base.ReportTest):
         # The lease stops being renewed: tolerated up to 645 + 60 = 705.
         self.report(cfg=cfg, now=last + 100.0, holders=[stale]).assert_not_called()
         self.report(cfg=cfg, now=last + 105.0, holders=[stale]).assert_not_called()
-        self.assert_urgent(self.report(cfg=cfg, now=last + 106.0, holders=[stale]))
+        # #11584: one notice per version and recipient; no second alert.
+        self.report(cfg=cfg, now=last + 106.0, holders=[stale]).assert_not_called()
 
     def test_held_closing_within_the_margin_then_released_is_not_urgent(self):
         cfg = self.cfg()
@@ -105,20 +106,21 @@ class GraceFollowsLiveLeaseTest(base.ReportTest):
         self.assertEqual(release._closing_staging_lock(
             {}, 100.0, [closing], live, base.AG1), None)
 
-    def test_held_closing_beyond_the_margin_is_urgent(self):
+    def test_held_closing_beyond_the_margin_sends_one_notice(self):
         cfg = self.cfg()
         self.assert_transient(self.report(cfg=cfg, now=NOW, holders=[holder()]))
         closing = holder(active=False, state="held", sha="",
                          expires_at=iso(NOW + 30.0))
         self.report(cfg=cfg, now=NOW + 90.0, holders=[closing]).assert_not_called()
-        self.assert_urgent(self.report(cfg=cfg, now=NOW + 91.0, holders=[closing]))
+        # #11584: one notice per version and recipient; no second alert.
+        self.report(cfg=cfg, now=NOW + 91.0, holders=[closing]).assert_not_called()
 
-    def test_held_lease_of_another_execution_stays_urgent(self):
+    def test_held_lease_of_another_execution_sends_no_second_notice(self):
         cfg = self.cfg()
         self.assert_transient(self.report(cfg=cfg, now=NOW, holders=[holder()]))
         orphan = holder(active=False, state="held", sha="",
                         execution="previous-execution")
-        self.assert_urgent(self.report(cfg=cfg, now=NOW + 10.0, holders=[orphan]))
+        self.report(cfg=cfg, now=NOW + 10.0, holders=[orphan]).assert_not_called()
 
     def test_pending_without_execution_adopts_its_execution(self):
         cfg = self.cfg()
@@ -196,7 +198,7 @@ class RealHolderShapesTest(base.ReportTest):
                 self.report(cfg=cfg, now=live + delay, holders=closing(
                     live + 45.0)).assert_not_called()
 
-    def test_held_of_another_lease_after_running_stays_urgent(self):
+    def test_held_of_another_lease_after_running_sends_no_second_notice(self):
         cfg = self.cfg()
         self.assert_transient(self.report(cfg=cfg, now=NOW,
                                           holders=running(NOW + 45.0)))
@@ -205,7 +207,8 @@ class RealHolderShapesTest(base.ReportTest):
                                    sha=real.OTHER),
             real.lease("staging-execution:%s:%s" % (real.AG1, "f" * 32)),
             expires=NOW + 45.0)
-        self.assert_urgent(self.report(cfg=cfg, now=NOW + 10.0, holders=other))
+        # #11584: one notice per version and recipient; no second alert.
+        self.report(cfg=cfg, now=NOW + 10.0, holders=other).assert_not_called()
 
     def test_an_anchor_stored_under_the_run_still_matches(self):
         slot = {"staging_transient_anchor": [[real.AG1, real.RUN]]}
