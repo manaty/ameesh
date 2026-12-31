@@ -3690,11 +3690,6 @@ def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
         lot_id = int(item["id"])
         number = int(issue["number"]) if issue else None
         is_owned = bool(issue and owned(item, issue))
-        if issue and not is_owned and (issue.get("state") or "").lower() == "closed":
-            refused_lots.add(lot_id)
-            report["issues"].append({"work_item": lot_id, "number": number,
-                                     "action": "unchanged", "changes": []})
-            continue
         group = groups.get(number) if number is not None else None
         if group is not None and group["rep"] != lot_id:
             # Ticket partagé : seul le représentant le tient (état, étiquettes,
@@ -3727,6 +3722,12 @@ def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
             continue
         if item.get("state") == "closed" and view.closing:
             stage_closings[lot_id] = view.closing.replace(" delivered", " completed")
+        if issue and not is_owned and (issue.get("state") or "").lower() == "closed":
+            # Keep third-party closed tickets intact while allowing the stage
+            # comment projector to retry a previously failed notification.
+            report["issues"].append({"work_item": lot_id, "number": number,
+                                     "action": "unchanged", "changes": []})
+            continue
         if issue is None and view.state == "closed":
             continue                    # jamais d'issue neuve pour un lot terminé
         for part in view.withheld:
