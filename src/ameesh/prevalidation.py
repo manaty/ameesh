@@ -51,6 +51,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -1842,7 +1843,9 @@ def add_parsers(work_sub, func) -> None:
         "prevalidate", help="#1770 : exécuter la sélection du canon sur une VM avant un gel")
     parser.add_argument("lot", type=int)
     parser.add_argument("--sha", required=True, help="tête candidate exacte")
-    parser.add_argument("--plan", required=True, help="plan L161f (scripts/test-plan.py)")
+    parser.add_argument("--plan", default="",
+                        help="plan L161f (scripts/test-plan.py) ; absent, le plan est "
+                             "calculé sur la tête avec la carte du gel (#11601)")
     parser.add_argument("--host", required=True, help="VM agents (jamais le poste local)")
     parser.add_argument("--profile", default="",
                         help="profil d'offload du guest (dépendances et base du projet)")
@@ -1857,6 +1860,32 @@ def add_parsers(work_sub, func) -> None:
     parser.add_argument("--remote", default="origin")
     parser.add_argument("--json", action="store_true")
     parser.set_defaults(func=func)
+
+
+def _prepare_plan(cfg, db, args, params):
+    """#11601 : le plan de la commande explicite, avec la carte du gel.
+
+    Un plan écrit à la main par ``scripts/test-plan.py plan`` sans ``--map``
+    ne porte aucune carte : la prévalidation explicite concluait toujours
+    ``card-missing``, sur tout hôte, alors que l'artefact ``carte`` était
+    publié. Sans ``--plan``, la commande relit la carte comme le gel
+    (``map_for`` : locale, sinon dernier artefact de la cible) et calcule le
+    plan dans un arbre détaché de la tête. Rend ``(Prepared, à nettoyer)``."""
+    from . import prevalidation_calls as calls
+    from . import work
+    repo = args.repo or "."
+    item = work.get(db, int(args.lot)) if db is not None else None
+    carte, cleanup = calls.map_for(calls._repo_slug(cfg, item), repo)
+    try:
+        prepared = calls.prepare(
+            repo, args.sha, args.base or calls.target_base(repo, item),
+            map_path=carte, project=args.project,
+            plan_script=getattr(params, "plan_script", None) or calls.DEFAULT_PLAN_SCRIPT)
+    except BaseException:
+        if cleanup:
+            shutil.rmtree(cleanup, ignore_errors=True)
+        raise
+    return prepared, cleanup
 
 
 def run(cfg, db, args) -> int:
@@ -1876,13 +1905,25 @@ def run(cfg, db, args) -> int:
         if params is None:
             raise PrevalidationError("block-missing",
                                      "aucun canon relu fourni (--canon-commit)")
-        report = validate(lot=args.lot, plan_path=args.plan, head=args.sha,
-                          host=args.host, profile=getattr(args, "profile", ""),
-                          params=params, base=args.base, repo=args.repo or "",
-                          published_ref=args.published_ref, remote=args.remote,
-                          project=args.project,
-                          canon_repo=args.canon_repo or args.repo or ".",
-                          canon_commit=args.canon_commit)
+        plan_path, repo, base = args.plan, args.repo or "", args.base
+        prepared, cleanup = None, ""
+        try:
+            if not plan_path:
+                prepared, cleanup = _prepare_plan(cfg, db, args, params)
+                plan_path, repo = prepared.path, prepared.tree
+                base = base or prepared.base
+            report = validate(lot=args.lot, plan_path=plan_path, head=args.sha,
+                              host=args.host, profile=getattr(args, "profile", ""),
+                              params=params, base=base, repo=repo,
+                              published_ref=args.published_ref, remote=args.remote,
+                              project=args.project,
+                              canon_repo=args.canon_repo or args.repo or ".",
+                              canon_commit=args.canon_commit)
+        finally:
+            if prepared is not None:
+                prepared.close()
+            if cleanup:
+                shutil.rmtree(cleanup, ignore_errors=True)
     except PrevalidationError as exc:
         if getattr(args, "json", False):
             print(json.dumps({"schema": REPORT_SCHEMA, "lot": args.lot,
