@@ -418,13 +418,20 @@ def _recorded_carriers(db, row: dict, marks) -> list[dict]:
     return out
 
 
-def _carrier_proof(carrier: dict, extra_heads=()) -> str:
+def _carrier_proof(carrier: dict, extra_heads=(), *, fresh_only: bool = False) -> str:
     """La preuve qui rattache la tête enregistrée à une tête connue du
     porteur : `composition` (même tête), `forward-fix` (note de correction
-    en avant au pilote au-dessus de cette composition), ou ""."""
+    en avant au pilote au-dessus de cette composition), ou "".
+
+    `fresh_only` (PR porteuse relue) : seules `extra_heads`, la tête fraîche
+    de la PR, font foi ; les têtes locales enregistrées peuvent être
+    périmées et ne prouvent rien contre une PR qui a avancé ou changé. Sans
+    tête fraîche lisible, aucune preuve n'est rendue."""
     from . import plan_git
 
-    heads = list(carrier.get("carrier_heads") or ())
+    heads: list[str] = []
+    if not fresh_only:
+        heads.extend(carrier.get("carrier_heads") or ())
     for head in extra_heads or ():
         sha = plan_git.commit_id(head)
         if sha and sha not in heads:
@@ -433,7 +440,7 @@ def _carrier_proof(carrier: dict, extra_heads=()) -> str:
     if not recorded:
         return ""
     if not heads:
-        return "composition"
+        return "" if fresh_only else "composition"
     if any(plan_git.same_commit(recorded, head) for head in heads):
         return "composition"
     notes = list(carrier.get("forward_notes") or ())
@@ -463,11 +470,12 @@ def carried_unit(db, cfg, row: dict, marks, *, gh=None, now: float | None = None
     preuve que la tête enregistrée est encore celle du porteur — même tête
     gelée/fusionnée/observée, ou correction en avant au pilote notée au
     paquet au-dessus de cette composition. L'état de la PR porteuse est relu
-    à l'instant de l'appel (sans passe à blanc) : une PR fusionnée est une
-    preuve de paquet livré, une PR close sans fusion n'en est pas une. Forge
-    illisible : l'état enregistré du porteur reste la preuve, sans silence
-    pour un porteur clos. Rend l'entrée du porteur avec `evidence` et
-    `merged`, ou None."""
+    à l'instant de l'appel (sans passe à blanc) : quand elle répond
+    lisiblement, seule sa tête fraîche prouve (jamais une tête locale
+    périmée) ; une PR fusionnée est une preuve de paquet livré, une PR close
+    sans fusion n'en est pas une. Forge illisible ou absente : l'état
+    enregistré du porteur reste la preuve, sans silence pour un porteur clos.
+    Rend l'entrée du porteur avec `evidence` et `merged`, ou None."""
     from . import plan_git, work, work_lifecycle as lifecycle
 
     candidates = _recorded_carriers(db, row, marks)
@@ -489,7 +497,13 @@ def carried_unit(db, cfg, row: dict, marks, *, gh=None, now: float | None = None
             if pr_state == "CLOSED":
                 continue
             if pr_state in ("OPEN", "MERGED"):
-                how = _carrier_proof(carrier, [fresh.get("head")])
+                # La tête fraîche de la PR seule prouve la composition : une
+                # tête locale périmée ne doit pas taire l'alerte d'une unité
+                # retirée ou d'une PR qui a changé sans correction notée.
+                fresh_head = plan_git.commit_id(fresh.get("head"))
+                if not fresh_head:
+                    continue
+                how = _carrier_proof(carrier, [fresh_head], fresh_only=True)
                 if how:
                     return dict(carrier, evidence=how, pr=fresh,
                                 merged=pr_state == "MERGED")

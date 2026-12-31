@@ -266,6 +266,38 @@ class PaquetGelTest(_SloBase):
         self.assertEqual((alerts[0]["waiting"] or {}).get("candidate", {}).get("code"),
                          "freeze-not-head")
 
+    def test_tete_fraiche_pr_divergente_garde_la_breche(self):
+        # Tête locale périmée = composition enregistrée A ; la PR porteuse a
+        # fusionné une autre tête B sans preuve de continuité de A vers B.
+        # La tête fraîche de la PR seule prouve : une tête locale ancienne
+        # ne tait pas l'alerte d'une unité retirée.
+        self.db.execute(
+            "UPDATE work_items SET branch_head = %s, branch_head_at ="
+            " to_timestamp(%s) WHERE id = %s",
+            (self.composition, self.GO, int(self.vehicle["id"])))
+        self.db.execute(
+            "UPDATE work_item_milestones SET sha = %s WHERE work_item_id = %s"
+            " AND kind = 'frozen'",
+            (self.composition, int(self.vehicle["id"])))
+        self.pr_head = self.published
+        self.merge_vehicle()
+        alerts = self.alerts()
+        self.assertEqual(len(alerts), 1, alerts)
+        self.assertEqual((alerts[0]["waiting"] or {}).get("candidate", {}).get("code"),
+                         "freeze-not-head")
+
+    def test_ancienne_note_vers_tete_historique_garde_la_breche(self):
+        # La tête locale observée et la note de correction pointent encore
+        # vers l'ancien sommet du porteur (forward) ; la PR porte désormais
+        # published, qu'aucune chaîne de notes ne prouve. La note historique
+        # ne doit pas taire la brèche.
+        self.pr_head = self.published
+        self.merge_vehicle()
+        alerts = self.alerts()
+        self.assertEqual(len(alerts), 1, alerts)
+        self.assertEqual((alerts[0]["waiting"] or {}).get("candidate", {}).get("code"),
+                         "freeze-not-head")
+
     def test_regel_apres_composition_garde_la_breche(self):
         self.db.execute(
             "INSERT INTO work_item_milestones (work_item_id, kind, at, sha, actor)"
