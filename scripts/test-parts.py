@@ -1630,24 +1630,33 @@ def run_parallel(args) -> int | None:
     ferme = threading.Event()  # la `fin` de la part est écrite
 
     def non_concluante(raison: str) -> list[str]:
-        """#8291 : la `fin` d'une part arrêtée avant son terme, avec les
-        modules restants ; rend ces modules.
+        """#8291 : la `fin` d'une part arrêtée avant son terme, avec ses
+        modules non terminés ; rend ces modules.
 
         Relecture mty-amh-impl-11 et ameesh-dev3 (B/P2) : un module ayant un
         seul résultat sortait des restants alors que ses autres tests
         n'avaient pas tourné. Un module reste tant qu'un de ses identifiants
-        attendus n'a pas de résultat terminal."""
+        attendus n'a pas de résultat terminal.
+
+        #11599 : `restants` ne nomme que les modules vraiment non joués
+        (aucun résultat) ; un module entamé dont des tests manquent est
+        `inacheves`. Les deux restent non concluants côté composeur."""
         with verrou:
             recus = list(evenements)
         termines = {e.get("test") for e in recus}
-        restants = [m for m in part if attendus.get(m, set()) - termines]
+        vus = {e.get("module") or _module_of_test_id(str(e.get("test") or ""))
+               for e in recus}
+        restants = [m for m in part if m not in vus]
+        inacheves = [m for m in part
+                     if m in vus and attendus.get(m, set()) - termines]
         if flow and not ferme.is_set():
             ferme.set()
-            flow.write("fin", statut="interrompu", raison=raison, restants=restants,
+            flow.write("fin", statut="interrompu", raison=raison,
+                       restants=restants, inacheves=inacheves,
                        comptes=dict(collections.Counter(e.get("statut") for e in recus)),
                        duree_s=round(time.monotonic() - debut, 1))
             flow.close()
-        return restants
+        return [m for m in part if m in set(restants) | set(inacheves)]
 
     def arreter(signum, _frame):
         for proc in procs:

@@ -251,9 +251,11 @@ class EcheanceTest(unittest.TestCase):
                          cwd=kw.get("cwd"))
         return lancer
 
-    def test_un_module_partiel_reste_et_un_module_termine_sort(self):
+    def test_un_module_partiel_reste_non_concluant_et_sort_des_restants(self):
         """Relecture mty-amh-impl-11 et ameesh-dev3 (B/P2) : t1 terminé et t2
-        coupé dans le même module le laissaient hors des restants."""
+        coupé dans le même module le laissaient hors des restants. #11599 :
+        `restants` ne nomme que les modules vraiment non joués ; le module
+        entamé est `inacheves`, toujours non concluant."""
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(REPO)
         unites = parts._unites_de(self.MODULES)
@@ -265,7 +267,8 @@ class EcheanceTest(unittest.TestCase):
         code, fin, sortie = self._couper(echeance=time.time() + 3.0,
                                          popen=self._partiel(garder))
         self.assertEqual(code, 1)
-        self.assertEqual(fin["restants"], [self.MODULES[1]])
+        self.assertEqual(fin["restants"], [])
+        self.assertEqual(fin["inacheves"], [self.MODULES[1]])
         self.assertIn("1 module(s) non terminé(s) sur 2", sortie)
 
     def test_la_part_annulee_par_le_job_laisse_sa_fin(self):
