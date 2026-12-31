@@ -65,6 +65,8 @@ test_l100_dev_cli  # CLI dispatch and alias calling conventions (#6264 h-03-18)
 test_l102_cli_vocab  # #6180: contrat du parseur CLI et vocabulaire des commandes
 test_l107_executor_contract  # #6180: contrat du stockage médié (régression #6090 h-13)
 test_l161c_failures_realtime  # CI failure attribution and live notifications (#6264 h-03-16)
+test_l161c_failures_realtime_2  # #11558: second part of its watcher cases
+test_l161c_failures_realtime_3  # #11558: third part of its watcher cases
 test_l31_orphans  # #749: orphan resources of a turn, lease and alert contract (the release red module)
 test_l50_group_orphan_work_items  # #749: orphan work items of a group reattached, lease contract
 test_l72_panne_de_base  # database outage and reconnection

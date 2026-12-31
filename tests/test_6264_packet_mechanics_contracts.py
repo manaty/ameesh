@@ -13,7 +13,8 @@ from tests.test_contract_plan import packet
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = {
-    'h-03-16': ('test_987_relance_hosted', 'test_l161c_failures_realtime'),
+    'h-03-16': ('test_987_relance_hosted', 'test_l161c_failures_realtime',
+                'test_l161c_failures_realtime_2', 'test_l161c_failures_realtime_3'),
     'h-03-17': ('test_1256_ci_runners',),
     'h-03-18': ('test_l100_dev_cli', 'test_1256_ci_runners', 'test_5655_action_download'),
     'h-05-23': ('test_503_contract',),
