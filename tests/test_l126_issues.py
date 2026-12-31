@@ -389,7 +389,7 @@ class LotIssuesTest(_Base):
         for lot in lots:
             self.assertTrue(work.events_noted(self.db, lot["id"],
                                              "mirror marker removed: %s#50" % PUBLIC))
-            self.assertIsNone(work.get(self.db, lot["id"])["issue_ref"])
+            self.assertNotEqual(work.get(self.db, lot["id"])["issue_ref"], PUBLIC + "#50")
 
     def test_issue_ref_effacee_ne_readopte_pas_le_marqueur(self):
         lot = work.add(self.db, title="Detached", app="web", issue_ref=PUBLIC + "#50")
@@ -403,12 +403,18 @@ class LotIssuesTest(_Base):
         issue = self.issue(PUBLIC, "External")
         self.assertEqual(issue["body"], "before\n<!-- ameesh:work=999999 -->\n\nafter")
         self.assertEqual(issue["labels"], ["bug"])
-        self.assertIsNone(work.get(self.db, lot["id"])["issue_ref"])
+        new_ref = work.get(self.db, lot["id"])["issue_ref"]
+        self.assertTrue(new_ref)
+        self.assertNotEqual(new_ref, PUBLIC + "#50")
         self.assertTrue(work.events_noted(self.db, lot["id"],
                                          "mirror marker removed: %s#50" % PUBLIC))
         self.gh.reset_calls()
         self.project()
         self.assertEqual(self.gh.writes(), [])
+        issue["body"] += "\n<!-- ameesh:work=%d -->" % lot["id"]
+        self.project()
+        self.assertNotIn("ameesh:work=%d" % lot["id"], issue["body"])
+        self.assertEqual(work.get(self.db, lot["id"])["issue_ref"], new_ref)
 
     def test_issue_externe_fermee_ne_recoit_aucune_ecriture(self):
         lot = work.add(self.db, title="Different", app="web", issue_ref=PUBLIC + "#51")
@@ -418,6 +424,53 @@ class LotIssuesTest(_Base):
              "labels": ["bug"], "state": "closed", "state_reason": "not_planned"})
         self.project()
         self.assertEqual(self.gh.writes(), [])
+        self.assertEqual(self.issue(PUBLIC, "External")["body"], body)
+
+    def test_miroir_historique_mise_a_jour_et_reouverture(self):
+        lot = work.add(self.db, title="Legacy", app="web", body="avant")
+        self.project()
+        issue = self.issue(PUBLIC, "Legacy")
+        issue["created_at"] = "2099-01-01T00:00:00Z"
+        self.db.execute("DELETE FROM work_item_events WHERE work_item_id = %s AND note LIKE %s",
+                        (lot["id"], "mirror issue created:%"))
+        work.close(self.db, lot["id"], abandoned=True, actor="test")
+        self.project()
+        self.assertEqual(issue["state"], "closed")
+        closed_stamp = issue["body"].splitlines()[0]
+        work.reopen(self.db, lot["id"], note="reopened for test", actor="test")
+        self.db.execute("UPDATE work_items SET priority = 1 WHERE id = %s", (lot["id"],))
+        self.project()
+        self.assertEqual(issue["state"], "open")
+        self.assertIn("high priority", issue["body"])
+        self.assertNotEqual(issue["body"].splitlines()[0], closed_stamp)
+
+    def test_crash_historique_adopte_marqueur_postérieur_au_lot(self):
+        lot = work.add(self.db, title="Legacy", app="web")
+        self.gh.repo(PUBLIC)["issues"].append(
+            {"id": 9504, "number": 54, "title": "Legacy", "created_at": "2099-01-01T00:00:00Z",
+             "body": "<!-- ameesh:work=%d -->" % lot["id"], "labels": [], "state": "open"})
+        self.project()
+        self.assertEqual(work.get(self.db, lot["id"])["issue_ref"], PUBLIC + "#54")
+        self.assertEqual(len(self.gh.repo(PUBLIC)["issues"]), 1)
+
+    def test_marqueur_sur_issue_anterieure_reste_externe(self):
+        lot = work.add(self.db, title="Legacy", app="web", issue_ref=PUBLIC + "#54")
+        body = "human\n<!-- ameesh:work=%d -->" % lot["id"]
+        self.gh.repo(PUBLIC)["issues"].append(
+            {"id": 9504, "number": 54, "title": "External", "created_at": "2000-01-01T00:00:00Z",
+             "body": body, "labels": [], "state": "closed"})
+        self.project()
+        self.assertEqual(self.gh.writes(), [])
+        self.assertEqual(self.issue(PUBLIC, "External")["body"], body)
+
+    def test_crash_historique_ignore_issue_anterieure(self):
+        lot = work.add(self.db, title="Legacy", app="web")
+        body = "human\n<!-- ameesh:work=%d -->" % lot["id"]
+        self.gh.repo(PUBLIC)["issues"].append(
+            {"id": 9504, "number": 54, "title": "External", "created_at": "2000-01-01T00:00:00Z",
+             "body": body, "labels": [], "state": "open"})
+        self.project()
+        self.assertNotEqual(work.get(self.db, lot["id"])["issue_ref"], PUBLIC + "#54")
         self.assertEqual(self.issue(PUBLIC, "External")["body"], body)
 
     def test_reference_externe_prime_sur_un_autre_miroir(self):
