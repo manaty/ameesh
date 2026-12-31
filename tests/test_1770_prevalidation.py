@@ -126,6 +126,31 @@ class SelectionTest(unittest.TestCase):
         sel = pv.selection(plan, head=A)
         self.assertEqual(sel.causes, ("card-stale",))
 
+    def test_carte_fraiche_chemin_non_classe_refusee_selection_unsafe(self):
+        # #11603 : une carte fraîche dont le plan ne couvre pas le diff n'est
+        # pas périmée ; le motif est une sélection non sûre (repli inchangé).
+        plan = plan_sain()
+        plan["map"] = {
+            "commit": B, "used": False, "age_h": 0.0, "stale": False,
+            "problem": "chemin non classé: .ameesh/staging-migrations.json",
+        }
+        sel = pv.selection(plan, head=A)
+        self.assertEqual(sel.causes, ("selection-unsafe",))
+        self.assertNotIn("card-stale", sel.causes)
+        self.assertIn("chemin non classé", sel.why)
+
+    def test_carte_fraiche_outillage_sql_modifie_refusee_selection_unsafe(self):
+        # #11603 : même règle pour l'outillage SQL modifié, carte fraîche.
+        plan = plan_sain()
+        plan["map"] = {
+            "commit": B, "used": False, "age_h": 0.0, "stale": False,
+            "problem": "outillage SQL modifié: scripts/migrate-tests.sh",
+        }
+        sel = pv.selection(plan, head=A)
+        self.assertEqual(sel.causes, ("selection-unsafe",))
+        self.assertNotIn("card-stale", sel.causes)
+        self.assertIn("outillage SQL modifié", sel.why)
+
     def test_repli_suite_complete_refuse(self):
         plan = plan_sain()
         plan["selection"] = {"mode": "full", "why": "fondation modifiée",
