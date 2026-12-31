@@ -3558,8 +3558,11 @@ def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
     by_number = {int(i["number"]): i for i in issues if i.get("number") is not None}
     markers: dict = {}
     for issue in sorted(issues, key=lambda i: int(i.get("number") or 0)):
-        match = _WORK_MARKER_RE.search(issue.get("body") or "")
-        if match:
+        seen = set()
+        for match in _WORK_MARKER_RE.finditer(issue.get("body") or ""):
+            if match.group(1) in seen:
+                continue
+            seen.add(match.group(1))
             markers.setdefault(int(match.group(1)), []).append(
                 dict(issue, _recorded=match.group(2)))
     lots = {int(i["id"]): i for i in feed}
@@ -3572,14 +3575,50 @@ def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
                 "detail": "work item unknown to this mesh: issue left as is"})
             continue
         lots[lot_id] = item
+    journal = st.work.events_noted("issue_ref ", 0.0, ids=list(lots)) if lots else []
+    creations = st.work.events_noted("mirror issue created: ", 0.0, ids=list(lots)) if lots else []
+    cleared = {}
+    for event in journal:
+        match = re.fullmatch(r"issue_ref (.+) → —", event.get("note") or "")
+        if match:
+            cleared[int(event["work_item_id"])] = match.group(1).casefold()
+        else:
+            cleared.pop(int(event["work_item_id"]), None)
+    created = {(int(e["work_item_id"]), e["note"][len("mirror issue created: "):].casefold())
+               for e in creations}
     elsewhere = {r.casefold() for r in settings.projects.values()} - {repo.casefold()}
     mine: list = []
+    detach_plans = []
+    detach_by_number = {}
     for lot_id, item in sorted(lots.items()):
         ref = _ref_parts(item.get("issue_ref"))
         here = bool(ref) and ref[0].casefold() == repo.casefold()
         if ref and not here and ref[0].casefold() in elsewhere:
             continue                    # suivi dans le dépôt d'un autre projet
         candidates = markers.get(lot_id, [])
+        if not (item.get("issue_ref") or "").strip() and lot_id in cleared:
+            for stale in candidates:
+                stale_ref = ("%s#%d" % (repo, int(stale["number"]))).casefold()
+                if stale_ref == cleared[lot_id]:
+                    number = int(stale["number"])
+                    plan = detach_by_number.get(number)
+                    body = plan["payload"]["body"] if plan else stale.get("body") or ""
+                    cleaned = _WORK_MARKER_RE.sub(
+                        lambda m: "" if int(m.group(1)) == lot_id else m.group(0), body)
+                    if plan is None:
+                        entry = {"work_item": lot_id, "number": number,
+                                 "action": "update", "changes": ["marker"]}
+                        report["issues"].append(entry)
+                        plan = {"entry": entry, "item": item, "payload": {}, "labels": [],
+                                "detached_items": []}
+                        detach_by_number[number] = plan
+                        detach_plans.append(plan)
+                    plan["payload"]["body"] = cleaned
+                    plan["detached_items"].append(lot_id)
+            continue
+        # A marker on its own does not prove that the mirror created the issue.
+        candidates = [i for i in candidates if (here and int(i["number"]) == ref[1])
+                      or (lot_id, ("%s#%d" % (repo, int(i["number"]))).casefold()) in created]
         if not (here or candidates
                 or (lot_project(item) or "").casefold() == project.casefold()):
             continue
@@ -3588,6 +3627,12 @@ def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
         opened = [i for i in candidates if (i.get("state") or "").lower() == "open"]
         referenced = next((i for i in opened if here and int(i["number"]) == ref[1]), None)
         issue = referenced or (opened[0] if opened else candidates[0] if candidates else None)
+        # A manually designated external request remains authoritative even if
+        # another ticket happens to carry a marker for the same work item.
+        if here and ref[1] in by_number and (lot_id, ("%s#%d" % (repo, ref[1])).casefold()) not in created:
+            issue = next((i for i in candidates if int(i["number"]) == ref[1]),
+                         dict(by_number[ref[1]], _recorded=None))
+            candidates = [i for i in candidates if int(i["number"]) == ref[1]]
         if issue is None and here and ref[1] in by_number \
                 and not _WORK_MARKER_RE.search(by_number[ref[1]].get("body") or ""):
             issue = dict(by_number[ref[1]], _recorded=None)
@@ -3617,7 +3662,7 @@ def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
     guard = make_guard(settings, hosts=[h for h in hosts if h], forge_hosts=forge_hosts,
                        private=private, target=repo)
 
-    plans: list[dict] = []
+    plans: list[dict] = detach_plans
     creates = 0
     # #2130/D : l'ensemble géré est celui du PROJET — l'union des libellés de
     # toutes les révisions admises. Un transfert admet deux révisions : le
@@ -3632,6 +3677,12 @@ def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
     for item, issue in mine:
         lot_id = int(item["id"])
         number = int(issue["number"]) if issue else None
+        owned = bool(issue and (lot_id, ("%s#%d" % (repo, number)).casefold()) in created)
+        if issue and not owned and (issue.get("state") or "").lower() == "closed":
+            refused_lots.add(lot_id)
+            report["issues"].append({"work_item": lot_id, "number": number,
+                                     "action": "unchanged", "changes": []})
+            continue
         group = groups.get(number) if number is not None else None
         if group is not None and group["rep"] != lot_id:
             # Ticket partagé : seul le représentant le tient (état, étiquettes,
@@ -3737,6 +3788,8 @@ def project_lots(db, gh, project: str, repo: str, *, dry_run: bool = False,
             payload["body"] = marker + "\n" + view.body
         elif issue.get("_recorded") != _stamp(want):
             payload["body"] = _restamp(issue.get("body"), marker)
+        if not owned:
+            payload.pop("body", None)
         if not payload:
             continue
         # A restamp preserves the existing GitHub body. It may contain text
@@ -3922,6 +3975,15 @@ def _execute(db, st, gh_repo: "_Repo", report: dict, plan: dict) -> None:
             _remember_ref(db, st, gh_repo, report, plan["item"], entry["number"], created=True)
             return
         gh_repo.update(int(entry["number"]), plan["payload"])
+        for detached_id in plan.get("detached_items", []):
+            try:
+                work_mod.note(db, detached_id,
+                              "mirror marker removed: %s#%d" % (gh_repo.repo, entry["number"]),
+                              actor="github-mirror", once=True)
+            except Exception as exc:  # noqa: BLE001 - GitHub update already succeeded
+                report["errors"].append({"work_item": detached_id,
+                                         "number": entry["number"],
+                                         "action": "marker_note", "detail": _one_line(exc)})
     except GithubRateLimited:
         raise
     except GithubError as exc:
@@ -3940,6 +4002,13 @@ def _remember_ref(db, st, gh_repo: "_Repo", report: dict, item: dict, number: in
     lot_id = int(item["id"])
     repo = gh_repo.repo
     ref = "%s#%d" % (repo, int(number))
+    if created:
+        try:
+            work_mod.note(db, lot_id, "mirror issue created: " + ref, actor="github-mirror")
+        except Exception as exc:  # noqa: BLE001 - never adopt without durable provenance
+            report["errors"].append({"work_item": lot_id, "number": int(number),
+                                     "action": "creation_provenance", "detail": _one_line(exc)})
+            return
     current = (item.get("issue_ref") or "").strip() or None
     if current and current.casefold() == ref.casefold():
         return
