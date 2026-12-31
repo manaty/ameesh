@@ -1224,6 +1224,52 @@ class CollectionTest(unittest.TestCase):
         self.assertIn("information → lot note and wake its author", instruction)
         self.assertNotIn("wake its assignee", instruction)
 
+    def test_duplicate_or_fixed_answer_must_close_the_ticket_not_just_comment(self):
+        # #11608: a watch reply "duplicate of a delivered fix" / "fixed in
+        # version X" left the ticket open because only a comment was asked for.
+        event = watch.collect(Api(comments=[comment()]), SUB, NOW)[0]
+        entry = dict(issue_ref="acme/app#1", kind="issue",
+                     url="https://github.com/acme/app/issues/1",
+                     delivered_at=NOW - 3700, agent="watcher")
+        texts = {
+            "digest": watch.digest(SUB, [event]),
+            "instruction": watch.instruction(SUB, event, []),
+            "reminder": watch.reminder([entry], NOW),
+            "escalation": watch.escalation("app", [entry], NOW),
+        }
+        for name, text in texts.items():
+            with self.subTest(message=name):
+                self.assertIn("duplicate of an already fixed/delivered ticket", text)
+                self.assertIn("close the ticket", text)
+                self.assertIn("state_reason not_planned for a duplicate", text)
+                self.assertIn("completed for a delivered fix", text)
+                self.assertIn("never a comment alone", text)
+                self.assertIn("lot with issue_ref", text)
+        self.assertIn("information → lot note and wake its author", texts["digest"])
+        self.assertIn("question → answer on the ticket", texts["instruction"])
+        for name, text in texts.items():
+            with self.subTest(closure_rule=name):
+                self.assertIn("not proof while the ticket stays open", text)
+        for name in ("reminder", "escalation"):
+            with self.subTest(proof_rule=name):
+                self.assertIn("only once the ticket is actually closed",
+                              texts[name])
+
+    def test_closure_claim_detection_keeps_ordinary_answers_distinct(self):
+        for text in (
+                "Duplicate of #6474, fixed by lot #8268 and delivered in 1.74.0",
+                "Fixed on main, released in v1.74.0",
+                "Doublon de #6474, corrigé en 1.74.0",
+                "Corrigé dans la version 1.74.0, livré en production"):
+            with self.subTest(closure=text):
+                self.assertTrue(watch.CLOSURE_CLAIM.search(text))
+        for text in (
+                "Answered: the setting lives in the project card",
+                "Please retry with the new flag and tell us the result",
+                "Merci, voici l'information demandée"):
+            with self.subTest(ordinary=text):
+                self.assertIsNone(watch.CLOSURE_CLAIM.search(text))
+
     def test_digest_is_bounded_and_every_entry_keeps_its_link(self):
         events = watch.collect(Api([issue(n) for n in range(1, 4)]), SUB, NOW)
         text = watch.digest(SUB, events)
