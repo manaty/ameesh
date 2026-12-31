@@ -18,7 +18,6 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from unittest import mock
 
@@ -591,11 +590,19 @@ class HealthAndRetryTest(unittest.TestCase):
             self.assertEqual(budget.timeout(10, rollback=True), 0.0)
 
     def test_run_child_timeout_kills_process_group(self):
-        started = time.monotonic()
-        code, _out, _err = h.run_child(
-            ["/bin/sh", "-c", "sleep 30 & wait"], timeout=0.3)
-        self.assertEqual(code, 124)
-        self.assertLess(time.monotonic() - started, 5.0)
+        with tempfile.TemporaryDirectory() as temp:
+            marker = Path(temp) / "pid"
+            code, _out, _err = h.run_child(
+                ["/bin/sh", "-c",
+                 "sleep 30 & echo $! > %s; wait" % marker],
+                timeout=0.3)
+            self.assertEqual(code, 124)
+            child = int(marker.read_text().strip())
+            proc = Path("/proc") / str(child)
+            if proc.exists():
+                state = (proc / "stat").read_text().rsplit(
+                    ")", 1)[1].split()[0]
+                self.assertEqual(state, "Z")
 
 
 class NoDriftLotTest(unittest.TestCase):
