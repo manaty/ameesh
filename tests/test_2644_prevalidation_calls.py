@@ -626,6 +626,25 @@ class OwnDiffReaderFallbackTest(unittest.TestCase):
                   "fins_par_part": {pv.part_label(chosen.parts[0]): "succes"}})
         self.assertEqual(proof["verdicts"][pv.VERDICT_LOT]["state"], "green")
 
+    def test_reader_also_p0_from_target_drift_is_not_lost(self):
+        # #11572 (relecture mty-amh-impl-11, c4c12c672) : un lecteur du diff
+        # propre classé P0 par la dérive de la cible quitte `changed_tests`
+        # au filtrage du diff propre ; il reste dû dans `own_diff`.
+        block = replace(params(hosts=("vm1",)),
+                        contracts=("tests/parts/toujours.txt",))
+        parameters = calls.Parameters(params=block, repo="/canon",
+                                      commit="c" * 40, project="ameesh")
+        prepared = calls.prepare(self.repo.root, self.head, self.base)
+        self.addCleanup(prepared.close)
+        prepared.plan["classes"]["test_8549_ci_hosts"] = ["P0", "target drift"]
+        fallback = calls.contract_fallback(prepared, parameters,
+                                           head=self.head, base=self.base)
+        self.assertIsNotNone(fallback)
+        self.assertIn("test_8549_ci_hosts", fallback["own_impacted"])
+        parts = prepared.plan["parts"]["psycopg"]
+        self.assertIn("test_8549_ci_hosts", parts[0]["modules"])
+        self.assertEqual(parts[0]["modules"].count("test_8549_ci_hosts"), 1)
+
 
 class CommitProbeTest(unittest.TestCase):
     def test_the_probe_keeps_no_lazy_fetch_and_the_bound(self):

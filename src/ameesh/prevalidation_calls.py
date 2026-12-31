@@ -1719,15 +1719,19 @@ def contract_fallback(prepared: Prepared, params, *, head: str, base: str,
     #: même classés P1. Sans eux, le repli sautait test_8549_ci_hosts sur un
     #: changement de tests/parts/toujours.txt (#11557) : rouge en CI de paquet.
     own_impact = plan.get("own_impact") if isinstance(plan.get("own_impact"), dict) else {}
-    own_diff: list[str] = []
-    for key, entry in own_impact.items():
-        name = str(key)
-        if name in changed_tests or name in own_diff or name not in tree_modules:
-            continue
-        if isinstance(entry, (list, tuple)) and entry \
-                and str(entry[0]) in ("P0", "P1"):
-            own_diff.append(name)
-    own_diff.sort()
+
+    def own_readers(exclude) -> list[str]:
+        out: list[str] = []
+        for key, entry in own_impact.items():
+            name = str(key)
+            if name in exclude or name in out or name not in tree_modules:
+                continue
+            if isinstance(entry, (list, tuple)) and entry \
+                    and str(entry[0]) in ("P0", "P1"):
+                out.append(name)
+        return sorted(out)
+
+    own_diff = own_readers(set(changed_tests))
     #: #7823 : diff lu, seuls les tests que le lot change lui-même comptent.
     #: Les P0 d'un plan jugé depuis le commit de la carte portent toute la
     #: dérive de `main` (247 modules le 18/11 pour #7813) : le repli jouait
@@ -1750,6 +1754,11 @@ def contract_fallback(prepared: Prepared, params, *, head: str, base: str,
                    if name in stems or any(stem.endswith("/" + name)
                                            for stem in stems))
         changed_tests = sorted(own)
+        #: #11572 (relecture mty-amh-impl-11, c4c12c672) : un lecteur du diff
+        #: propre classé P0 par la dérive de la cible quitte `changed_tests`
+        #: au filtrage ci-dessus ; `own_diff` ne l'exclut qu'après ce
+        #: filtrage, avec les seuls tests que le lot change lui-même.
+        own_diff = own_readers(set(changed_tests))
         taken = set(changed_tests) | set(own_diff) | set(required) | set(transverse)
         queues, durations = _importer_queues(prepared, head, changes,
                                              tree_modules, deadline=deadline)
