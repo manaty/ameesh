@@ -114,6 +114,10 @@ MAX_JSON = 1024 * 1024
 MAX_DB_OUTPUT = 4 * 1024 * 1024
 MAX_SCRIPT = 1024 * 1024
 RETRY_S = 900
+#: A pending restart proof allows bounded recovery starts: a transient
+#: failure is retried on the next pass, but after this many proven failed
+#: starts the marker stops authorizing a start (no endless minute loop).
+RECOVERY_MAX_FAILURES = 3
 #: A rolled-back or red-health commit is retried only after this long delay
 #: (or immediately when a new commit is attested): never reinstall/restart
 #: the same commit every 15 minutes.
@@ -1202,10 +1206,13 @@ def restart_marker_proof(marker):
     """Whether a marker still holds a pending restart-stop proof.
 
     ``was_active: true`` records that the unit was running before the
-    helper's stop.  The proof authorizes at most one recovery start: once a
-    recovery was attempted (``recovered_at``) or the unit was seen active
-    again (``consumed_at``), a later stop may be voluntary and must never
-    be undone by the helper.
+    helper's stop.  The proof authorizes bounded recovery starts: ``recovered_at``
+    is only written once a start succeeded, and ``consumed_at`` once the unit
+    was seen active again (healthy health check); either one makes the proof
+    inactive so a later voluntary stop is never undone.  A proven failed start
+    increments ``recovery_failures`` and stays retryable until the bounded
+    count is reached; an intention interrupted before start does not consume
+    the proof.
     """
     if not isinstance(marker, dict) or marker.get('was_active') is not True:
         return False
@@ -1213,6 +1220,9 @@ def restart_marker_proof(marker):
         return False
     if (marker.get('recovered_at') is not None
             or marker.get('consumed_at') is not None):
+        return False
+    failures = marker.get('recovery_failures')
+    if isinstance(failures, int) and failures >= RECOVERY_MAX_FAILURES:
         return False
     return True
 
@@ -1251,7 +1261,7 @@ def consume_restart_proof(*, base=None, now=None):
         return None
     if marker.get('consumed_at') is not None:
         return marker
-    if not restart_marker_proof(marker) and marker.get('recovered_at') is None:
+    if marker.get('was_active') is not True:
         return marker
     updated = dict(marker)
     updated['consumed_at'] = time.time() if now is None else now
@@ -1270,26 +1280,38 @@ def consume_restart_proof_for(marker, *, base=None, now=None):
 
 
 def start_recovery(*, base=None, budget=None, rollback=False, now=None):
-    """Attempt the one recovery start authorized by a pending proof.
+    """Attempt a bounded recovery start authorized by a pending proof.
 
-    ``recovered_at`` is persisted before the ``start`` call, so a failed or
-    interrupted recovery is never retried in a loop for the same marker; a
-    successful start also consumes the proof (``consumed_at``).  Returns
+    The intent (``recovery_intent_at``) is persisted before the ``start``
+    call, but only a successful start writes the proof of start
+    (``recovered_at``) and consumes the marker (``consumed_at``).  An
+    interruption before or during the start call therefore leaves the proof
+    pending for the next pass (if the start did happen, the next pass sees
+    the unit active and consumes it without starting again).  A proven failed
+    start increments ``recovery_failures`` and stays retryable until the
+    bounded count, then the marker stops authorizing starts.  Returns
     ``(marker, started)`` with ``started`` None when no attempt was allowed.
     """
     path = restart_marker_path(base)
     marker = read_restart_marker(path)
     if not restart_marker_proof(marker):
         return marker, None
-    attempted = dict(marker)
-    attempted['recovered_at'] = time.time() if now is None else now
-    write_atomic(attempted, path, prefix='.restart-')
+    stamp = time.time() if now is None else now
+    intent = dict(marker)
+    intent['recovery_intent_at'] = stamp
+    write_atomic(intent, path, prefix='.restart-')
     started = bool(start_runtime(budget=budget, rollback=rollback))
-    updated = attempted
+    updated = dict(intent)
     if started:
-        updated = dict(attempted)
-        updated['consumed_at'] = time.time() if now is None else now
-        write_atomic(updated, path, prefix='.restart-')
+        updated['recovered_at'] = stamp
+        updated['consumed_at'] = stamp
+    else:
+        failures = marker.get('recovery_failures')
+        if not isinstance(failures, int) or failures < 0:
+            failures = 0
+        updated['recovery_failures'] = failures + 1
+        updated['recovery_failed_at'] = stamp
+    write_atomic(updated, path, prefix='.restart-')
     return updated, started
 
 

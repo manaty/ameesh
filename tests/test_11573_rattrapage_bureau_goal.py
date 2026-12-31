@@ -585,7 +585,7 @@ class CatchupFlowTest(unittest.TestCase):
         self.assertEqual(receipt["runtime"]["relance"]["code"], 124)
         self.assertTrue(receipt["runtime"]["relance"]["start"])
 
-    def test_failed_recovery_start_is_not_retried_in_a_loop(self):
+    def test_transient_recovery_start_failure_is_retried_on_next_pass(self):
         running = [True]
         starts = []
 
@@ -622,8 +622,11 @@ class CatchupFlowTest(unittest.TestCase):
         self.assertTrue(marker_path.exists())
         saved = json.loads(marker_path.read_text())
         self.assertIs(saved["was_active"], True)
-        self.assertIsInstance(saved.get("recovered_at"), float)
-        self.assertFalse(h.restart_marker_proof(saved))
+        self.assertIsInstance(saved.get("recovery_intent_at"), float)
+        self.assertIsInstance(saved.get("recovery_failed_at"), float)
+        self.assertEqual(saved.get("recovery_failures"), 1)
+        self.assertIsNone(saved.get("recovered_at"))
+        self.assertTrue(h.restart_marker_proof(saved))
 
         def start_ok(**kwargs):
             starts.append(True)
@@ -633,14 +636,12 @@ class CatchupFlowTest(unittest.TestCase):
         second, code2 = self.run_execute(
             self.fake_adapter("ok"), health=health, previous=first,
             start_runtime=start_ok, unit_active=False)
-        self.assertEqual((second["verdict"], code2),
-                         ("sante-non-concluante", 3))
-        self.assertFalse(running[0])
-        self.assertEqual(starts, [False])
+        self.assertEqual((second["verdict"], code2), ("ok", 0))
+        self.assertTrue(running[0])
+        self.assertEqual(starts, [False, True])
         self.assertEqual(second["runtime"]["state"], "deja")
-        self.assertTrue(marker_path.exists())
-        self.assertFalse(h.restart_marker_proof(
-            json.loads(marker_path.read_text())))
+        self.assertTrue(second["runtime"]["relance"]["recovery"])
+        self.assertFalse(marker_path.exists())
 
     def test_interrupted_process_after_stop_persists_marker_and_next_pass_recovers(self):
         """Témoin #60678 : tuer le processus après le stop, sans reçu final."""
@@ -841,8 +842,8 @@ class CatchupFlowTest(unittest.TestCase):
         self.assertIs(seen[0]["was_active"], True)
         self.assertFalse((self.state / h.RESTART_FILE).exists())
 
-    def test_consumed_proof_is_not_revived_by_new_commit(self):
-        """B #274101 : une preuve déjà tentée/consumée ne revit pas."""
+    def test_pending_proof_survives_failed_attempt_and_new_commit(self):
+        """B #60683/#274112 : une preuve non consommée reste en attente."""
         self._installed_at_b()
         starts = []
         seen = []
@@ -875,16 +876,14 @@ class CatchupFlowTest(unittest.TestCase):
             health=rouge, installer=installer, start_runtime=start_fail,
             unit_active=False)
         self.assertEqual((receipt["verdict"], code), ("sante-ko", 1))
-        # La tentative de reprise fait une fois pour la preuve A ; le
-        # marqueur du nouveau passage B ne la rejoue pas.
         self.assertEqual(starts, [False])
         self.assertEqual(len(seen), 1)
         self.assertEqual(seen[0]["sha"], B)
-        self.assertIs(seen[0]["was_active"], False)
+        self.assertIs(seen[0]["was_active"], True)
         saved = json.loads((self.state / h.RESTART_FILE).read_text())
         self.assertEqual(saved["sha"], B)
-        self.assertIs(saved["was_active"], False)
-        self.assertFalse(h.restart_marker_proof(saved))
+        self.assertIs(saved["was_active"], True)
+        self.assertTrue(h.restart_marker_proof(saved))
 
     def test_marker_persist_preserves_earlier_was_active_proof(self):
         h.persist_restart_marker(A, NOW - 30, "relancer", True,
@@ -1241,6 +1240,126 @@ class HealthAndRetryTest(unittest.TestCase):
         marker = json.loads((state / h.RESTART_FILE).read_text())
         self.assertIs(marker["was_active"], True)
         self.assertIsInstance(marker.get("consumed_at"), float)
+        self.assertFalse(h.restart_marker_proof(marker))
+
+    def test_recovery_interrupted_before_start_emission_retries_next_pass(self):
+        state = self.root / "interrupt-before-start"
+        state.mkdir()
+        receipt = state / "catchup.json"
+        h.persist_restart_marker(B, NOW, "relancer", True, base=state)
+
+        class Killed(SystemExit):
+            pass
+
+        def start_killed(**kwargs):
+            raise Killed(137)
+
+        out = io.StringIO()
+        with mock.patch.object(h, "BASE", state), \
+                mock.patch.object(h, "RECEIPT", receipt), \
+                mock.patch.object(h, "unit_state", return_value="inactive"), \
+                mock.patch.object(h, "start_runtime", side_effect=start_killed), \
+                mock.patch.object(h, "read_active_release",
+                                  side_effect=h.Refused("unreadable")), \
+                contextlib.redirect_stdout(out):
+            with self.assertRaises(Killed):
+                h.run_locked()
+        marker = json.loads((state / h.RESTART_FILE).read_text())
+        self.assertIs(marker["was_active"], True)
+        self.assertIsInstance(marker.get("recovery_intent_at"), float)
+        self.assertIsNone(marker.get("recovered_at"))
+        self.assertIsNone(marker.get("recovery_failures"))
+        self.assertTrue(h.restart_marker_proof(marker))
+
+        starts = []
+        out = io.StringIO()
+        with mock.patch.object(h, "BASE", state), \
+                mock.patch.object(h, "RECEIPT", receipt), \
+                mock.patch.object(h, "unit_state", return_value="inactive"), \
+                mock.patch.object(
+                    h, "start_runtime",
+                    side_effect=lambda **kw: starts.append(kw) or True), \
+                mock.patch.object(h, "read_active_release",
+                                  side_effect=h.Refused("unreadable")), \
+                contextlib.redirect_stdout(out):
+            code = h.run_locked()
+        self.assertEqual(code, 3)
+        self.assertEqual(len(starts), 1)
+        marker = json.loads((state / h.RESTART_FILE).read_text())
+        self.assertIsInstance(marker.get("recovered_at"), float)
+        self.assertIsInstance(marker.get("consumed_at"), float)
+        self.assertFalse(h.restart_marker_proof(marker))
+
+    def test_transient_recovery_start_failure_retries_next_pass(self):
+        state = self.root / "transient-start"
+        state.mkdir()
+        receipt = state / "catchup.json"
+        h.persist_restart_marker(B, NOW, "relancer", True, base=state)
+        starts = []
+        out = io.StringIO()
+        with mock.patch.object(h, "BASE", state), \
+                mock.patch.object(h, "RECEIPT", receipt), \
+                mock.patch.object(h, "unit_state", return_value="inactive"), \
+                mock.patch.object(
+                    h, "start_runtime",
+                    side_effect=lambda **kw: starts.append(False) or False), \
+                mock.patch.object(h, "read_active_release",
+                                  side_effect=h.Refused("unreadable")), \
+                contextlib.redirect_stdout(out):
+            code1 = h.run_locked()
+        self.assertEqual(code1, 3)
+        self.assertEqual(starts, [False])
+        marker = json.loads((state / h.RESTART_FILE).read_text())
+        self.assertIs(marker["was_active"], True)
+        self.assertIsInstance(marker.get("recovery_intent_at"), float)
+        self.assertIsInstance(marker.get("recovery_failed_at"), float)
+        self.assertEqual(marker.get("recovery_failures"), 1)
+        self.assertIsNone(marker.get("recovered_at"))
+        self.assertTrue(h.restart_marker_proof(marker))
+
+        out = io.StringIO()
+        with mock.patch.object(h, "BASE", state), \
+                mock.patch.object(h, "RECEIPT", receipt), \
+                mock.patch.object(h, "unit_state", return_value="inactive"), \
+                mock.patch.object(
+                    h, "start_runtime",
+                    side_effect=lambda **kw: starts.append(True) or True), \
+                mock.patch.object(h, "read_active_release",
+                                  side_effect=h.Refused("unreadable")), \
+                contextlib.redirect_stdout(out):
+            code2 = h.run_locked()
+        self.assertEqual(code2, 3)
+        self.assertEqual(starts, [False, True])
+        marker = json.loads((state / h.RESTART_FILE).read_text())
+        self.assertIsInstance(marker.get("recovered_at"), float)
+        self.assertIsInstance(marker.get("consumed_at"), float)
+        self.assertFalse(h.restart_marker_proof(marker))
+
+    def test_recovery_start_failures_are_bounded(self):
+        state = self.root / "bounded-start"
+        state.mkdir()
+        receipt = state / "catchup.json"
+        h.persist_restart_marker(B, NOW, "relancer", True, base=state)
+        starts = []
+        for _ in range(h.RECOVERY_MAX_FAILURES + 1):
+            out = io.StringIO()
+            with mock.patch.object(h, "BASE", state), \
+                    mock.patch.object(h, "RECEIPT", receipt), \
+                    mock.patch.object(h, "unit_state",
+                                      return_value="inactive"), \
+                    mock.patch.object(
+                        h, "start_runtime",
+                        side_effect=lambda **kw: starts.append(False) or False), \
+                    mock.patch.object(h, "read_active_release",
+                                      side_effect=h.Refused("unreadable")), \
+                    contextlib.redirect_stdout(out):
+                code = h.run_locked()
+            self.assertEqual(code, 3)
+        self.assertEqual(len(starts), h.RECOVERY_MAX_FAILURES)
+        marker = json.loads((state / h.RESTART_FILE).read_text())
+        self.assertEqual(marker.get("recovery_failures"),
+                         h.RECOVERY_MAX_FAILURES)
+        self.assertIsNone(marker.get("recovered_at"))
         self.assertFalse(h.restart_marker_proof(marker))
 
     def test_transient_db_failure_does_not_overwrite_receipt(self):

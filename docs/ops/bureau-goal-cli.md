@@ -237,22 +237,29 @@ rattrapage manuel :
   persiste atomiquement dans `/opt/ameesh-bureau-goal-catchup/restart.json`
   l'intention et l'état actif (`sha`, `was_active`, étape, date) : la preuve
   survit à une erreur ou à une interruption du processus après le stop, avant
-  le reçu final. Elle n'autorise qu'une seule tentative de reprise et n'est
-  jamais rejouée en boucle : `recovered_at` est écrit atomiquement avant le
-  `systemctl --user start`, et la preuve est consommée (`consumed_at`) dès que
-  l'unité est vue active après la relance du helper (santé saine, ou start de
-  reprise réussi), quel que soit le verdict de l'adaptateur ; une unité déjà
-  active consomme la preuve sans start. Seule une unité `inactive` est
-  reprise, jamais `failed`, `deactivating` ni `maintenance` (arrêt volontaire
-  en cours ou unité cassée ne sont pas l'arrêt du helper). Si le stop coupé
-  laisse l'unité `inactive`, le helper la redémarre explicitement
-  (`systemctl --user start`, sous `bureau`) dès le début du passage suivant —
-  avant la lecture de la release active, avant les filtres de report et
-  indépendamment du SHA attesté (lecture base en échec ou nouvelle release
-  comprise) — même sans reçu précédent, tant que cette preuve est en attente.
-  Une nouvelle preuve n'écrase jamais une preuve `was_active: true` encore en
-  attente, même pour un autre commit ; une preuve déjà tentée ou consommée
-  n'est pas reportée sur le marqueur suivant ;
+  le reçu final. L'intention de reprise (`recovery_intent_at`) est écrite
+  avant le `systemctl --user start`, mais la preuve de démarrage
+  (`recovered_at`) et la consommation (`consumed_at`) ne sont écrites qu'après
+  un start réussi ; une interruption avant ou pendant l'appel laisse donc la
+  preuve en attente pour le passage suivant (si le start a eu lieu, l'unité
+  vue active consomme la preuve sans nouveau start). Un échec prouvé du start
+  (`recovery_failures`, `recovery_failed_at`) reste retentable au passage
+  suivant jusqu'à la borne `RECOVERY_MAX_FAILURES` (3), au-delà de laquelle le
+  marqueur n'autorise plus de start : jamais de boucle d'un start par minute.
+  La preuve est aussi consommée (`consumed_at`) dès que l'unité est vue active
+  après la relance du helper (santé saine, ou start de reprise réussi), quel
+  que soit le verdict de l'adaptateur ; une unité déjà active consomme la
+  preuve sans start. Seule une unité `inactive` est reprise, jamais `failed`,
+  `deactivating` ni `maintenance` (arrêt volontaire en cours ou unité cassée
+  ne sont pas l'arrêt du helper). Si le stop coupé laisse l'unité `inactive`,
+  le helper la redémarre explicitement (`systemctl --user start`, sous
+  `bureau`) dès le début du passage suivant — avant la lecture de la release
+  active, avant les filtres de report et indépendamment du SHA attesté
+  (lecture base en échec ou nouvelle release comprise) — même sans reçu
+  précédent, tant que cette preuve est en attente. Une nouvelle preuve
+  n'écrase jamais une preuve `was_active: true` encore en attente, même pour
+  un autre commit ; une preuve `recovered_at`/`consumed_at` ou épuisée n'est
+  pas reportée sur le marqueur suivant ;
 - elle lance le helper root existant
   `/usr/local/sbin/ameesh-vm-adapter-catchup` (forme `vX.Y.Z <sha>` quand
   l'attestation porte l'étiquette, sinon `--staging <sha>`) ;
@@ -285,7 +292,7 @@ rattrapage manuel :
   lecture de la base n'écrase pas le reçu (le report en cours est conservé),
   le marqueur `restart.json` n'est effacé qu'après un passage conclu `ok` ou
   `a-jour`, mais sa preuve est consommée dès que l'unité est revue active ou
-  après une tentative de reprise.
+  après une reprise réussie.
 
 Le lot `#10438` (`empreinte:ameesh:deploiement:…`) ne s'ouvre plus que si
 l'automatisme échoue au-delà de sa borne : la minuterie passe chaque minute
