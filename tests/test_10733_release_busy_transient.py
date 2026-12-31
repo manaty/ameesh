@@ -145,7 +145,7 @@ class ReportTest(unittest.TestCase):
         self.assertIs(send.call_args.kwargs.get("urgent"), True)
         self.assertNotIn("transitoire", body)
 
-    def test_same_tag_active_sequence_sends_one_notice_across_grace(self):
+    def test_same_tag_active_sequence_alarms_after_lease_plus_margin(self):
         cfg = self.cfg()
         first = self.report(
             cfg=cfg, now=NOW,
@@ -153,14 +153,17 @@ class ReportTest(unittest.TestCase):
                             expires_at=iso(NOW + 30.0))])
         self.assert_called_once_info(first)
         self.assertIn("Coupure 1.46.0 faite", first.call_args.args[3])
-        # #11584: the version's notice is delivered once per recipient; a
-        # grace following the renewed lease (1120 + 60 = 1180) never mails
-        # the same version again, even past that grace.
+        # #10851: the grace follows the renewed lease (1120 + 60 = 1180),
+        # never the first one; urgent only once that lease lapsed past it.
         renewed = holder(sha=SHA, state="running", expires_at=iso(NOW + 120.0))
         self.report(cfg=cfg, holders=[renewed], now=NOW + 91.0).assert_not_called()
         boundary = self.report(cfg=cfg, holders=[renewed], now=NOW + 180.0)
         boundary.assert_not_called()
-        self.report(cfg=cfg, holders=[renewed], now=NOW + 181.0).assert_not_called()
+        urgent = self.report(cfg=cfg, holders=[renewed], now=NOW + 181.0)
+        urgent.assert_called_once()
+        self.assertIn("déjà taguée", urgent.call_args.args[3])
+        self.assertIn("Aucun second tag", urgent.call_args.args[3])
+        self.assertIs(urgent.call_args.kwargs.get("urgent"), True)
         again = self.report(cfg=cfg, holders=[renewed], now=NOW + 182.0)
         again.assert_not_called()
 
@@ -213,30 +216,36 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(first.call_count + second.call_count, 1)
         self.assert_transient(first if first.call_count else second)
 
-    def test_lock_beyond_lease_plus_margin_sends_one_notice(self):
+    def test_lock_beyond_lease_plus_margin_alarms_urgent_once(self):
         cfg = self.cfg()
         live = self.report(cfg=cfg, holders=[holder(expires_at=iso(NOW + 30.0))],
                            now=NOW)
         self.assert_transient(live)
-        # #11584: one notice per version and recipient, even once the renewed
-        # lease (1120 + 60 = 1180) stops being renewed.
+        # #10851: the renewed lease (1120) moves the grace to 1180; once it
+        # stops being renewed, still transient at 1180, urgent at 1181.
         renewed = holder(expires_at=iso(NOW + 120.0))
         self.report(cfg=cfg, holders=[renewed], now=NOW + 91.0).assert_not_called()
         boundary = self.report(cfg=cfg, holders=[renewed], now=NOW + 180.0)
         boundary.assert_not_called()
-        self.report(cfg=cfg, holders=[renewed], now=NOW + 181.0).assert_not_called()
+        urgent = self.report(cfg=cfg, holders=[renewed], now=NOW + 181.0)
+        urgent.assert_called_once()
+        body = urgent.call_args.args[3]
+        self.assertIn("déjà taguée", body)
+        self.assertIn("Aucun second tag", body)
+        self.assertIs(urgent.call_args.kwargs.get("urgent"), True)
+        self.assertNotIn("transitoire.", body)
         again = self.report(cfg=cfg, holders=[renewed], now=NOW + 182.0)
         again.assert_not_called()
 
-    def test_holder_dead_or_gone_after_information_sends_no_second_notice(self):
+    def test_holder_dead_or_gone_after_information_alarms_urgent(self):
         cfg = self.cfg()
         live = self.report(cfg=cfg, holders=[holder(expires_at=iso(NOW + 30.0))],
                            now=NOW)
         self.assert_transient(live)
-        # #11584: the version already had its notice; the dead holder stays
-        # a fresh-state urgency (test_no_holders_is_urgent) but does not
-        # repeat the version's notice.
-        self.report(cfg=cfg, holders=[], now=NOW + 10.0).assert_not_called()
+        gone = self.report(cfg=cfg, holders=[], now=NOW + 10.0)
+        gone.assert_called_once()
+        self.assertIs(gone.call_args.kwargs.get("urgent"), True)
+        self.assertIn("Détenteur du verrou non lisible", gone.call_args.args[3])
 
     def test_expired_lease_is_urgent(self):
         send = self.report(holders=[holder(expires_at=iso(NOW - 1.0))])

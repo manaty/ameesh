@@ -113,8 +113,9 @@ class HandoffReportTest(base.ReportTest):
                          expires_at=iso(NOW + 150.0))
         self.report(cfg=cfg, now=NOW + 60.0, holders=[relayed]).assert_not_called()
         self.report(cfg=cfg, now=NOW + 140.0, holders=[relayed]).assert_not_called()
-        # #11584: the version already had its notice; no repeat at expiry.
-        self.report(cfg=cfg, now=NOW + 141.0, holders=[relayed]).assert_not_called()
+        urgent = self.report(cfg=cfg, now=NOW + 141.0, holders=[relayed])
+        urgent.assert_called_once()
+        self.assertIs(urgent.call_args.kwargs.get("urgent"), True)
 
     def test_new_holder_after_the_deadline_sends_no_second_notice(self):
         cfg = self.cfg()
