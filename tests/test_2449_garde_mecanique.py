@@ -175,6 +175,7 @@ POSITIVE = {
     "deployed.staging_missed_releases": "STAGING_MISSED_RELEASES = 2\n",
     "deployed.root_age_seconds": "ROOT_AGE_SECONDS = 86400\n",
     "deployed.poste_missed_releases": "POSTE_MISSED_RELEASES = 2\n",
+    "deployed.bureau_goal_catchup_age_seconds": "BUREAU_GOAL_CATCHUP_AGE_SECONDS = 9600\n",
     "session.max_tokens": "SESSION_MAX_TOKENS = 150000\n",
     "session.max_tokens_by_harness":
         'SESSION_MAX_TOKENS_BY_HARNESS = {"codex": 2000000}\n',

@@ -198,6 +198,18 @@ def _beyond(report: cr.Report, pair: cr.Pair,
         return False, "poste éteint ou non attesté en ligne"
     if not _liable(pair):
         return False, "hôte reportable §14, aucun lot de pose"
+    proof = (report.bureau_catchup or {}).get(pair.host) or {}
+    if (pair.placement == "staging" and pair.component in
+            ("runtime-controleur", "vm-adapter") and proof.get("active") is True):
+        receipt = proof.get("receipt") or {}
+        if (report.release and receipt.get("sha") == report.release.sha
+                and receipt.get("verdict") in ("sante-ko", "refus-repete")):
+            return True, "reçu de rattrapage en échec : %s" % receipt["verdict"]
+        if pair.age_s is None:
+            return False, "âge du retard inconnu"
+        limit = bounds.bureau_goal_catchup_age_seconds
+        return pair.age_s > limit, "retard de %d s, borne automatique %d s" % (
+            int(pair.age_s), limit)
     if pair.placement in ("staging", "poste"):
         count = missed_releases(report, pair)
         if count is None:

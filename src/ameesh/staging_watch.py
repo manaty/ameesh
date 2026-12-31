@@ -1674,7 +1674,10 @@ def vm_adapter_status(tick, sha, canon_ref, *, now, descends=None, tag=None):
                 running=live, installed=installed, version=data.get('version'),
                 canon_ref=data.get('canon_ref'), tick_id=(tick or {}).get('id'),
                 tick_ts=(tick or {}).get('ts'), tag=tag, detail=detail,
-                catchup=data.get('catchup_helper') is True)
+                catchup=data.get('catchup_helper') is True,
+                bureau_catchup=(bool(tick) and 0 <= now - float(tick.get('ts') or 0) <= EXECUTOR_TICK_MAX_S
+                                and isinstance(data.get('bureau_catchup'), dict)
+                                and data['bureau_catchup'].get('active') is True))
 
 
 def _newest_staging_sha(attested) -> str:
@@ -1709,10 +1712,11 @@ def vm_adapter_findings(tick, attested, canon_ref, *, now, descends=None,
         # #11110 : l'outil de rattrapage, une fois posé (sonde du worker), est
         # le geste ; R3 n'est plus que son repli.
         from . import vm_adapter
-        following = ('taguée %s : rattrapage dû au geste root, %s. '
+        following = ('taguée %s : %s. '
                      'Jamais en dessous.'
                      % (tag, vm_adapter.catchup_guidance(
-                         tag, sha, posed=status['catchup'], now=now)))
+                         tag, sha, posed=status['catchup'], now=now,
+                         automatic=status['bureau_catchup'])))
     else:
         following = 'sans tag: en retard, attend tag. Jamais en dessous.'
     return [dict(schema='ameesh-alert/1', type='vm_adapter_drift', agent=None,

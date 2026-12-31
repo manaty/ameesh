@@ -168,6 +168,19 @@ class WorkerDriftTest(unittest.TestCase):
         self.assertLess(detail.index('ameesh-vm-adapter-catchup'),
                         detail.index('ameesh-vm-adapter-reinstall v2.5.1'))
 
+    def test_automatic_timer_changes_release_guidance_only_when_proven(self):
+        evidence = tick(canon_ref='old', catchup_helper=True)
+        evidence['data']['bureau_catchup'] = {'active': True, 'receipt': None}
+        alert, = self.findings(evidence, tag='v2.5.1')
+        self.assertIn('rattrapage automatique attendu (#11573)', alert['detail'])
+        self.assertLess(alert['detail'].index('automatique attendu'),
+                        alert['detail'].index('en repli seulement'))
+        evidence['data']['bureau_catchup']['active'] = None
+        alert, = self.findings(evidence, tag='v2.5.1')
+        self.assertNotIn('automatique attendu', alert['detail'])
+        self.assertIn('sudo -n /usr/local/sbin/ameesh-vm-adapter-catchup',
+                      alert['detail'])
+
     def test_unproven_catchup_keeps_r3(self):
         # Sonde absente (ancien worker), négative ou illisible : R3 seul.
         for value in (None, False, 'true'):

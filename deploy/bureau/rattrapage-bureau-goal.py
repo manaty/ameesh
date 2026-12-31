@@ -1821,6 +1821,20 @@ def _emit(value, *, receipt=True):
     print(json.dumps(value, ensure_ascii=False, sort_keys=True), flush=True)
 
 
+def mark_repeated_refusal(receipt, previous):
+    """Count consecutive refusals for the same active release only."""
+    if receipt.get('verdict') != 'refus':
+        return
+    previous_count = (previous.get('refus_consecutifs', 1)
+                      if isinstance(previous, dict)
+                      and previous.get('sha') == receipt.get('sha')
+                      and previous.get('verdict') == 'refus' else 0)
+    if (not isinstance(previous_count, int) or isinstance(previous_count, bool)
+            or previous_count < 1):
+        previous_count = 0
+    receipt['refus_consecutifs'] = previous_count + 1
+
+
 def retry_wait(previous, sha, *, now, force=False):
     """Whether an identical failed commit must wait before a new attempt.
 
@@ -1918,6 +1932,7 @@ def run_locked(*, force=False):
             if isinstance(marker, dict):
                 receipt['restart'] = marker
         code = 1
+    mark_repeated_refusal(receipt, previous)
     _emit(receipt)
     return code
 

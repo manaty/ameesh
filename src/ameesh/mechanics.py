@@ -222,7 +222,7 @@ TRAIN_RUN_UNFINDABLE_SECONDS = 30 * 60
 #: #10438 : bornes de déploiement par chemin de pose (étude #10426 V4).
 #: Bloc absent = aucun lot de déploiement ; présent, chaque borne est requise.
 _DEPLOYED_KEYS = ("staging_missed_releases", "root_age_seconds",
-                  "poste_missed_releases")
+                  "poste_missed_releases", "bureau_goal_catchup_age_seconds")
 #: #5005 : routage temporaire des prises automatiques.
 _AUTO_TAKE_KEYS = ("excluded_families", "expire")
 #: #4448 : clés du bloc optionnel `session` (rotation par harnais) ; #6046 :
@@ -392,11 +392,13 @@ class DeployedBounds:
     staging_missed_releases: int
     root_age_seconds: int
     poste_missed_releases: int
+    bureau_goal_catchup_age_seconds: int
 
     def to_dict(self) -> dict:
         return {"staging_missed_releases": self.staging_missed_releases,
                 "root_age_seconds": self.root_age_seconds,
-                "poste_missed_releases": self.poste_missed_releases}
+                "poste_missed_releases": self.poste_missed_releases,
+                "bureau_goal_catchup_age_seconds": self.bureau_goal_catchup_age_seconds}
 
 
 @dataclass(frozen=True)
@@ -1592,7 +1594,10 @@ def _deployed(value, where: str) -> DeployedBounds:
                                        where + ".root_age_seconds"),
         poste_missed_releases=_positive_int(
             data.get("poste_missed_releases"),
-            where + ".poste_missed_releases"))
+            where + ".poste_missed_releases"),
+        bureau_goal_catchup_age_seconds=_positive_int(
+            data.get("bureau_goal_catchup_age_seconds"),
+            where + ".bureau_goal_catchup_age_seconds"))
 
 
 def _auto_take(value, where: str, families: tuple[str, ...]) -> AutoTake:

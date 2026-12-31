@@ -140,7 +140,41 @@ def catchup_posed(path=CATCHUP_HELPER):
             and stat.S_IMODE(info.st_mode) == 0o755)
 
 
-def catchup_guidance(tag, sha, *, posed, now=None):
+def bureau_catchup_probe(path=Path('/opt/ameesh-bureau-goal-catchup/catchup.json')):
+    """Publish only timer state and the receipt's non-sensitive metadata."""
+    try:
+        result = subprocess.run(
+            ['systemctl', 'is-active', 'ameesh-bureau-goal-catchup.timer'],
+            capture_output=True, text=True, timeout=5, check=False)
+        state = result.stdout.strip()
+        active = True if result.returncode == 0 and state == 'active' else (
+            False if state in ('inactive', 'failed', 'activating', 'deactivating') else None)
+    except (OSError, subprocess.SubprocessError):
+        active = None
+    receipt = None
+    try:
+        with open(path, encoding='utf-8') as stream:
+            data = json.load(stream)
+        if (isinstance(data, dict) and
+                data.get('schema') == 'ameesh-bureau-goal-catchup/1'):
+            verdict, sha, at = data.get('verdict'), data.get('sha'), data.get('at')
+            count = data.get('refus_consecutifs')
+            if (verdict == 'refus' and isinstance(count, int)
+                    and not isinstance(count, bool) and count >= 2):
+                verdict = 'refus-repete'
+            if (verdict in ('ok', 'a-jour', 'sante-ko', 'refus',
+                            'refus-repete', 'sante-non-concluante', 'reporte')
+                    and isinstance(sha, str)
+                    and re.fullmatch(r'[0-9a-f]{40}', sha)
+                    and isinstance(at, (int, float)) and not isinstance(at, bool)
+                    and math.isfinite(at)):
+                receipt = {'verdict': verdict, 'sha': sha, 'at': at}
+    except (OSError, ValueError, UnicodeError):
+        pass
+    return {'active': active, 'receipt': receipt}
+
+
+def catchup_guidance(tag, sha, *, posed, now=None, automatic=False):
     """#11110 : le geste de rattrapage de l'adaptateur pour une release taguée.
 
     Outil de rattrapage posé (sonde du worker) : le prescrire, avec l'étiquette
@@ -148,6 +182,9 @@ def catchup_guidance(tag, sha, *, posed, now=None):
     échéance) reste nommé en repli. Pose non prouvée : R3 seul, comme avant.
     """
     fallback = r3_reinstall_guidance(tag, now=now)
+    if automatic is True:
+        return ('rattrapage automatique attendu (#11573) ; en repli seulement, ' +
+                catchup_guidance(tag, sha, posed=posed, now=now))
     if posed is not True or not (isinstance(sha, str)
                                  and re.fullmatch(r'[0-9a-f]{40}', sha)):
         return fallback
@@ -164,7 +201,8 @@ def publish_worker_tick(cfg, db, results, *, failure=None):
                 'venv': os.path.basename(venv),
                 'running_venv': RUNNING_VENV,
                 'canon_ref': staging_executor.canon_commit(cfg), 'results': results,
-                'failure': failure, 'catchup_helper': catchup_posed()}
+                'failure': failure, 'catchup_helper': catchup_posed(),
+                'bureau_catchup': bureau_catchup_probe()}
         storage.of(db).events.record(WORKER_TICK_EVENT, 'vm-adapter:worker', None, data)
     except Exception as exc:
         print('VM adapter tick publication unavailable: ' + type(exc).__name__)

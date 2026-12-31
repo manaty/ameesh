@@ -41,7 +41,7 @@ A12, B12, C12 = A[:12], B[:12], C[:12]
 NOW = 2_000_000_000.0
 BOUNDS = mechanics.DeployedBounds(staging_missed_releases=1,
                                   root_age_seconds=86400,
-                                  poste_missed_releases=1)
+                                  poste_missed_releases=1, bureau_goal_catchup_age_seconds=9600)
 
 
 def make_venv(base, sha12, version):
@@ -1520,3 +1520,16 @@ class InstallationFilesTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RepeatedRefusalTest(unittest.TestCase):
+    def test_only_consecutive_refusals_of_same_release_count(self):
+        receipt = {'sha': A, 'verdict': 'refus'}
+        h.mark_repeated_refusal(receipt, None)
+        self.assertEqual(receipt['refus_consecutifs'], 1)
+        second = {'sha': A, 'verdict': 'refus'}
+        h.mark_repeated_refusal(second, receipt)
+        self.assertEqual(second['refus_consecutifs'], 2)
+        other = {'sha': B, 'verdict': 'refus'}
+        h.mark_repeated_refusal(other, second)
+        self.assertEqual(other['refus_consecutifs'], 1)
