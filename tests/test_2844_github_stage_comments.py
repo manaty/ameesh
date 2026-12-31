@@ -88,7 +88,15 @@ class StageCommentsTest(unittest.TestCase):
         self.events = [{"id": 1, "state": "build", "created_ts": 1, "note": "private"}]
         self.marks = []
         self.st = SimpleNamespace(work=SimpleNamespace(
-            milestones=lambda *_: self.marks, events=lambda *_: self.events))
+            milestones=lambda *_: self.marks, events=lambda *_: self.events,
+            events_noted=lambda prefix, *_a, **_k: [
+                n for n in self.notes if n["note"].startswith(prefix)]))
+        # #11612 : la provenance d'une création est journalisée sur le lot (hors base ici)
+        self.notes = []
+        notes = mock.patch.object(pg.work_mod, "note", side_effect=lambda _db, lot, text, **_k:
+                                  self.notes.append({"work_item_id": lot, "note": text}))
+        notes.start()
+        self.addCleanup(notes.stop)
         self.gh = FakeGh()
         self.gh.repo(REPO)["visibility"] = "private"
         self.gh.repo(REPO)["issues"].append({"id": 9007, "number": 7, "title": "Export",

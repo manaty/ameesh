@@ -421,8 +421,16 @@ class InstallerTest(unittest.TestCase):
                 elif kind == 'fifo':
                     os.mkfifo(path)
                 elif kind == 'socket':
+                    # #11614: sun_path tient en 108 octets ; sous un TMPDIR
+                    # long, le chemin absolu dépasse (« AF_UNIX path too
+                    # long »). Lier un nom relatif depuis le répertoire.
                     channel = socket.socket(socket.AF_UNIX)
-                    channel.bind(str(path))
+                    cwd = os.getcwd()
+                    os.chdir(path.parent)
+                    try:
+                        channel.bind(path.name)
+                    finally:
+                        os.chdir(cwd)
                 else:
                     path.symlink_to(self.installer.BASE / 'lib', target_is_directory=True)
                 with self.subTest(kind=kind), self.assertRaises(ValueError):
@@ -431,7 +439,8 @@ class InstallerTest(unittest.TestCase):
             finally:
                 if channel:
                     channel.close()
-                path.unlink()
+                if path.is_symlink() or path.exists():
+                    path.unlink()
 
     def test_missing_socket_still_stops_instances_and_removes_service(self):
         self.install()
