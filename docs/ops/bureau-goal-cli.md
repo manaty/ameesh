@@ -225,30 +225,48 @@ rattrapage manuel :
   filiation est refusé (aucune acceptation sur la seule version numérique) ;
   un composant déjà en avance reste intact ;
 - elle installe le runtime du bureau avec l'`installer-bureau-goal.sh` extrait
-  du **commit vérifié**, exécuté sous le compte `bureau` (jamais root), puis
+  du **commit vérifié**, exécuté sous le compte `bureau` (jamais root), avec
+  `RELANCE=0` : l'installateur ne relance jamais l'exécuteur lui-même
+  (`TimeoutStopSec=35min` pour drainer un tour, au-delà de l'ancienne borne) ;
+  le helper fait la relance explicitement (`relancer`) avec une borne de
+  40 min, au-dessus de ce `TimeoutStopSec` et dans le budget de passe, puis
   contrôle que l'unité `ameesh-runner-agent@bureau.service` est active et que
   son MainPID porte le `venv-<sha12>` cible ; une unité `inactive` (MainPID 0,
   non démarrée) est un constat **non concluant** : le lien `venv` sur la cible
-  est conservé, sans retour arrière ;
+  est conservé, sans retour arrière. Si une relance a été tentée pour ce
+  commit alors que l'unité était active avant et que le stop coupé la laisse
+  `inactive`, le helper la redémarre explicitement (`systemctl --user start`,
+  sous `bureau`), au passage courant et au suivant tant que le reçu
+  l'atteste ;
 - elle lance le helper root existant
   `/usr/local/sbin/ameesh-vm-adapter-catchup` (forme `vX.Y.Z <sha>` quand
   l'attestation porte l'étiquette, sinon `--staging <sha>`) ;
+- une interruption du helper adaptateur (délai `run_child`, reçu absent ou
+  incohérent) est distincte d'un refus prouvé : le helper restaure
+  l'instantané précédent (lien et copies root) avant de conclure, et ne
+  conclut jamais `ok`. Si le lien `venv` de l'adaptateur pointe déjà sur la
+  cible sans reçu `catchup.json` prouvant ce commit, ce lien et les empreintes
+  SHA-256 des trois copies root, le passage suivant relance le helper pour
+  réconcilier ; sur rouge, il revient au lien `venv-previous` et aux copies
+  de son arbre source `src-<sha12>` s'ils sont disponibles ;
 - sur santé rouge, elle revient à la version précédente : `retour` de
-  l'installateur pour le runtime, lien `venv-previous` et copies root
-  précédentes pour l'adaptateur. Un reçu de santé non concluant est consigné
-  sans bloquer (§3) ;
-- chaque passage est borné globalement : 70 min de travail puis 10 min
-  réservées aux retours arrière (le helper coupe ses enfants à l'échéance et
-  tue leur groupe de processus) ; l'unité porte `TimeoutStartSec=90min`,
-  au-dessus de ces 80 min, pour ne jamais interrompre un retour arrière ;
+  l'installateur puis relance explicite pour le runtime, lien `venv-previous`
+  et copies root précédentes pour l'adaptateur. Un reçu de santé non concluant
+  est consigné sans bloquer (§3) ;
+- chaque passage est borné globalement : 110 min de travail puis 45 min
+  réservées aux retours arrière et à une relance explicite (le helper coupe
+  ses enfants à l'échéance et tue leur groupe de processus) ; l'unité porte
+  `TimeoutStartSec=160min`, au-dessus de ces 155 min, pour ne jamais
+  interrompre un retour arrière ;
 - elle écrit son reçu borné dans `/opt/ameesh-bureau-goal-catchup/catchup.json`
   (verdict `ok`, `sante-ko`, `sante-non-concluante` ou `refus`, détail des
-  deux composants). Un même commit en `refus` ou non concluant n'est retenté
-  qu'après 15 min ; un même commit en santé rouge (retour arrière ou relance
-  en échec) n'est retenté qu'après 6 h ou sur un nouveau commit attesté, et
-  l'unité du bureau n'est jamais relancée plus d'une fois pour un même
-  commit. Un échec transitoire de lecture de la base n'écrase pas le reçu
-  (le report en cours est conservé).
+  deux composants ; une interruption de l'adaptateur donne
+  `sante-non-concluante` avec l'état `interrompu` et la restauration). Un même
+  commit en `refus` ou non concluant n'est retenté qu'après 15 min ; un même
+  commit en santé rouge (retour arrière ou relance en échec) n'est retenté
+  qu'après 6 h ou sur un nouveau commit attesté, et l'unité du bureau n'est
+  jamais relancée plus d'une fois pour un même commit. Un échec transitoire de
+  lecture de la base n'écrase pas le reçu (le report en cours est conservé).
 
 Le lot `#10438` (`empreinte:ameesh:deploiement:…`) ne s'ouvre plus que si
 l'automatisme échoue au-delà de sa borne : la minuterie passe chaque minute

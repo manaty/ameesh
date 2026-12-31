@@ -10,6 +10,7 @@ au-delà de sa borne.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -336,20 +337,43 @@ class CatchupFlowTest(unittest.TestCase):
         return call
 
     def run_execute(self, adapter_call, *, active=None, previous=None,
-                    health=None):
+                    health=None, unit_active=True, start_runtime=None,
+                    installer=None):
         active = active or h.ActiveRelease(10, B, "v2.60.5")
         health = health or self.fake_health
+        installer = installer or self.fake_installer
+        start_patch = (mock.patch.object(h, "start_runtime", side_effect=start_runtime)
+                       if start_runtime is not None else
+                       mock.patch.object(h, "start_runtime", return_value=True))
         with mock.patch.object(h, "BASE", self.state), \
                 mock.patch.object(h, "verify_target",
                                   return_value=self.fake_fetched()), \
                 mock.patch.object(h, "extract_installer",
                                   return_value=self.root / "installer.sh"), \
-                mock.patch.object(h, "run_installer", side_effect=self.fake_installer), \
+                mock.patch.object(h, "run_installer", side_effect=installer), \
                 mock.patch.object(h, "runtime_health", side_effect=health), \
-                mock.patch.object(h, "adapter_catchup", side_effect=adapter_call):
+                mock.patch.object(h, "adapter_catchup", side_effect=adapter_call), \
+                mock.patch.object(h, "unit_active", return_value=unit_active), \
+                start_patch:
             return h.execute(active, now=NOW, bureau_base_path=self.bureau,
                              adapter_base_path=self.adapter,
                              previous=previous)
+
+    def write_adapter_receipt(self, sha=B, venv=None, verdict="ok",
+                              files=None):
+        venv = venv or ("venv-" + sha[:12])
+        if files is None:
+            files = {}
+            for relative in h.ADAPTER_RELATIVE:
+                path = self.adapter / relative
+                files[relative] = hashlib.sha256(
+                    path.read_bytes()).hexdigest() if path.exists() else None
+        data = {
+            "schema": h.ADAPTER_SCHEMA, "sha": sha, "venv": venv,
+            "verdict": verdict, "files": files,
+            "health": {"verdict": "sans-objet"},
+        }
+        (self.adapter / "catchup.json").write_text(json.dumps(data))
 
     def test_success_updates_both_components_and_reports_ok(self):
         receipt, code = self.run_execute(
@@ -376,7 +400,7 @@ class CatchupFlowTest(unittest.TestCase):
         self.assertEqual((self.bureau / "venv").resolve().name,
                          "venv-" + A12)
         self.assertEqual([step for step, _ in self.installer_calls],
-                         ["installer", "retour"])
+                         ["installer", "relancer", "retour", "relancer"])
         self.assertEqual(receipt["adapter"]["state"], "non-tente")
         self.assertEqual(self.adapter_calls, [])
         self.assertEqual((self.adapter / "venv").resolve().name,
@@ -412,7 +436,8 @@ class CatchupFlowTest(unittest.TestCase):
                         "reason": "unité inactive"}
             return self.fake_health(base, expect, **kwargs)
         receipt, code = self.run_execute(
-            self.fake_adapter("ok"), health=non_conclusive)
+            self.fake_adapter("ok"), health=non_conclusive,
+            unit_active=False)
         self.assertEqual((receipt["verdict"], code),
                          ("sante-non-concluante", 3))
         self.assertFalse(receipt["rollback"])
@@ -492,6 +517,242 @@ class CatchupFlowTest(unittest.TestCase):
             self.assertFalse(h.fast_path(
                 receipt, active, bureau_base_path=self.bureau,
                 adapter_base_path=self.adapter))
+
+
+    def _previous_source(self):
+        """Previous adapter pair kept by the helper for rollback."""
+        source = self.adapter / ("src-" + A12)
+        contents = {
+            "checks/health.py": "old health\n",
+            "checks/venv-processus.py": "old process\n",
+            "remote/vm-remote.py": "old remote\n",
+        }
+        for relative, origin in h.ADAPTER_SOURCE.items():
+            path = source / origin
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(contents[relative])
+        link = self.adapter / "venv-previous"
+        link.unlink(missing_ok=True)
+        os.symlink("venv-" + A12, link)
+
+    def _installed_at_b(self):
+        make_venv(self.bureau, B12, "2.60.5")
+        point_link(self.bureau, "venv-" + B12)
+        make_venv(self.adapter, B12, "2.60.5")
+        point_link(self.adapter, "venv-" + B12)
+
+    def test_runner_stop_cut_is_restarted_explicitly(self):
+        running = [True]
+        starts = []
+
+        def health(base, expect, **kwargs):
+            info = h.installed_venv(base)
+            if base == self.bureau and info and info["prefix"].startswith(expect):
+                if not running[0]:
+                    return {"verdict": "non-concluant", "state": "inactive",
+                            "venv": info["venv"], "reason": "unité inactive"}
+                return {"verdict": "sain", "venv": info["venv"]}
+            return self.fake_health(base, expect, **kwargs)
+
+        def installer(script, step, arg=None, home=None, budget=None,
+                      rollback=False):
+            if (step == "relancer"
+                    and (self.bureau / "venv").resolve().name == "venv-" + B12):
+                running[0] = False
+                return 124
+            return self.fake_installer(script, step, arg=arg, home=home,
+                                       budget=budget, rollback=rollback)
+
+        def start(**kwargs):
+            starts.append(kwargs)
+            running[0] = True
+            return True
+
+        receipt, code = self.run_execute(
+            self.fake_adapter("ok"), health=health, installer=installer,
+            start_runtime=start, unit_active=True)
+        self.assertEqual((receipt["verdict"], code), ("ok", 0))
+        self.assertTrue(running[0])
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(receipt["runtime"]["state"], "installe")
+        self.assertEqual(receipt["runtime"]["relance"]["code"], 124)
+        self.assertTrue(receipt["runtime"]["relance"]["start"])
+
+    def test_failed_recovery_start_is_retried_on_next_pass(self):
+        running = [True]
+        starts = []
+
+        def health(base, expect, **kwargs):
+            info = h.installed_venv(base)
+            if base == self.bureau and info and info["prefix"].startswith(expect):
+                if not running[0]:
+                    return {"verdict": "non-concluant", "state": "inactive",
+                            "venv": info["venv"], "reason": "unité inactive"}
+                return {"verdict": "sain", "venv": info["venv"]}
+            return self.fake_health(base, expect, **kwargs)
+
+        def installer(script, step, arg=None, home=None, budget=None,
+                      rollback=False):
+            if (step == "relancer"
+                    and (self.bureau / "venv").resolve().name == "venv-" + B12):
+                running[0] = False
+                return 124
+            return self.fake_installer(script, step, arg=arg, home=home,
+                                       budget=budget, rollback=rollback)
+
+        def start_fail(**kwargs):
+            starts.append(False)
+            return False
+
+        first, code1 = self.run_execute(
+            self.fake_adapter("ok"), health=health, installer=installer,
+            start_runtime=start_fail, unit_active=True)
+        self.assertEqual((first["verdict"], code1),
+                         ("sante-non-concluante", 3))
+        self.assertFalse(running[0])
+        self.assertEqual(first["restart"]["was_active"], True)
+
+        def start_ok(**kwargs):
+            starts.append(True)
+            running[0] = True
+            return True
+
+        second, code2 = self.run_execute(
+            self.fake_adapter("ok"), health=health, previous=first,
+            start_runtime=start_ok, unit_active=True)
+        self.assertEqual((second["verdict"], code2), ("ok", 0))
+        self.assertTrue(running[0])
+        self.assertEqual(starts, [False, True])
+        self.assertEqual(second["runtime"]["state"], "deja")
+
+    def test_interrupted_adapter_after_switch_restores_then_next_pass_installs(self):
+        def interrupted(tag, sha, *, budget=None):
+            self.adapter_calls.append((tag, sha))
+            make_venv(self.adapter, B12, "2.60.5")
+            point_link(self.adapter, "venv-" + B12)
+            self.old_health.write_text("new health\n")
+            return {"verdict": "interrompu",
+                    "detail": "helper adapter interrompu (délai)"}
+
+        first, code1 = self.run_execute(interrupted)
+        self.assertEqual((first["verdict"], code1),
+                         ("sante-non-concluante", 3))
+        self.assertEqual(first["adapter"]["state"], "interrompu")
+        self.assertTrue(first["adapter"]["restauration"]["ok"])
+        self.assertEqual(first["adapter"]["venv"], "venv-" + A12)
+        self.assertEqual((self.adapter / "venv").resolve().name, "venv-" + A12)
+        self.assertEqual(self.old_health.read_text(), "old health\n")
+        self.assertTrue(first["rollback"])
+        self.assertEqual(self.adapter_calls, [("v2.60.5", B)])
+
+        second, code2 = self.run_execute(
+            self.fake_adapter("ok"), previous=first)
+        self.assertEqual((second["verdict"], code2), ("ok", 0))
+        self.assertEqual(len(self.adapter_calls), 2)
+        self.assertEqual((self.adapter / "venv").resolve().name, "venv-" + B12)
+        self.assertEqual(second["adapter"]["state"], "installe")
+
+    def test_proven_adapter_receipt_avoids_reconcile(self):
+        self._installed_at_b()
+        self.write_adapter_receipt(verdict="ok")
+
+        def unexpected(*args, **kwargs):
+            raise AssertionError("adapter helper must not run when proven")
+
+        receipt, code = self.run_execute(unexpected)
+        self.assertEqual((receipt["verdict"], code), ("ok", 0))
+        self.assertEqual(receipt["adapter"]["state"], "deja")
+        self.assertEqual(self.adapter_calls, [])
+
+    def test_already_link_without_matching_receipt_reconciles(self):
+        for corrupt in ("absent", "old-sha", "bad-file-hash"):
+            with self.subTest(corrupt=corrupt):
+                self.adapter_calls.clear()
+                make_venv(self.bureau, B12, "2.60.5")
+                point_link(self.bureau, "venv-" + B12)
+                make_venv(self.adapter, B12, "2.60.5")
+                point_link(self.adapter, "venv-" + B12)
+                receipt_path = self.adapter / "catchup.json"
+                receipt_path.unlink(missing_ok=True)
+                if corrupt == "old-sha":
+                    self.write_adapter_receipt(sha=A, venv="venv-" + B12)
+                elif corrupt == "bad-file-hash":
+                    files = {relative: "0" * 64
+                             for relative in h.ADAPTER_RELATIVE}
+                    self.write_adapter_receipt(files=files)
+                receipt, code = self.run_execute(self.fake_adapter("ok"))
+                self.assertEqual((receipt["verdict"], code), ("ok", 0))
+                self.assertEqual(self.adapter_calls, [("v2.60.5", B)])
+                self.assertEqual(receipt["adapter"]["state"], "reconcilie")
+
+    def test_adapter_non_conclusive_receipt_stays_non_conclusive(self):
+        self._installed_at_b()
+        self.write_adapter_receipt(verdict="sante-non-concluante")
+
+        def unexpected(*args, **kwargs):
+            raise AssertionError("proven non-conclusive receipt: no rerun")
+
+        receipt, code = self.run_execute(unexpected)
+        self.assertEqual((receipt["verdict"], code),
+                         ("sante-non-concluante", 3))
+        self.assertEqual(receipt["adapter"]["state"], "deja")
+
+    def test_reconcile_red_restores_previous_source_snapshot(self):
+        self._installed_at_b()
+        self.old_health.write_text("new health\n")
+        self.old_process.write_text("new process\n")
+        self._previous_source()
+
+        receipt, code = self.run_execute(
+            lambda tag, sha, *, budget=None: {
+                "verdict": "sante-ko", "health": {"verdict": "red"}})
+        self.assertEqual((receipt["verdict"], code), ("sante-ko", 1))
+        self.assertEqual(receipt["adapter"]["state"], "retour")
+        self.assertEqual((self.adapter / "venv").resolve().name, "venv-" + A12)
+        self.assertEqual(self.old_health.read_text(), "old health\n")
+        self.assertEqual(self.old_process.read_text(), "old process\n")
+        self.assertEqual(self.old_remote.read_text(), "old remote\n")
+
+
+class AdapterReportTest(unittest.TestCase):
+    def test_adapter_report_classifies_interruption_refusal_and_incoherence(self):
+        cases = [
+            ((124, b"", b""), "interrompu"),
+            ((1, b"", b""), "interrompu"),
+            ((0, b"not json\n", b""), "interrompu"),
+            ((1, b'{"verdict":"ok"}\n', b""), "interrompu"),
+            ((3, b'{"verdict":"ok"}\n', b""), "interrompu"),
+            ((1, b'{"verdict":"refus","detail":"x"}\n', b""), "refus"),
+            ((3, b'{"verdict":"sante-non-concluante"}\n', b""),
+             "sante-non-concluante"),
+            ((0, b'{"verdict":"ok"}\n', b""), "ok"),
+        ]
+        for result, expected in cases:
+            with self.subTest(result=result), \
+                    mock.patch.object(h, "run_child", return_value=result):
+                data = h.adapter_catchup("v2.60.5", B, budget=h.Budget())
+            self.assertEqual(data["verdict"], expected)
+
+    def test_installer_runs_with_relance_zero_and_restart_bound(self):
+        seen = []
+
+        def child(argv, **kwargs):
+            seen.append((argv, kwargs))
+            return 0, b"", b""
+
+        with tempfile.TemporaryDirectory() as temp, \
+                mock.patch.object(h, "bureau_account", return_value=(1000, Path(temp))), \
+                mock.patch.object(h, "run_child", side_effect=child):
+            h.run_installer(Path("/usr/local/bin/installer.sh"), "relancer",
+                            budget=h.Budget())
+            h.run_installer(Path("/usr/local/bin/installer.sh"), "installer",
+                            "v2.60.5", budget=h.Budget())
+        relancer, installer = seen
+        self.assertIn("RELANCE=0", relancer[0])
+        self.assertIn("RELANCE=0", installer[0])
+        self.assertEqual(relancer[1]["timeout"], h.RESTART_TIMEOUT)
+        self.assertGreater(relancer[1]["timeout"], h.RUNNER_STOP_TIMEOUT_S)
+        self.assertEqual(installer[1]["timeout"], h.INSTALL_TIMEOUT)
 
 
 class HealthAndRetryTest(unittest.TestCase):
@@ -584,7 +845,8 @@ class HealthAndRetryTest(unittest.TestCase):
                 h.time, "monotonic",
                 return_value=10.0 + h.PASS_BUDGET_S + 100.0):
             self.assertEqual(budget.timeout(10_000), 0.0)
-            self.assertEqual(budget.timeout(10_000, rollback=True), 500.0)
+            self.assertEqual(budget.timeout(10_000, rollback=True),
+                             float(h.ROLLBACK_RESERVE_S - 100))
         with mock.patch.object(
                 h.time, "monotonic", return_value=10.0 + total + 1.0):
             self.assertEqual(budget.timeout(10, rollback=True), 0.0)
@@ -694,9 +956,16 @@ class InstallationFilesTest(unittest.TestCase):
                       service)
         self.assertIn("OnUnitInactiveSec=60s", timer)
         self.assertIn("Unit=ameesh-bureau-goal-catchup.service", timer)
-        self.assertIn("TimeoutStartSec=90min", service)
+        self.assertIn("TimeoutStartSec=160min", service)
         self.assertLessEqual(h.PASS_BUDGET_S + h.ROLLBACK_RESERVE_S,
                              h.SERVICE_TIMEOUT_S)
+        self.assertGreater(h.RESTART_TIMEOUT, h.RUNNER_STOP_TIMEOUT_S)
+        self.assertGreaterEqual(h.ROLLBACK_RESERVE_S,
+                                h.RESTART_TIMEOUT + h.RETOUR_TIMEOUT)
+        self.assertGreaterEqual(
+            h.PASS_BUDGET_S,
+            h.INSTALL_TIMEOUT + h.RESTART_TIMEOUT + h.ADAPTER_TIMEOUT
+            + h.GIT_TIMEOUT + 300)
         self.assertEqual(
             h.SELF, Path("/usr/local/sbin/ameesh-bureau-goal-catchup"))
 

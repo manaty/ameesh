@@ -33,14 +33,23 @@ Every timer pass, under a non-blocking lock:
    component already ahead is left untouched;
 5. updates the bureau runtime by running the ``installer-bureau-goal.sh``
    extracted from the verified target commit as the bureau account (never as
-   root), and updates the VM adapter with the existing root helper
-   ``/usr/local/sbin/ameesh-vm-adapter-catchup``;
+   root) with ``RELANCE=0``, then performs the stop/start itself with a
+   bound above the runner's ``TimeoutStopSec`` (35 min) and inside the pass
+   budget (if a stop cut leaves the unit inactive after a relaunch attempt,
+   it starts the unit explicitly), and updates the VM adapter with the
+   existing root helper ``/usr/local/sbin/ameesh-vm-adapter-catchup``;
 6. checks health: the bureau runner unit must be active with its MainPID
    launched from the target ``venv-<sha12>``, and the adapter catch-up
    receipt must not be red.  On red health the component is rolled back to
-   its previous version (runtime ``retour``; adapter ``venv-previous`` link
-   and the previous fixed root files); a non-conclusive adapter receipt is
-   recorded without blocking (canon §3);
+   its previous version (runtime ``retour`` then explicit relaunch; adapter
+   ``venv-previous`` link and the previous fixed root files).  An
+   interrupted adapter helper (timeout or incoherent report) is distinct
+   from a proven refusal: the previous snapshot is restored before
+   concluding, and a link already on the target is only accepted as
+   ``already`` when the adapter receipt proves this commit, venv and the
+   SHA-256 of the three fixed files; otherwise the adapter helper is rerun
+   to reconcile (and red is rolled back from the previous source tree).  A
+   non-conclusive adapter receipt is recorded without blocking (canon §3);
 7. writes ``/opt/ameesh-bureau-goal-catchup/catchup.json`` and prints one
    bounded JSON line on stdout.
 
@@ -54,6 +63,7 @@ from __future__ import annotations
 
 import dataclasses
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -79,12 +89,17 @@ ADAPTER_BASE = Path('/opt/ameesh-vm-adapter')
 ADAPTER_HELPER = Path('/usr/local/sbin/ameesh-vm-adapter-catchup')
 ENV_FILE = Path('/etc/ameesh-vm-adapter/database.env')
 
-#: The three fixed root copies replaced by the adapter catch-up helper.
-ADAPTER_FILES = (
-    ADAPTER_BASE / 'checks/health.py',
-    ADAPTER_BASE / 'checks/venv-processus.py',
-    ADAPTER_BASE / 'remote/vm-remote.py',
-)
+#: The three fixed root copies replaced by the adapter catch-up helper,
+#: their path relative to the adapter base and their source path in the
+#: verified commit's tree (same mapping as ameesh-vm-adapter-catchup).
+ADAPTER_RELATIVE = ('checks/health.py', 'checks/venv-processus.py',
+                    'remote/vm-remote.py')
+ADAPTER_SOURCE = {
+    'checks/health.py': 'deploy/vm-adapter/remote/checks/health.py',
+    'checks/venv-processus.py': 'deploy/mise-a-jour/venv-processus.py',
+    'remote/vm-remote.py': 'deploy/vm-adapter/remote/vm-remote.py',
+}
+ADAPTER_FILES = tuple(ADAPTER_BASE / rel for rel in ADAPTER_RELATIVE)
 #: The root helper used when the venv is updated by the adapter.
 VENV_DIR = re.compile(r'venv-[0-9a-f]{7,40}\Z')
 TAG = re.compile(r'v(?:0|[1-9][0-9]*)[.](?:0|[1-9][0-9]*)[.](?:0|[1-9][0-9]*)\Z')
@@ -103,16 +118,23 @@ LONG_RETRY_S = 6 * 3600
 #: Bounded timeouts for the fixed children.
 GIT_TIMEOUT = 600
 INSTALL_TIMEOUT = 1800
-RESTART_TIMEOUT = 300
+#: The runner unit drain on stop can last up to its TimeoutStopSec (35 min)
+#: before systemd kills the tour; the explicit restart step must be bounded
+#: above that, plus the start and proof time, so a normal release never
+#: cuts the stop/start sequence in half.
+RUNNER_STOP_TIMEOUT_S = 35 * 60
+RESTART_TIMEOUT = RUNNER_STOP_TIMEOUT_S + 300
+RETOUR_TIMEOUT = 120
+START_TIMEOUT = 90
 ADAPTER_TIMEOUT = 1200
 HEALTH_TIMEOUT = 30
 #: Global pass bound: the main phase may spend PASS_BUDGET_S, keeping
 #: ROLLBACK_RESERVE_S for the rollbacks; the oneshot unit timeout
-#: (TimeoutStartSec=90min) stays above their sum so systemd never interrupts
-#: a rollback.
-PASS_BUDGET_S = 4200
-ROLLBACK_RESERVE_S = 600
-SERVICE_TIMEOUT_S = 5400
+#: (TimeoutStartSec=160min) stays above their sum so systemd never interrupts
+#: a rollback.  A rollback may include one explicit restart step.
+PASS_BUDGET_S = 6600
+ROLLBACK_RESERVE_S = 2700
+SERVICE_TIMEOUT_S = 9600
 #: A minimal, fixed child environment: no inherited credential or proxy.
 ENV = {
     'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'HOME': '/root',
@@ -627,13 +649,18 @@ def run_installer(script, step, arg=None, *, home=None, budget=None,
         'PATH=/usr/local/bin:/usr/bin:/bin',
         'GIT_TERMINAL_PROMPT=0',
         'PYTHONDONTWRITEBYTECODE=1',
+        # The installer never restarts the runner itself: the stop can drain
+        # a long tour (TimeoutStopSec=35min) and the helper must keep the
+        # bound and the recovery of an interrupted stop in its own hands.
+        'RELANCE=0',
     ]
     argv = ['/usr/sbin/runuser', '-u', BUREAU_USER, '--', '/usr/bin/env']
     argv.extend(env)
     argv.extend(['/bin/bash', str(script), step])
     if arg is not None:
         argv.append(str(arg))
-    timeout = INSTALL_TIMEOUT if step == 'installer' else RESTART_TIMEOUT
+    timeout = {'installer': INSTALL_TIMEOUT,
+               'retour': RETOUR_TIMEOUT}.get(step, RESTART_TIMEOUT)
     timeout = budget.timeout(timeout, rollback=rollback)
     code, _out, _err = run_child(argv, cwd='/', timeout=timeout)
     return code
@@ -659,6 +686,63 @@ def proc_venv_commit(pid, *, proc='/proc'):
         return None
     args = [item.decode('utf-8', 'replace') for item in raw.split(b'\0') if item]
     return _venv_from_argv(args)
+
+
+def _runner_probe(argv, *, home=None, budget=None, init=None):
+    uid, account_home = bureau_account()
+    if home is not None:
+        account_home = Path(home)
+    env = [
+        'HOME=' + str(account_home),
+        'XDG_RUNTIME_DIR=/run/user/%d' % uid,
+        'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%d/bus' % uid,
+        'LANG=C.UTF-8', 'PATH=/usr/local/bin:/usr/bin:/bin',
+        'PYTHONDONTWRITEBYTECODE=1',
+    ]
+    command = ['/usr/sbin/runuser', '-u', BUREAU_USER, '--',
+               '/usr/bin/env']
+    command.extend(env)
+    command.extend(argv)
+    timeout = budget.timeout(init, rollback=False)
+    return run_child(command, cwd='/', timeout=timeout)
+
+
+def unit_active(*, unit=UNIT, home=None, budget=None):
+    """Whether the runner unit is active (True/False), or None if unreadable."""
+    budget = budget or Budget()
+    code, out, _err = _runner_probe(
+        ['/usr/bin/systemctl', '--user', 'show', '-p', 'ActiveState',
+         '--value', unit], home=home, budget=budget, init=HEALTH_TIMEOUT)
+    if code != 0:
+        return None
+    state = out.decode('utf-8', 'replace').strip()
+    if state == 'active':
+        return True
+    if state in ('inactive', 'failed', 'deactivating', 'maintenance'):
+        return False
+    return None
+
+
+def start_runtime(*, unit=UNIT, home=None, budget=None, rollback=False):
+    """Start the runner unit under the bureau user manager (recovery)."""
+    budget = budget or Budget()
+    uid, account_home = bureau_account()
+    if home is not None:
+        account_home = Path(home)
+    env = [
+        'HOME=' + str(account_home),
+        'XDG_RUNTIME_DIR=/run/user/%d' % uid,
+        'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%d/bus' % uid,
+        'LANG=C.UTF-8', 'PATH=/usr/local/bin:/usr/bin:/bin',
+        'PYTHONDONTWRITEBYTECODE=1',
+    ]
+    command = ['/usr/sbin/runuser', '-u', BUREAU_USER, '--',
+               '/usr/bin/env']
+    command.extend(env)
+    command.extend(['/usr/bin/systemctl', '--user', 'start', unit])
+    timeout = budget.timeout(START_TIMEOUT, rollback=rollback)
+    code, _out, _err = run_child(command, cwd='/', timeout=timeout)
+    return code == 0
 
 
 def runtime_health(bureau_base_path, expect_prefix, *, unit=UNIT,
@@ -719,16 +803,19 @@ def runtime_health(bureau_base_path, expect_prefix, *, unit=UNIT,
     state = state_out.decode('utf-8', 'replace').strip()
     if state == 'inactive':
         return {'verdict': 'non-concluant', 'venv': info['venv'],
-                'pid': pid, 'reason': 'unité inactive (non démarrée)'}
+                'pid': pid, 'state': state,
+                'reason': 'unité inactive (non démarrée)'}
     if state != 'active':
         if state == 'failed':
             return {'verdict': 'rouge', 'venv': info['venv'], 'pid': pid,
-                    'reason': 'unité failed'}
+                    'state': state, 'reason': 'unité failed'}
         return {'verdict': 'non-concluant', 'venv': info['venv'],
-                'pid': pid, 'reason': 'unité %s' % (state or 'inconnue')}
+                'pid': pid, 'state': state,
+                'reason': 'unité %s' % (state or 'inconnue')}
     if pid <= 0:
         return {'verdict': 'non-concluant', 'venv': info['venv'],
-                'pid': pid, 'reason': 'MainPID 0 sur unité active'}
+                'pid': pid, 'state': state,
+                'reason': 'MainPID 0 sur unité active'}
     launched = proc_venv_commit(pid)
     if launched is None or not (
             launched.startswith(info['prefix'])
@@ -753,19 +840,47 @@ def rollback_runtime(script, previous_name, *, bureau_base_path, budget=None):
     if restored != previous_name:
         return {'ok': False, 'reason': 'lien non rétabli',
                 'venv': restored}
+    # The installer runs with RELANCE=0: the explicit restart moves the
+    # unit (and its loaded code) back onto the restored link.  If the stop
+    # is cut while the unit was active, start it again rather than leaving
+    # the bureau switched off.
+    was_active = unit_active(budget=budget)
+    code = run_installer(script, 'relancer', budget=budget, rollback=True)
     health = runtime_health(bureau_base_path,
                             previous_name[len('venv-'):],
                             budget=budget, rollback=True)
-    return {'ok': health.get('verdict') == 'sain',
-            'venv': restored, 'health': health}
+    relance = {'step': 'relancer', 'code': code}
+    if was_active is True and health.get('state') == 'inactive':
+        started = start_runtime(budget=budget, rollback=True)
+        relance['start'] = started
+        if started:
+            health = runtime_health(bureau_base_path,
+                                    previous_name[len('venv-'):],
+                                    budget=budget, rollback=True)
+    ok = health.get('verdict') == 'sain'
+    return {'ok': ok, 'venv': restored, 'health': health,
+            'relance': relance}
 
 
 # ---------------------------------------------------------------------------
 # VM adapter catch-up and rollback
 # ---------------------------------------------------------------------------
 
+ADAPTER_VERDICT_CODES = {
+    'ok': 0, 'sante-sans-objet': 0, 'sante-non-concluante': 3,
+    'sante-ko': 1, 'refus': 1,
+}
+
+
 def adapter_catchup(tag, sha, *, budget=None):
-    """Run the existing root adapter catch-up helper and parse its receipt."""
+    """Run the existing root adapter catch-up helper and parse its receipt.
+
+    A timeout (code 124) or a missing/incoherent report is an
+    ``interrompu`` observation, distinct from a refusal the helper proved
+    and reported itself: the helper may have been cut after replacing some
+    fixed files or after switching the link, so the caller must restore or
+    reconcile before concluding anything.
+    """
     budget = budget or Budget()
     argv = [str(ADAPTER_HELPER)]
     if tag:
@@ -774,6 +889,9 @@ def adapter_catchup(tag, sha, *, budget=None):
         argv.extend(['--staging', sha])
     code, out, _err = run_child(
         argv, cwd='/', timeout=budget.timeout(ADAPTER_TIMEOUT))
+    if code == 124:
+        return {'verdict': 'interrompu',
+                'detail': 'helper adapter interrompu (délai)'}
     data = {}
     try:
         lines = [line for line in out.decode('utf-8', 'replace').splitlines()
@@ -785,24 +903,26 @@ def adapter_catchup(tag, sha, *, budget=None):
     except (ValueError, UnicodeDecodeError):
         data = {}
     verdict = data.get('verdict')
-    if verdict not in ('ok', 'sante-sans-objet', 'sante-non-concluante',
-                       'sante-ko', 'refus'):
-        return {'verdict': 'refus',
-                'detail': 'rapport du helper adapter illisible (code %s)' % code}
+    if (verdict not in ADAPTER_VERDICT_CODES
+            or ADAPTER_VERDICT_CODES[verdict] != code):
+        return {'verdict': 'interrompu',
+                'detail': 'rapport du helper adapter illisible ou incohérent '
+                          '(code %s)' % code}
     data['schema'] = ADAPTER_SCHEMA
     return data
 
 
+def _adapter_base(base=None):
+    return Path(ADAPTER_BASE if base is None else base)
+
+
 def snapshot_adapter(base=None):
     """Capture the live adapter link and fixed root files for rollback."""
-    base = Path(ADAPTER_BASE if base is None else base)
+    base = _adapter_base(base)
     info = installed_venv(base)
     files = {}
-    for path in ADAPTER_FILES:
-        path = Path(path)
-        # Default files live under ADAPTER_BASE; allow a test/fake base.
-        if base != ADAPTER_BASE and ADAPTER_BASE in path.parents:
-            path = base / path.relative_to(ADAPTER_BASE)
+    for relative in ADAPTER_RELATIVE:
+        path = base / relative
         try:
             st = path.lstat()
         except FileNotFoundError:
@@ -814,6 +934,106 @@ def snapshot_adapter(base=None):
     return {'venv': info['venv'] if info else '',
             'prefix': info['prefix'] if info else '',
             'files': files}
+
+
+def snapshot_adapter_from_source(previous_name, base=None):
+    """Rebuild a previous adapter snapshot from its kept source tree.
+
+    The adapter helper keeps only the current and previous src/venv pair;
+    when a pass finds the link already on the target without a matching
+    receipt, the previous source tree is the coherent state to restore to
+    if reconciliation fails red.
+    """
+    base = _adapter_base(base)
+    if not isinstance(previous_name, str) or not VENV_DIR.fullmatch(
+            previous_name):
+        return None
+    suffix = previous_name[len('venv-'):]
+    source = base / ('src-' + suffix)
+    try:
+        if source.is_symlink() or not source.is_dir():
+            return None
+    except OSError:
+        return None
+    files = {}
+    for relative, origin in ADAPTER_SOURCE.items():
+        path = source / origin
+        try:
+            st = path.lstat()
+            if (not stat.S_ISREG(st.st_mode) or st.st_size > MAX_JSON):
+                return None
+            files[str(base / relative)] = path.read_bytes()
+        except OSError:
+            return None
+    return {'venv': previous_name, 'prefix': suffix, 'files': files}
+
+
+def adapter_previous_name(base=None):
+    """The previous versioned link target of the adapter, if any."""
+    base = _adapter_base(base)
+    link = base / 'venv-previous'
+    try:
+        if not link.is_symlink():
+            return ''
+        target = link.resolve(strict=True)
+    except OSError:
+        return ''
+    if target.parent != base or not VENV_DIR.fullmatch(target.name):
+        return ''
+    return target.name
+
+
+def _file_sha256(path):
+    path = Path(path)
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_JSON:
+            return None
+        data = path.read_bytes()
+    except OSError:
+        return None
+    return hashlib.sha256(data).hexdigest()
+
+
+def adapter_receipt_proof(base=None, sha='', venv_name=''):
+    """Prove the adapter receipt covers this commit, link and fixed files.
+
+    Returns (proof, why).  A link already pointed at the target is not
+    enough: an interrupted helper can leave it switched before writing a
+    fresh healthy receipt.  The proof requires the receipt's schema, commit
+    and venv name, one SHA-256 per fixed file matching the live bytes, and
+    a known verdict.
+    """
+    base = _adapter_base(base)
+    path = base / 'catchup.json'
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_JSON:
+            return None, 'reçu adaptateur absent ou illisible'
+        with path.open('rb') as stream:
+            data = json.loads(stream.read(MAX_JSON + 1).decode('utf-8'))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None, 'reçu adaptateur absent ou illisible'
+    if not isinstance(data, dict) or data.get('schema') != ADAPTER_SCHEMA:
+        return None, 'reçu adaptateur absent ou illisible'
+    if data.get('sha') != sha:
+        return None, "reçu adaptateur d'un autre commit"
+    if data.get('venv') != venv_name:
+        return None, "reçu adaptateur d'un autre venv"
+    files = data.get('files')
+    if not isinstance(files, dict):
+        return None, 'reçu adaptateur sans empreintes'
+    for relative in ADAPTER_RELATIVE:
+        expected = files.get(relative)
+        current = _file_sha256(base / relative)
+        if (not isinstance(expected, str) or len(expected) != 64
+                or current != expected):
+            return None, 'copies racine adaptateur non conformes au reçu'
+    verdict = data.get('verdict')
+    if verdict not in ('ok', 'sante-sans-objet', 'sante-non-concluante'):
+        return None, 'verdict adaptateur inconnu au reçu'
+    return {'verdict': verdict, 'health': data.get('health'),
+            'receipt': data}, ''
 
 
 def _point_venv(base, name, work_dir):
@@ -858,14 +1078,18 @@ def _restore_file(path, data):
 
 
 def rollback_adapter(previous_name, snapshot, *, base=None, work_dir=None):
-    """Restore the adapter's previous link and fixed files after red health."""
-    base = Path(ADAPTER_BASE if base is None else base)
-    if not previous_name:
-        return {'ok': False, 'reason': 'aucun venv précédent'}
+    """Restore the adapter's previous link and fixed files after red health
+    or an interrupted helper pass."""
+    base = _adapter_base(base)
     try:
         with tempfile.TemporaryDirectory(prefix='.rollback-',
                                          dir=str(work_dir or base)) as temp:
-            _point_venv(base, previous_name, temp)
+            if previous_name:
+                _point_venv(base, previous_name, temp)
+            else:
+                link = base / 'venv'
+                if os.path.lexists(link):
+                    link.unlink()
         for path, data in (snapshot.get('files') or {}).items():
             _restore_file(path, data)
     except OSError as exc:
@@ -967,6 +1191,10 @@ def execute(active, *, now=None, bureau_base_path=None,
             if isinstance(carried, dict) and carried.get('sha') == active.sha:
                 restart = carried
         restart_used = restart is not None
+        previous_failed = (
+            isinstance(previous, dict)
+            and previous.get('schema') == SCHEMA
+            and previous.get('verdict') not in ('ok', 'a-jour'))
 
         runtime = {'state': 'non-tente',
                    'venv': current_venv_name(bureau_base_path)}
@@ -976,7 +1204,12 @@ def execute(active, *, now=None, bureau_base_path=None,
             script = extract_installer(fetched, work, budget=budget)
         if rt_state == 'install':
             previous_venv = rt_installed['venv'] if rt_installed else ''
-            restart = {'sha': active.sha, 'at': now, 'step': 'installer'}
+            # The installer runs with RELANCE=0; the helper performs the
+            # restart itself with a bound above TimeoutStopSec and keeps a
+            # recovery start if the stop cut leaves the unit inactive.
+            active_before = unit_active(budget=budget)
+            restart = {'sha': active.sha, 'at': now, 'step': 'installer',
+                       'was_active': active_before}
             code = run_installer(script, 'installer', active.sha,
                                  budget=budget)
             if code != 0:
@@ -990,12 +1223,30 @@ def execute(active, *, now=None, bureau_base_path=None,
                            'rollback': rolled}
                 rt_red = True
             else:
+                relance = None
+                if active_before is not False:
+                    relance_code = run_installer(script, 'relancer',
+                                                 budget=budget)
+                    relance = {'step': 'relancer', 'code': relance_code}
+                    restart = {'sha': active.sha, 'at': now,
+                               'step': 'relancer',
+                               'was_active': active_before}
                 health = runtime_health(bureau_base_path, active.sha[:12],
                                         budget=budget)
+                if active_before is True and health.get('state') == 'inactive':
+                    started = start_runtime(budget=budget)
+                    relance = dict(relance or {}, step='relancer',
+                                   start=started)
+                    if started:
+                        health = runtime_health(bureau_base_path,
+                                                active.sha[:12],
+                                                budget=budget)
                 if health.get('verdict') == 'sain':
                     runtime = {'state': 'installe',
                                'venv': current_venv_name(bureau_base_path),
                                'previous': previous_venv, 'health': health}
+                    if relance is not None:
+                        runtime['relance'] = relance
                 elif health.get('verdict') == 'rouge':
                     rolled = rollback_runtime(
                         script, previous_venv,
@@ -1005,20 +1256,40 @@ def execute(active, *, now=None, bureau_base_path=None,
                         'venv': current_venv_name(bureau_base_path),
                         'previous': previous_venv, 'health': health,
                         'rollback': rolled}
+                    if relance is not None:
+                        runtime['relance'] = relance
                     rt_red = True
                 else:
                     runtime = {'state': 'installe',
                                'venv': current_venv_name(bureau_base_path),
                                'previous': previous_venv, 'health': health}
+                    if relance is not None:
+                        runtime['relance'] = relance
                     rt_nonconcluant = True
         elif rt_state in ('already', 'conserve'):
             expected = rt_installed['prefix'] if rt_installed else ''
             health = runtime_health(bureau_base_path, expected, budget=budget)
+            relance = None
+            if (health.get('state') == 'inactive'
+                    and previous_failed
+                    and isinstance(restart, dict)
+                    and restart.get('was_active') is True):
+                # A relaunch was attempted for this sha while the unit was
+                # active before: an interrupted stop must not leave the
+                # bureau off across passes.
+                started = start_runtime(budget=budget)
+                relance = {'step': 'relancer', 'start': started,
+                           'recovery': True}
+                if started:
+                    health = runtime_health(bureau_base_path, expected,
+                                            budget=budget)
             if health.get('verdict') == 'sain':
                 runtime = {'state': 'deja' if rt_state == 'already'
                            else 'conserve',
                            'venv': current_venv_name(bureau_base_path),
                            'health': health, 'detail': rt_reason}
+                if relance is not None:
+                    runtime['relance'] = relance
             elif health.get('verdict') == 'rouge':
                 if restart_used:
                     runtime = {
@@ -1029,22 +1300,34 @@ def execute(active, *, now=None, bureau_base_path=None,
                                   'pas de nouveau redémarrage'}
                     rt_red = True
                 else:
-                    code = run_installer(script, 'relancer', budget=budget)
+                    active_before = unit_active(budget=budget)
                     restart = {'sha': active.sha, 'at': now,
-                               'step': 'relancer'}
+                               'step': 'relancer',
+                               'was_active': active_before}
+                    code = run_installer(script, 'relancer', budget=budget)
+                    relance = {'step': 'relancer', 'code': code}
                     health2 = runtime_health(bureau_base_path, expected,
                                              budget=budget)
-                    if code == 0 and health2.get('verdict') == 'sain':
+                    if (active_before is True
+                            and health2.get('state') == 'inactive'):
+                        started = start_runtime(budget=budget)
+                        relance['start'] = started
+                        if started:
+                            health2 = runtime_health(
+                                bureau_base_path, expected, budget=budget)
+                    if health2.get('verdict') == 'sain':
                         runtime = {
                             'state': 'relance',
                             'venv': current_venv_name(bureau_base_path),
-                            'health': health2, 'detail': rt_reason}
+                            'health': health2, 'detail': rt_reason,
+                            'relance': relance}
                     elif health2.get('verdict') == 'rouge':
                         runtime = {
                             'state': 'sante-ko',
                             'venv': current_venv_name(bureau_base_path),
                             'health': health2,
-                            'detail': 'relance code %s' % code}
+                            'detail': 'relance code %s' % code,
+                            'relance': relance}
                         rt_red = True
                     else:
                         runtime = {
@@ -1052,13 +1335,16 @@ def execute(active, *, now=None, bureau_base_path=None,
                             else 'conserve',
                             'venv': current_venv_name(bureau_base_path),
                             'health': health2,
-                            'detail': 'relance code %s' % code}
+                            'detail': 'relance code %s' % code,
+                            'relance': relance}
                         rt_nonconcluant = True
             else:
                 runtime = {'state': 'deja' if rt_state == 'already'
                            else 'conserve',
                            'venv': current_venv_name(bureau_base_path),
                            'health': health, 'detail': rt_reason}
+                if relance is not None:
+                    runtime['relance'] = relance
                 rt_nonconcluant = True
         else:
             runtime = {'state': 'refuse', 'venv': current_venv_name(
@@ -1078,10 +1364,91 @@ def execute(active, *, now=None, bureau_base_path=None,
                        'detail': ad_reason}
             ad_refused = True
         elif ad_state in ('already', 'conserve'):
-            adapter = {'state': 'deja' if ad_state == 'already'
-                       else 'conserve',
-                       'venv': current_venv_name(adapter_base_path),
-                       'detail': ad_reason}
+            if ad_state == 'conserve':
+                adapter = {'state': 'conserve',
+                           'venv': current_venv_name(adapter_base_path),
+                           'detail': ad_reason}
+            else:
+                proof, why = adapter_receipt_proof(
+                    adapter_base_path, active.sha, ad_installed['venv'])
+                if proof is not None:
+                    adapter = {'state': 'deja',
+                               'venv': current_venv_name(adapter_base_path),
+                               'verdict': proof['verdict'],
+                               'health': proof.get('health'),
+                               'detail': ad_reason}
+                    if proof['verdict'] == 'sante-non-concluante':
+                        ad_nonconcluant = True
+                else:
+                    # The link already points at the target, but no matching
+                    # receipt proves the fixed files and health: reconcile
+                    # with the adapter helper before concluding anything.
+                    snapshot = snapshot_adapter(adapter_base_path)
+                    previous_name = adapter_previous_name(adapter_base_path)
+                    parsed = adapter_catchup(active.tag, active.sha,
+                                             budget=budget)
+                    verdict = parsed.get('verdict')
+                    if verdict in ('ok', 'sante-sans-objet'):
+                        adapter = {
+                            'state': 'reconcilie',
+                            'verdict': verdict,
+                            'venv': current_venv_name(adapter_base_path),
+                            'health': parsed.get('health'),
+                            'detail': why}
+                    elif verdict == 'sante-non-concluante':
+                        adapter = {
+                            'state': 'reconcilie',
+                            'verdict': verdict,
+                            'venv': current_venv_name(adapter_base_path),
+                            'health': parsed.get('health'),
+                            'detail': why}
+                        ad_nonconcluant = True
+                    elif verdict == 'sante-ko':
+                        prev_snapshot = snapshot_adapter_from_source(
+                            previous_name, adapter_base_path)
+                        if prev_snapshot is not None:
+                            rolled = rollback_adapter(
+                                previous_name, prev_snapshot,
+                                base=adapter_base_path)
+                        else:
+                            rolled = {'ok': False,
+                                      'reason': 'instantané précédent '
+                                                'indisponible'}
+                        adapter = {
+                            'state': 'retour' if rolled.get('ok')
+                            else 'echec',
+                            'verdict': verdict,
+                            'venv': current_venv_name(adapter_base_path),
+                            'previous': previous_name,
+                            'health': parsed.get('health'),
+                            'rollback': rolled, 'detail': why}
+                        ad_red = True
+                    else:
+                        prev_snapshot = snapshot_adapter_from_source(
+                            previous_name, adapter_base_path)
+                        if prev_snapshot is not None:
+                            restored = rollback_adapter(
+                                previous_name, prev_snapshot,
+                                base=adapter_base_path)
+                        else:
+                            restored = rollback_adapter(
+                                '', snapshot, base=adapter_base_path)
+                        state = ('refuse' if verdict == 'refus'
+                                 else 'interrompu')
+                        adapter = {
+                            'state': state,
+                            'verdict': verdict or 'interrompu',
+                            'venv': current_venv_name(adapter_base_path),
+                            'previous': previous_name,
+                            'detail': parsed.get('detail') or why,
+                            'restauration': restored}
+                        if not restored.get('ok'):
+                            adapter['echec_restauration'] = (
+                                restored.get('reason') or 'état partiel')
+                        if verdict == 'refus':
+                            ad_refused = True
+                        else:
+                            ad_nonconcluant = True
         else:
             snapshot = snapshot_adapter(adapter_base_path)
             previous_adapter = ad_installed['venv'] if ad_installed else ''
@@ -1109,17 +1476,27 @@ def execute(active, *, now=None, bureau_base_path=None,
                            'previous': previous_adapter,
                            'health': parsed.get('health')}
                 ad_nonconcluant = True
-            elif verdict == 'refus':
-                adapter = {'state': 'refuse', 'verdict': 'refus',
-                           'venv': current_venv_name(adapter_base_path),
-                           'detail': parsed.get('detail') or 'refus'}
-                ad_refused = True
             else:
-                adapter = {'state': 'non-concluant',
-                           'verdict': verdict or 'non-concluant',
-                           'venv': current_venv_name(adapter_base_path),
-                           'detail': parsed.get('detail') or 'rapport illisible'}
-                ad_nonconcluant = True
+                # A refusal the helper reported, or an interrupted /
+                # incoherent report: restore the previous snapshot before
+                # concluding, so a partial switch never survives.
+                restored = rollback_adapter(
+                    previous_adapter, snapshot, base=adapter_base_path)
+                state = ('refuse' if verdict == 'refus' else 'interrompu')
+                adapter = {
+                    'state': state,
+                    'verdict': verdict or 'interrompu',
+                    'venv': current_venv_name(adapter_base_path),
+                    'previous': previous_adapter,
+                    'detail': parsed.get('detail') or 'rapport illisible',
+                    'restauration': restored}
+                if not restored.get('ok'):
+                    adapter['echec_restauration'] = (
+                        restored.get('reason') or 'état partiel')
+                if verdict == 'refus':
+                    ad_refused = True
+                else:
+                    ad_nonconcluant = True
 
         if rt_red or ad_red:
             verdict = 'sante-ko'
@@ -1139,9 +1516,14 @@ def execute(active, *, now=None, bureau_base_path=None,
             'tag': active.tag or '',
             'anchor': 'release' if active.tag else 'staging',
             'runtime': runtime, 'adapter': adapter,
-            'rollback': (runtime.get('state') == 'retour'
-                         or adapter.get('state') == 'retour'),
         }
+        restored_previous = (
+            runtime.get('state') == 'retour'
+            or adapter.get('state') == 'retour'
+            or (adapter.get('state') == 'interrompu'
+                and isinstance(adapter.get('restauration'), dict)
+                and adapter['restauration'].get('ok') is True))
+        receipt['rollback'] = restored_previous
         if restart is not None:
             receipt['restart'] = restart
         if verdict == 'sante-ko':

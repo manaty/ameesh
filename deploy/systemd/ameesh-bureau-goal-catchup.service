@@ -33,9 +33,11 @@ UMask=0022
 # nouveau. Le helper relit lui-même AMEESH_CONFIG dans ce fichier privé.
 EnvironmentFile=/etc/ameesh-vm-adapter/database.env
 ExecStart=/usr/local/sbin/ameesh-bureau-goal-catchup
-# Borne au-dessus du budget global du helper (80 min : 70 min de
-# travail + 10 min réservées aux retours arrière) pour que systemd
-# n'interrompe jamais un retour arrière ; le helper coupe lui-même
-# ses enfants à l'échéance et tue leur groupe de processus.
-TimeoutStartSec=90min
+# Borne au-dessus du budget global du helper (155 min : 110 min de
+# travail + 45 min réservées aux retours arrière et à une relance
+# explicite bornée au-dessus du TimeoutStopSec de l'exécuteur, 35 min)
+# pour que systemd n'interrompe jamais un retour arrière ; le helper
+# coupe lui-même ses enfants à l'échéance et tue leur groupe de
+# processus.
+TimeoutStartSec=160min
 Nice=10
