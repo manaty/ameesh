@@ -1546,12 +1546,35 @@ enrolled).
 
 ## PostgreSQL cluster — planned switchover, minor upgrades, restore and real exercise (EP8)
 
-The mesh database is a three-node PostgreSQL 17 cluster under etcd 3.5 and
-Patroni 4.x (study
-[`design/etudes/replique-base-mesh.md`](design/etudes/replique-base-mesh.md)
-§2–§7; owner decision #207987 a). The nodes and their private addresses are:
+**Current state (read on 2026-12-31): no Patroni, no automatic failover.**
+The mesh database is PostgreSQL 17 with plain streaming replication
+(EP8.3, #6947, done 12/11): the **primary is the hub** `manaty-mesh-1`
+(`10.78.0.10`); `ameesh-agents-1` and `ameesh-agents-2` are standbys under
+`synchronous_standby_names = 'ANY 1 ("ameesh-agents-1", "ameesh-agents-2")'`.
+`ameesh db status` reports `patroni : not configured` (on 31/12 only
+`ameesh-agents-2` was connected). Nothing elects a new primary: if the hub
+is lost, the **bureau** promotes a standby by hand with
+`deploy/serveur/replication/promouvoir.sh` (its README, “Promotion
+manuelle”), and the planned return to the hub is
+`promouvoir.sh --retour-nofailover`. Clients follow the hub: on
+`ameesh-agents-3` the PgBouncer upstream is `10.78.0.10` and `amont.dsn`
+lists the three hosts with the follower timer active (EP8.5, hub first);
+the other hosts are not verified here.
 
-| Node | Private address | Role | Patroni tags |
+**EP8 target, not in place.** The mesh database would become a three-node
+PostgreSQL 17 cluster under etcd 3.5 and Patroni 4.x (study
+[`design/etudes/replique-base-mesh.md`](design/etudes/replique-base-mesh.md)
+§2–§7; owner decision #207987 a). The lots that carry it, all in intake and
+reserved to the bureau: #6959 (EP8.4, real etcd + Patroni adoption; its
+plan wants `ameesh-agents-1` primary first), #8556 (EP8.5, clients on the
+multi-host DSN, hub first, primary kept on the hub; it takes over step 1 of
+the closed #7314) and #7180 (EP8.6, cutover of the clients and exercise).
+**Until #6959 is done, every `patronictl` and `etcdctl` command in this
+section has nothing to act on**: the subsections below describe the target
+cluster, not today's database. The planned nodes and their private
+addresses would be:
+
+| Node | Private address | Target role | Patroni tags |
 |---|---|---|---|
 | `ameesh-agents-1` | `10.78.0.11` | preferred primary | `failover_priority: 100` |
 | `ameesh-agents-2` | `10.78.0.12` | primary candidate | `failover_priority: 90` |
@@ -1591,8 +1614,10 @@ asks, Patroni and etcd execute.
 ### Planned switchover
 
 Use it to move the primary off a node that needs maintenance, or back to
-`ameesh-agents-1`. Do **not** use it to replace a lost primary: Patroni
-already elects (see EXPLOITATION.md, “Perte du primaire”).
+`ameesh-agents-1`. Do **not** use it to replace a lost primary: once
+#6959 is done, Patroni elects (see EXPLOITATION.md, “Perte du primaire”);
+before that, nothing elects and the bureau promotes by hand (see the
+current state above).
 
 Preconditions:
 
