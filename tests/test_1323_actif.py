@@ -1075,7 +1075,7 @@ class ActifTest(unittest.TestCase):
         self.assertIn('4 hotes', corps)
         self.assertIn('pc-smichea : REPORTE', corps)
         self.assertIn(raison, corps)
-        self.assertIn('mise a jour a son retour', corps)
+        self.assertEqual(corps.count('mise a jour a son retour, jamais en dessous'), 1)
         self.assertNotIn('Serveur sans acces root', corps)
         self.assertEqual(self.envois[0]['charge']['reportes'], ['pc-smichea'])
 
@@ -1098,8 +1098,8 @@ class ActifTest(unittest.TestCase):
         self.assertIn('sans-acces', attestation['reportes']['manaty-mesh-1']['raison'])
         self.assertEqual(attestation['cle'], '%s-3hotes-2reporte' % SHA[:12])
         corps = self.envois[0]['corps']
-        self.assertIn('manaty-mesh-1 : REPORTE', corps)
-        self.assertIn('sans-acces', corps)
+        self.assertIn('manaty-mesh-1 : REPORTE — sans-acces ; '
+                      'mise a jour a son retour, jamais en dessous', corps)
         # #10017 : ce courrier est le seul du staging, il porte le geste de
         # rattrapage du serveur sans acces root.
         self.assertIn('Serveur sans acces root (manaty-mesh-1)', corps)

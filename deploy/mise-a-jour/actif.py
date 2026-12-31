@@ -1047,8 +1047,11 @@ def corps_courrier(attestation: dict, chemin: Path, *, now=None) -> str:
                          ", ".join("%s %s" % (e, (preuve.get("etapes") or {}).get(e, "ok"))
                                    for e in ETAPES_REQUISES), detail))
     for hote, detail in sorted(reportes.items()):
-        lignes.append("- %s : REPORTE — %s ; mise a jour a son retour, jamais "
-                      "en dessous" % (hote, (detail or {}).get("raison") or "absent"))
+        raison = (detail or {}).get("raison") or "absent"
+        rappel = "mise a jour a son retour, jamais en dessous"
+        if rappel not in raison:
+            raison += " ; " + rappel
+        lignes.append("- %s : REPORTE — %s" % (hote, raison))
     if attestation.get("reveilles"):
         lignes.append("Hotes burst en reveil non verifies (mise a jour demandee "
                       "au staging suivant) : %s"
