@@ -1013,7 +1013,7 @@ def _report_error(cfg, db, project, exc, now: float) -> bool:
                 if tag:
                     _sent, pending = release_cutoff.send_release_notice(
                         cfg, db, project, state, slot, tag["version"],
-                        body, report, urgent=True)
+                        body, report, urgent=True, kind="refused")
                     if pending:
                         slot.pop("last_error_key", None)
                         release_cutoff.save_state(cfg, state)
