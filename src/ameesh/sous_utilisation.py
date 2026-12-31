@@ -1468,6 +1468,39 @@ def waiting_text(blocked: dict, limit: int = 6) -> str:
     return "; ".join(parts)
 
 
+def open_split_holds(db, lots: list, idle: list, *, cfg=None,
+                     now: float | None = None) -> list:
+    """#11577 : les lots de découpage ouverts des projets des agents au repos
+    qui portent un hold actif du pilote, avec ce hold.
+
+    Seule la sentinelle réelle du projet compte (`is_sentinel_lot`, #10708) ;
+    une lecture illisible ou un hold expiré sont ignorés (le doute ne nomme
+    pas un hold). Le geste reste au pilote : « pilote : servir ou relever le
+    hold de #N »."""
+    from . import creation_gate, file_decoupage
+    from . import projects as projects_mod
+    if cfg is None:
+        cfg = getattr(db, "cfg", None)
+    wanted = {project for row in idle
+              for project in projects_mod.agent_projects(row)}
+    held = []
+    for lot in lots or ():
+        if not file_decoupage.is_split_lot(lot):
+            continue
+        project = file_decoupage.sentinel_project(lot.get("source"))
+        if (not project or (wanted and project not in wanted)
+                or not file_decoupage.is_sentinel_lot(db, lot)):
+            continue
+        try:
+            hold = creation_gate.project_hold(db, project, cfg=cfg, now=now)
+        except Exception:  # noqa: BLE001 - porte illisible : pas de hold nommé
+            hold = None
+        if hold:
+            held.append({"project": project, "lot": int(lot["id"]),
+                         "hold": dict(hold)})
+    return held
+
+
 def idle_capacity(db, listing: list, now: float, orchestras: list, *,
                   idle_s: float = DEFAULT_IDLE_CAPACITY_S, paid=None,
                   lots: list | None = None, designers=(), held=(), held_hosts=(),
@@ -1563,6 +1596,9 @@ def idle_capacity(db, listing: list, now: float, orchestras: list, *,
     # encore l'alerte) ; on croise avec les projets des agents au repos.
     waiting_lots = lots_for_idle(waiting_lots, idle)
     reserved_lots = lots_for_idle(reserved_lots, idle)
+    # #11577 : un lot de découpage ouvert tenu par un hold du pilote est le
+    # geste dû quand la capacité est au repos sans lot démarrable.
+    split_holds = open_split_holds(db, lots, idle, cfg=cfg, now=now)
     # #10379 : les paniers ouverts sans assigné, lus à part (la prise
     # spontanée ne les prend pas) mais du travail dû que le pilote assigne.
     baskets = lots_for_idle(open_baskets(lots), idle)
@@ -1593,7 +1629,7 @@ def idle_capacity(db, listing: list, now: float, orchestras: list, *,
     # bloqués restent dans le détail d'une alerte levée par autre chose (un
     # courrier en souffrance, le forfait au repos).
     if not (startable_lots or startable_baskets or backlog or aggravating
-            or reserved_lots):
+            or reserved_lots or split_holds):
         return []
     names = sorted(row["name"] for row in idle)
     # #1677 (b) : le repos se lit sur les lots actionnables, plus sur le temps
@@ -1626,6 +1662,15 @@ def idle_capacity(db, listing: list, now: float, orchestras: list, *,
                          "#%d (%s)" % (int(l["id"]), l.get("external_executor"))
                          for l in reserved_lots[:8])
                         + (", …" if len(reserved_lots) > 8 else "")))
+    if split_holds:
+        parts.append("%d held split lot(s): %s" % (
+            len(split_holds),
+            "; ".join("#%d (%s; hold by %s: %s)" % (
+                entry["lot"], entry["project"],
+                entry["hold"].get("by") or "?",
+                " ".join(str(entry["hold"].get("note") or "").split())[:160])
+                for entry in split_holds[:6])
+            + ("; …" if len(split_holds) > 6 else "")))
     if backlog:
         parts.append("mail waiting at %s" % ", ".join(
             sorted(row["name"] for row in backlog)))
@@ -1667,10 +1712,11 @@ def idle_capacity(db, listing: list, now: float, orchestras: list, *,
     if waiting_lots and not startable_lots:
         action = "no startable lot: clear the named prerequisite before assigning work"
     if reserved_lots and not startable_lots:
+        # #11577 : une réservation est un geste déclaré du pilote (bureau,
+        # owner, système déclaré) ; on ne propose jamais de la lever --clear.
         action = ("no assignable lot: %s is reserved to %s (external executor, not "
                   "wakeable) — the pilot declared it and that executor acts; the "
-                  "reservation is not an assignment (clear it with ameesh work "
-                  "external-executor <lot> --clear)" % (
+                  "reservation is not an assignment" % (
                       ", ".join("#%d" % int(l["id"]) for l in reserved_lots[:5]),
                       ", ".join(sorted({str(l.get("external_executor"))
                                         for l in reserved_lots[:5]}))))
@@ -1680,6 +1726,12 @@ def idle_capacity(db, listing: list, now: float, orchestras: list, *,
         action = ("assign the baskets: %s (the pilot: ameesh work assign <lot> "
                   "<agent>), before any split" % ", ".join(
                       "#%d" % int(l["id"]) for l in startable_baskets[:8]))
+    if split_holds and not startable_lots and not startable_baskets:
+        # #11577 : le geste dû est le lot de découpage tenu, pas une
+        # réservation externe ni la liste d'attente.
+        action = "; ".join(
+            "pilote : servir ou relever le hold de #%d" % entry["lot"]
+            for entry in split_holds)
     detail = "; ".join(parts) + ". Action: " + action
     responsible = None
     for name in attached + asleep + list(orchestras):
@@ -1698,6 +1750,7 @@ def idle_capacity(db, listing: list, now: float, orchestras: list, *,
         external_lots=[{"lot": int(l["id"]),
                         "executor": str(l.get("external_executor"))}
                        for l in reserved_lots[:50]],
+        split_lots=[entry["lot"] for entry in split_holds[:50]],
         paid_working=paid_working, orchestrators=list(orchestras),
         designers=[n for n in designers if n not in orchestras],
         responsible=responsible)]
@@ -1730,6 +1783,7 @@ def orchestrator_briefs(alert: dict, listing: list, lot_titles: dict | None = No
                 for row in alert.get("external_lots") or ()
                 if row.get("lot") is not None]
     baskets = [int(i) for i in alert.get("basket_lots") or ()]
+    split_lots = [int(i) for i in alert.get("split_lots") or ()]
     out = {}
     for orch in list(alert.get("orchestrators") or ()) + list(alert.get("designers") or ()):
         mine = set(projects_mod.agent_projects(by_name.get(orch) or {}))
@@ -1757,6 +1811,9 @@ def orchestrator_briefs(alert: dict, listing: list, lot_titles: dict | None = No
             parts.append("Reserved to an external executor, not assignable: %s."
                          % ", ".join("#%d (%s)" % pair for pair in external[:12])
                          + (" …" if len(external) > 12 else ""))
+        if split_lots:
+            parts.append("Held split lot(s): %s." % ", ".join(
+                "#%d" % i for i in split_lots[:12]))
         if startable:
             parts.append("Give them work tied to a lot: ameesh mail send <agent> "
                          "\"…\" --lot <id> (or --new-lot \"title\"), or ameesh work assign <lot> "
@@ -1764,10 +1821,13 @@ def orchestrator_briefs(alert: dict, listing: list, lot_titles: dict | None = No
         elif baskets:
             parts.append("Assign the baskets before any split (not taken on their own, "
                          "L165): ameesh work assign <lot> <agent> --claim.")
+        elif split_lots:
+            parts.append("Do not assign the held split lot: pilote : servir ou "
+                         "relever le hold de %s." % ", ".join(
+                             "#%d" % i for i in split_lots[:12]))
         elif external:
-            parts.append("Do not assign the reserved lots: their external executor acts "
-                         "(the pilot can clear a reservation with ameesh work "
-                         "external-executor <lot> --clear).")
+            # #11577 : jamais de --clear proposé sur une réservation déclarée.
+            parts.append("Do not assign the reserved lots: their external executor acts.")
         elif not lots:
             parts.append("Give them work tied to a lot: ameesh mail send <agent> "
                          "\"…\" --lot <id> (or --new-lot \"title\"), or ameesh work assign <lot> "
@@ -1961,7 +2021,8 @@ def balance_low(db, listing: list, now: float, *,
 # --------------------------------------------------------------------------
 
 def backlog_empty(db, listing: list, now: float, *,
-                  idle_s: float = DEFAULT_IDLE_CAPACITY_S, closed_hosts=()) -> list:
+                  idle_s: float = DEFAULT_IDLE_CAPACITY_S, closed_hosts=(),
+                  cfg=None) -> list:
     """`backlog_empty` : des agents réveillables sont au repos sans lot depuis
     plus de `idle_s` et la file d'amélioration n'a plus d'élément à prendre.
     ameesh ne doit s'arrêter que faute de travail : l'humain responsable est
@@ -1983,7 +2044,12 @@ def backlog_empty(db, listing: list, now: float, *,
     # des lots du projet démarrables attendent un preneur : c'est
     # `idle_capacity` qui parle ; des lots tous retenus par une attente
     # planifiée ne taisent pas une file vide (#1625)
-    if waiting_project_lots(storage.of(db).operations.open_lots_activity(500), db=db, now=now):
+    open_lots = storage.of(db).operations.open_lots_activity(500)
+    if waiting_project_lots(open_lots, db=db, now=now):
+        return []
+    # #11577 : un lot de découpage ouvert tenu par un hold du pilote est le
+    # geste dû ; `idle_capacity` le nomme au lieu de renvoyer à l'owner.
+    if open_split_holds(db, open_lots, idle, cfg=cfg, now=now):
         return []
     names = sorted(row["name"] for row in idle)
     return [_alert(
@@ -2081,7 +2147,7 @@ def alerts(cfg, db, listing: list, now: float | None = None, *,
     out += balance_low(db, listing, now, hours=balance_hours, min_usd=balance_min_usd,
                        window_s=balance_window_s, cfg=cfg)
     out += backlog_empty(db, listing, now, idle_s=backlog_empty_s,
-                         closed_hosts=closed_hosts)
+                         closed_hosts=closed_hosts, cfg=cfg)
     # #3256 A : la feuille de route notée épuisée sur un lot de découpage
     from . import file_decoupage
     out += file_decoupage.exhausted_alerts(db, listing)
