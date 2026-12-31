@@ -3069,14 +3069,18 @@ def underuse_task(db, project: str, split: dict, item: Measure,
 
 
 def _hold_cited_state(db, ident: int) -> bool | None:
-    """#11577 : le lot cité `ident` est-il pris, livré ou validé ? None s'il
-    n'existe pas (référence étrangère : message, décision). Une lecture en
-    échec ne conclut pas : False (le doute ne réveille pas)."""
+    """#11577, #11588 : le lot cité `ident` est-il pris, livré ou validé ?
+    None s'il n'existe pas (référence étrangère : message, décision) ou s'il
+    est réservé à un exécutant externe (#3447 : ce n'est pas un lot à confier,
+    il ne retient pas la revue). Une lecture en échec ne conclut pas : False
+    (le doute ne réveille pas)."""
     try:
         item = work.get(db, int(ident))
     except Exception:  # noqa: BLE001 - lecture en échec : pas de conclusion
         return False
     if item is None:
+        return None
+    if str(item.get("external_executor") or "").strip():
         return None
     if str(item.get("assignee") or "").strip():
         return True
@@ -3090,9 +3094,10 @@ def _hold_cited_state(db, ident: int) -> bool | None:
 
 
 def hold_cited_lots(db, split_id: int, note: str) -> tuple[list[int], list[int]]:
-    """#11577 : `(connus, non résolus)` des lots cités `#N` par un hold de
-    découpage. Le lot de découpage lui-même et les références étrangères
-    (numéro qui ne désigne aucun lot : message, décision) sont ignorés."""
+    """#11577, #11588 : `(connus, non résolus)` des lots cités `#N` par un hold
+    de découpage. Le lot de découpage lui-même, les références étrangères
+    (numéro qui ne désigne aucun lot : message, décision) et les lots réservés
+    à un exécutant externe (#3447) sont ignorés."""
     known: list[int] = []
     pending: list[int] = []
     for ident in referenced_lots(note):
@@ -3110,12 +3115,12 @@ def hold_cited_lots(db, split_id: int, note: str) -> tuple[list[int], list[int]]
 
 def review_hold(db, project: str, split: dict, hold: dict, *, listing=(),
                 cfg=None, canons=None, actor: str = DECOUPAGE_ACTOR) -> dict | None:
-    """#11577 : un hold de découpage qui cite des lots est relu quand tous ses
-    lots cités sont pris, livrés ou validés : le pilote (porteur du lot de
-    découpage) est réveillé une fois par hold (`pilote : servir ou relever le
-    hold de #N`, marque `hold review:` sur le lot). Le hold lui-même reste au
-    pilote : la passe ne le lève ni ne touche à l'état `roadmap:`. Rend le
-    geste ou None."""
+    """#11577, #11588 : un hold de découpage qui cite des lots est relu quand
+    tous ses lots cités (hors lots réservés à un exécutant externe) sont pris,
+    livrés ou validés : le pilote (porteur du lot de découpage) est réveillé
+    une fois par hold (`pilote : servir ou relever le hold de #N`, marque
+    `hold review:` sur le lot). Le hold lui-même reste au pilote : la passe ne
+    le lève ni ne touche à l'état `roadmap:`. Rend le geste ou None."""
     if split is None or not hold:
         return None
     lot = int(split["id"])
