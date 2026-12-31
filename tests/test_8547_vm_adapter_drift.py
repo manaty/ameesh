@@ -382,6 +382,20 @@ class WorkerDriftTest(unittest.TestCase):
                       'v2.5.1 ' + SHA, corps)
         self.assertIn('en repli seulement, R3', corps)
 
+    def test_staging_mail_announces_proven_automatic_catchup(self):
+        actif = charger_actif()
+        evidence = tick(canon_ref='old', catchup_helper=True,
+                        automatic_catchup={'active': True, 'receipt': None})
+        report = staging_watch.vm_adapter_status(
+            evidence, SHA, 'same', now=NOW, tag='v2.5.1')
+        self.assertNotEqual('rattrape', report['state'])
+        self.assertIs(True, report['automatic_catchup'])
+        attestation = dict(sha=SHA, hotes={}, reportes={}, lots=[], journal='journal',
+                           vm_adapter=report)
+        corps = actif.corps_courrier(attestation, 'proof', now=NOW)
+        self.assertIn('rattrapage automatique attendu (#11573)', corps)
+        self.assertIn('en repli seulement', corps)
+
     def test_staging_mail_after_r3_expiry_names_the_owner_fallback(self):
         # #10000 : le courrier de staging suit la même échéance que l'alerte.
         actif = charger_actif()

@@ -1096,7 +1096,7 @@ def corps_courrier(attestation: dict, chemin: Path, *, now=None) -> str:
                               % (tag, vm_adapter.catchup_guidance(
                                   tag, worker.get("sha"),
                                   posed=worker.get("catchup"), now=now,
-                                  automatic=worker.get("bureau_catchup"))))
+                                  automatic=worker.get("automatic_catchup"))))
             else:
                 lignes.append("  Rattrapage au bureau par mecanisme autorise ; "
                               "sans tag : en retard, attend tag ; jamais en dessous.")
