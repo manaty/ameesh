@@ -104,9 +104,12 @@ def comparer_topologie(topologie: dict, noeuds: list) -> list:
             ecarts.append("%s : priorité %s (topologie) contre %s (noeuds.conf)"
                           % (nom, p["priorite"], e["priorite"]))
     primaires = [n["nom"] for n in noeuds if n["role"] == "primaire"]
-    if primaires != [topologie["primaire_prefere"]]:
-        ecarts.append("primaire d'EP8.3 %s, primaire préféré de Patroni %s"
-                      % (",".join(primaires) or "aucun", topologie["primaire_prefere"]))
+    if len(primaires) != 1:
+        ecarts.append("primaires d'EP8.3 : %s (un seul attendu)"
+                      % (",".join(primaires) or "aucun"))
+    elif primaires[0] in patroni and patroni[primaires[0]]["nofailover"]:
+        ecarts.append("primaire d'EP8.3 %s : nofailover interdit son adoption comme leader Patroni"
+                      % primaires[0])
     return ecarts
 
 
@@ -288,8 +291,8 @@ def verifier_cible(grappe: dict, topologie: dict, lag_max: int) -> tuple:
     if candidats and not syncs:
         ecarts.append("aucun synchrone parmi %s" % ",".join(candidats))
     if leaders and leaders[0] != topologie["primaire_prefere"]:
-        notes.append("leader %s, primaire préféré %s : bascule planifiée "
-                     "(patronictl switchover) quand la fenêtre le permet"
+        notes.append("leader %s, primaire préféré %s : vérifier la topologie "
+                     "et le plan de veille avant toute bascule"
                      % (leaders[0], topologie["primaire_prefere"]))
     return ecarts, notes
 
