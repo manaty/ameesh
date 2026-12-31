@@ -85,7 +85,7 @@ OFFLOAD_LOCAL_GRACE_S = 15.0
 #: causes de refus d'une prévalidation ; le gel n'est pas écrit, la cause est dite
 CAUSES = (
     "card-missing",       # carte absente, illisible ou sans commit
-    "card-stale",         # carte trop vieille ou sans ancêtre commun avec la tête
+    "card-stale",         # carte périmée par son âge
     "foundation-changed",  # socle de test modifié : la suite complète est imposée (#10570)
     "selection-unsafe",   # le plan n'est pas sûr (fondation, bloc inconnu, retrait…)
     "plan-path-conflict",   # un parent du plan est un fichier au SHA (conflit D/F, #1820)
@@ -100,6 +100,11 @@ CAUSES = (
     "tooling-missing",    # le dépôt candidat n'a pas le plan ni le lanceur (#2794)
     "queued",             # aucun créneau heavy dans le délai : « en file » (#7161)
 )
+
+#: #11603 : âge au-delà duquel une carte est dite périmée par son âge, seuil du
+#: plan (`scripts/test-plan.py`, `MAX_AGE_H`) pour les plans qui ne portent pas
+#: déjà le drapeau `stale`.
+CARD_STALE_HOURS = 48.0
 
 #: #4071 — tests qu'un guest d'offload ne peut pas exécuter, par profil
 #: (`ameesh` pour la suite du projet), avec leur raison nommée.
@@ -279,7 +284,25 @@ def _same_commit(a: str | None, b: str | None) -> bool:
 def _missing(problem: str) -> bool:
     text = (problem or "").lower()
     return ("absent" in text or "missing" in text or "introuvable" in text
-            or "illisible" in text or "unreadable" in text)
+            or "illisible" in text or "unreadable" in text or "no map" in text)
+
+
+def _stale_card(card: dict | None, problem: str) -> bool:
+    """La carte est-elle périmée par son âge (#11603) ?
+
+    Un motif d'usage (« chemin non classé », « outillage SQL modifié ») décrit
+    une carte fraîche qui ne couvre pas le diff : ce n'est pas une carte
+    périmée, la sélection est seulement non sûre."""
+    card = card or {}
+    if card.get("stale") is True:
+        return True
+    age = card.get("age_h")
+    if isinstance(age, (int, float)) and not isinstance(age, bool) \
+            and age > CARD_STALE_HOURS:
+        return True
+    text = (problem or "").lower()
+    return any(marker in text for marker in ("vieille", "périmée", "perimee",
+                                             "older than"))
 
 
 def part_label(part: dict) -> str:
@@ -990,7 +1013,14 @@ def selection(plan: dict, *, head: str, base: str = "", plan_path: str = "",
             why.append("socle de test modifié: %s" % foundation[0])
         if not card or not card.get("used"):
             problem = str((card or {}).get("problem") or "carte absente")
-            causes.append("card-missing" if _missing(problem) else "card-stale")
+            if _missing(problem):
+                causes.append("card-missing")
+            elif _stale_card(card, problem):
+                causes.append("card-stale")
+            else:
+                #: #11603 : une carte fraîche qui ne couvre pas le diff est une
+                #: sélection non sûre, jamais une carte périmée.
+                causes.append("selection-unsafe")
             why.append(problem)
         elif card.get("stale"):
             #: #3450 : une carte périmée juge encore le diff propre d'un lot en CI,
