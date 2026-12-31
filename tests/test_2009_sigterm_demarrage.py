@@ -453,8 +453,25 @@ class ReveilCourrierPendantLeDrainageTest(PgTestCase):
         self.register(nom, "claude", cwd=cwd, prompt="consigne du tour")
         proc = self.runner_popen("--agents", nom, "--poll", "1", env=self.env(**env))
         self.addCleanup(lambda: proc.poll() is None and (proc.kill(), proc.wait(10)))
-        self.wait_for(lambda: len(self.turns()) == 1, timeout=30)  # le tour a démarré
+        # #11576 : en CI chargée (psycopg 15/22, échelle 1), l'inscription et
+        # le démarrage ont pris plus de 30 s ; une borne haute ne coûte rien
+        # au vert, et l'état de l'exécuteur est joint à l'échec
+        self.wait_for(lambda: len(self.turns()) == 1, timeout=120,
+                      msg=lambda: self._etat_runner(proc, nom))  # le tour a démarré
         return proc
+
+    def _etat_runner(self, proc, nom: str) -> str:
+        """Diagnostic à l'expiration : sortie de l'exécuteur, bail, tours."""
+        if proc.poll() is None:
+            proc.kill()
+        try:
+            sortie, _ = proc.communicate(timeout=10)
+        except Exception as exc:  # pragma: no cover - diagnostic seulement
+            sortie = "sortie illisible : %r" % (exc,)
+        agent = registry.get(self.db, nom) or {}
+        return ("exécuteur exit=%s, lease_owner=%s, tours=%s\n--- sortie ---\n%s"
+                % (proc.returncode, agent.get("lease_owner"), self.turns(),
+                   (sortie or "")[-4000:]))
 
     def test_reveil_courrier_pendant_le_drainage_ne_lance_aucun_tour(self):
         # #5629 : le tour doit durer jusqu'à l'envoi du message (plusieurs
