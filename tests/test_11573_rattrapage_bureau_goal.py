@@ -590,19 +590,27 @@ class HealthAndRetryTest(unittest.TestCase):
             self.assertEqual(budget.timeout(10, rollback=True), 0.0)
 
     def test_run_child_timeout_kills_process_group(self):
-        with tempfile.TemporaryDirectory() as temp:
-            marker = Path(temp) / "pid"
-            code, _out, _err = h.run_child(
-                ["/bin/sh", "-c",
-                 "sleep 30 & echo $! > %s; wait" % marker],
-                timeout=0.3)
-            self.assertEqual(code, 124)
-            child = int(marker.read_text().strip())
-            proc = Path("/proc") / str(child)
-            if proc.exists():
-                state = (proc / "stat").read_text().rsplit(
-                    ")", 1)[1].split()[0]
-                self.assertEqual(state, "Z")
+        class FakeProc:
+            pid = 4321
+
+            def __init__(self):
+                self.calls = 0
+
+            def communicate(self, input=None, timeout=None):
+                self.calls += 1
+                if self.calls == 1:
+                    raise subprocess.TimeoutExpired("x", timeout)
+                return b"", b""
+
+        fake = FakeProc()
+        with mock.patch.object(h.subprocess, "Popen",
+                               return_value=fake) as popen, \
+                mock.patch.object(h.os, "killpg") as killpg:
+            code, out, err = h.run_child(["/bin/true"], timeout=5)
+        self.assertEqual((code, out, err), (124, b"", b""))
+        popen.assert_called_once()
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
+        killpg.assert_called_once_with(4321, h.signal.SIGKILL)
 
 
 class NoDriftLotTest(unittest.TestCase):
