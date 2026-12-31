@@ -228,6 +228,44 @@ def conclusion_status(run: dict | None) -> str:
 #: #846 : conclusions d'un check run de job qui disent un main rouge, même
 #: sans événement de test publié (panne d'installation, délai dépassé)
 FAILED_JOB_CONCLUSIONS = ("failure", "timed_out")
+#: #11583 : conclusions de job qui ne disent rien de négatif
+QUIET_JOB_CONCLUSIONS = ("success", "neutral", "skipped")
+
+
+def never_acquired(job: dict) -> bool:
+    """#11583 : un job hébergé annulé avant qu'un runner ne le prenne.
+
+    Signature de première source (run 52733328818, nocturne macOS du 30/12 :
+    neuf parts, annotation « The job was not acquired by Runner of type hosted
+    even after multiple attempts ») : `cancelled`, `runner_name` vide, aucune
+    étape, étiquettes non `self-hosted` (la file auto-hébergée est la nôtre).
+    Même signature que `jamais_pris` de scripts/ci-relance-hosted.py (#987).
+    """
+    labels = job.get("labels") or ()
+    return (bool(labels) and job.get("conclusion") == "cancelled"
+            and not job.get("runner_name") and not job.get("steps")
+            and "self-hosted" not in labels)
+
+
+def capacity_only(jobs: list[dict]) -> list[dict]:
+    """#11583 : les jobs jamais pris d'une tentative rouge, s'ils sont ses
+    SEULS jobs non verts ; sinon `[]`. Une exécution `failure` sans test
+    négatif dont les parts manquantes n'ont jamais eu de runner est un
+    résultat non concluant (canon §3, capacité hébergée), pas un rouge de la
+    base. Un check run sans étiquettes (« tests (flux) ») annulé double sa
+    part ; un check run rouge reste une preuve négative."""
+    found = []
+    for job in jobs:
+        conclusion = job.get("conclusion") or ""
+        if conclusion in QUIET_JOB_CONCLUSIONS:
+            continue
+        if never_acquired(job):
+            found.append(job)
+        elif job.get("labels") or conclusion != "cancelled":
+            return []
+    return found
+
+
 #: #846 : part des échecs de job relevés ainsi (`ci_test_failures.part`)
 JOB_PART = "job"
 #: #3783 : un échec de test lu dans le log d'un job (`node --test`, TAP) —
@@ -777,12 +815,16 @@ def failure_text(run: dict, lot: dict | None, failures: list[dict], *, first: bo
 
 def verdict_text(run: dict, lot: dict | None, status: str, failures: list[dict],
                  pending: list[dict] | None = None,
-                 attribution: dict | None = None) -> str:
+                 attribution: dict | None = None,
+                 capacity: list[dict] | None = None) -> str:
     """Le message de fin d'une exécution. `pending` : les autres workflows de
     la même tête encore en cours — le verdict les nomme, pour qu'un vert d'une
     suite ne soit pas pris pour un vert de toute la CI (#1110).
 
     `attribution` (#3801) : le relevé `packet_red` du paquet, s'il est rouge.
+
+    `capacity` (#11583) : les jobs jamais pris par un runner hébergé d'un
+    non concluant de capacité, nommés dans le message.
     """
     from . import packet_red
     head = _head(run, lot)
@@ -792,7 +834,14 @@ def verdict_text(run: dict, lot: dict | None, status: str, failures: list[dict],
                      for r in pending or ()
                      if int(r.get("run_id") or 0) != int(run.get("run_id") or 0)
                      and not r.get("concluding")})
-    if status == "inconclusive" and not failures:
+    if status == "inconclusive" and not failures and capacity:
+        # #11583 : la cause du non concluant, nommée (canon §3)
+        first = ("%s: inconclusive (hosted runner capacity) — %d job(s) never acquired "
+                 "by a GitHub-hosted runner, no test ran there: %s. Not a red; "
+                 "relance-hosted retries once." % (
+                     head, len(capacity),
+                     ", ".join(sorted(str(j.get("name") or j.get("id")) for j in capacity))))
+    elif status == "inconclusive" and not failures:
         first = "%s: inconclusive infrastructure — action archive download failed before tests; one targeted retry at most (see CI log)." % head
     elif status == "success" and not failures:
         first = "%s: green." % head
@@ -2468,6 +2517,8 @@ class Watcher:
             complete = int(jobs.get("total_count") or len(jobs.get("jobs") or [])) <= len(jobs.get("jobs") or [])
             if complete and failed and len(self._download_jobs(repo, observation, failed)) == len(failed):
                 return  # no negative result to use as the base reference
+            if complete and not failed and capacity_only(jobs.get("jobs") or []):
+                return  # #11583 : capacité hébergée, non concluant
         if status not in ("success", "failure"):
             return
         st.ci.open_run(repo, run_id, head_sha=run.get("head_sha") or "",
@@ -2510,7 +2561,10 @@ class Watcher:
                             % (repo, run["id"], run.get("run_attempt") or 1)) or {}
             failed = [j for j in jobs.get("jobs") or [] if j.get("conclusion") in FAILED_JOB_CONCLUSIONS]
             complete = int(jobs.get("total_count") or len(jobs.get("jobs") or [])) <= len(jobs.get("jobs") or [])
-            if complete and failed and len(self._download_jobs(repo, observation, failed)) == len(failed):
+            if complete and ((failed and len(self._download_jobs(repo, observation, failed)) == len(failed))
+                             or (not failed and capacity_only(jobs.get("jobs") or []))):
+                # #11583 : une tentative perdue faute de runner hébergé ne
+                # rend pas plus de conclusion qu'un téléchargement d'action
                 row = st.ci.run(repo, run_id)
                 if row is None or row.get("status") != "running":
                     return  # no negative result to replace the last useful one
@@ -3676,7 +3730,7 @@ class Watcher:
                     or int(run.get("run_attempt") or 0) != attempt:
                 return []
         status = _CONCLUSIONS.get(run.get("conclusion") or "", "failure")
-        infrastructure = []
+        infrastructure, capacity = [], []
         if status == "failure":
             jobs = self.api("repos/%s/actions/runs/%s/attempts/%s/jobs?per_page=100"
                             % (repo, row["run_id"], attempt)) or {}
@@ -3691,10 +3745,18 @@ class Watcher:
                 if not st.ci.head_replaced(
                         repo, row["branch"], row["head_sha"], int(row["run_id"])):
                     self._retry_download_jobs(repo, row, infrastructure)
-        if infrastructure and status == "cancelled":
+            elif complete and not failed and not st.ci.failures(repo, int(row["run_id"])):
+                # #11583 : parts jamais prises par un runner hébergé (capacité
+                # macOS arm64), aucun job rouge : non concluant, jamais un
+                # rouge de la base ; la relance unique vient de relance-hosted.
+                capacity = capacity_only(jobs.get("jobs") or [])
+                if capacity:
+                    status = "cancelled"
+        if (infrastructure or capacity) and status == "cancelled":
             if not st.ci.conclude(repo, int(row["run_id"]), status):
                 return []
-            return self._verdict(db, repo, row, run, "inconclusive", pending=pending)
+            return self._verdict(db, repo, row, run, "inconclusive", pending=pending,
+                                 capacity=capacity)
         if not st.ci.conclude(repo, int(row["run_id"]), status):
             return []
         if status == "cancelled":
@@ -3830,7 +3892,8 @@ class Watcher:
         return out
 
     def _verdict(self, db, repo: str, row: dict, run: dict, status: str, *,
-                 pending: list[dict] | None = None) -> list[dict]:
+                 pending: list[dict] | None = None,
+                 capacity: list[dict] | None = None) -> list[dict]:
         """Le verdict d'une exécution conclue, à qui doit agir (#2021 : délivré
         aussi pour une ligne terminale rattachée tardivement).
 
@@ -3850,7 +3913,7 @@ class Watcher:
         own = [f for f in failures if not f.get("inherited")]
         attribution = self._attribution(db, lot, row, own)
         text = verdict_text(view, lot, status, failures, pending=pending,
-                            attribution=attribution)
+                            attribution=attribution, capacity=capacity)
         payload = {"ci": {"repo": repo, "run_id": row["run_id"], "head_sha": row["head_sha"],
                           "branch": row["branch"], "kind": "verdict", "status": status,
                           "workflow": view.get("workflow") or workflow_of(view.get("path")),
