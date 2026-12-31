@@ -1257,6 +1257,11 @@ jobs:
         if: always() && runner.environment == 'self-hosted'
         continue-on-error: true
         run: python3 scripts/ci-disque.py menage
+      - &entretien_checkout
+        name: entretien du checkout git (#11543)
+        if: always() && runner.environment == 'self-hosted'
+        continue-on-error: true
+        run: python3 scripts/ci-disque.py entretien-checkout
 
   # #10682 : les 5 parts psycopg différées par le plan (les plus légères
   # estimées d'un run complet prioritaire). Elles attendent la porte `attente`
@@ -1408,6 +1413,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 1  # read by bilan in the same run; 8 400 artifacts filled the org quota (13/10)
       - *disque_menage
+      - *entretien_checkout
 
   # #748 : la suite rejouée sur une AUTRE classe de système de fichiers que
   # celle du défaut du runner (tmpfs ↔ disque), à la release seulement. Un test
@@ -1570,6 +1576,7 @@ jobs:
             /dev/shm/ameesh-autre-fs-*|*/ameesh-autre-fs) rm -rf -- "$TMPDIR" ;;
           esac
       - *disque_menage
+      - *entretien_checkout
 
   # L63 : la couche plateforme (ameesh.platform) et son lint, sous macOS avec
   # psutil. Sous Linux, les parts psycopg passent par psutil et les parts psql

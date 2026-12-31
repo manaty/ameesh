@@ -33,7 +33,11 @@ une borne d'âge supérieure au plafond d'un job (45 min) :
 * caches `_work/_update` d'un auto-update déjà installé (ou dépassé), et
   seulement si aucun Listener, Worker, updater ou lien vivant ne les
   référence ; une version de cache supérieure à la version courante est une
-  mise à jour en attente, jamais retirée (#5635).
+  mise à jour en attente, jamais retirée (#5635) ;
+* hors `menage`, `entretien-checkout` (#11543) : à la fin du job qui le
+  détient, son checkout git — refs de PR mortes, `tmp_*`, puis `git gc
+  --prune=now` borné et espacé. Ne touche ni branches locales, ni tags, ni
+  HEAD, ni l'arbre de travail ; jamais balayé depuis la minuterie.
 
 Rien n'est supprimé hors CI (`GITHUB_ACTIONS` absent) sans `--force` explicite.
 Les erreurs de docker ne font jamais rougir l'étape : le ménage est un confort,
@@ -52,6 +56,7 @@ Usage :
   scripts/ci-disque.py fraicheur [--snapshot FICHIER] [--max-age S]
   scripts/ci-disque.py rapport [--complet] [--seuil-gib N]
   scripts/ci-disque.py menage [--dry-run] [--force] [--images-inutilisees]
+  scripts/ci-disque.py entretien-checkout [--dry-run] [--checkout CHEMIN] [--force]
   scripts/ci-disque.py chemin-verrou
 """
 from __future__ import annotations
@@ -66,6 +71,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -116,6 +122,19 @@ ENTREES_UPDATE = frozenset({
     "safe_sleep.sh",
 })
 ARCHIVE_UPDATE = re.compile(r"runner\d+\.(?:tar\.gz|zip)\Z")
+
+# #11543 — actions/checkout laisse `gc.auto=0` et empile les refs de PR, les
+# packs, les objets lâches et les `tmp_pack_*` dans le checkout persistant du
+# runner : 2,3 à 7,3 GiB par checkout, ~27 à 30 GiB par hôte le 30/12/2026.
+# L'entretien est fait par le job qui détient son checkout, à la fin du job :
+# une passe de la minuterie sur un checkout actif courrait contre son fetch.
+AGE_GIT_ENTRETIEN_H = 6.0   # gc au plus tôt toutes les 6 h par checkout
+DELAI_GC_GIT_S = 150.0      # gc borné ; les jobs de tests gardent 3 min de marge
+DELAI_GIT_COURT_S = 60.0
+MAX_PACKS_GIT = 20          # au-delà, gc anticipé
+MAX_OBJETS_LACHES_GIT = 10000
+MAX_TMP_GIT = 1000
+REFS_GIT_MORTES = ("refs/remotes/pull", "refs/pull")
 
 
 # --------------------------------------------------------------------------
@@ -205,10 +224,12 @@ def taille_docker(texte: str) -> int:
 # exécution bornée
 # --------------------------------------------------------------------------
 
-def commande(argv: list[str], timeout: float = 120.0) -> tuple[int, str, str]:
-    """(code, sortie, erreur) ; jamais d'exception : un outil absent vaut 127."""
+def _commande_entree(argv: list[str], entree: str | None,
+                     timeout: float = 120.0) -> tuple[int, str, str]:
+    """`commande` avec une entrée standard éventuelle (git update-ref --stdin)."""
     try:
-        fini = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        fini = subprocess.run(argv, input=entree, capture_output=True, text=True,
+                              timeout=timeout)
     except FileNotFoundError:
         return 127, "", "%s introuvable" % argv[0]
     except subprocess.TimeoutExpired:
@@ -216,6 +237,44 @@ def commande(argv: list[str], timeout: float = 120.0) -> tuple[int, str, str]:
     except OSError as erreur:  # noqa: BLE001 — le ménage ne tombe jamais
         return 126, "", "%s : %s" % (argv[0], erreur)
     return fini.returncode, fini.stdout or "", fini.stderr or ""
+
+
+def commande(argv: list[str], timeout: float = 120.0) -> tuple[int, str, str]:
+    """(code, sortie, erreur) ; jamais d'exception : un outil absent vaut 127."""
+    return _commande_entree(argv, None, timeout)
+
+
+def _commande_git_longue(argv: list[str], timeout: float) -> tuple[int, str, str]:
+    """Comme `commande`, mais tue tout le groupe au délai : pas de repack orphelin.
+
+    `git gc` lance repack/prune ; un kill du seul parent laisserait l'enfant
+    écrire dans le checkout quand un job suivant pourrait y reprendre un
+    fetch. Le groupe de session est tué entier, puis on attend sa fin.
+    """
+    try:
+        processus = subprocess.Popen(
+            argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True)
+    except FileNotFoundError:
+        return 127, "", "%s introuvable" % argv[0]
+    except OSError as erreur:  # noqa: BLE001 — le ménage ne tombe jamais
+        return 126, "", "%s : %s" % (argv[0], erreur)
+    try:
+        sortie, erreur = processus.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(processus.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                processus.kill()
+            except OSError:
+                pass
+        try:
+            sortie, erreur = processus.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            sortie, erreur = "", "processus tué, sortie non lue"
+        return 124, sortie or "", "%s : délai de %s s dépassé" % (argv[0], timeout)
+    return processus.returncode, sortie or "", erreur or ""
 
 
 def docker_pret() -> tuple[bool, str]:
@@ -298,6 +357,12 @@ def _du_complet(racine: Path | None) -> list[tuple[str, int | None]]:
         cibles.append(("cache _update %s" % runner.name,
                        runner / "_work" / "_update"))
         cibles.append(("_diag %s" % runner.name, runner / "_diag"))
+        for checkout in sorted((runner / "_work").glob("*/*")):
+            gitdir = checkout / ".git"
+            if (checkout.is_dir() and not checkout.is_symlink()
+                    and gitdir.is_dir() and not gitdir.is_symlink()):
+                cibles.append(("git %s" % "/".join(checkout.relative_to(home).parts),
+                               gitdir))
     cibles.append(("/tmp", Path("/tmp")))
     argv = ["du", "-s", "-x", "-B1", *[str(chemin) for _, chemin in cibles]]
     code, sortie, _ = commande(argv, timeout=240)
@@ -1806,6 +1871,289 @@ def _updates(dry_run: bool) -> dict:
             "sortie": resultat["sortie"]}
 
 
+# --------------------------------------------------------------------------
+# entretien du checkout git des jobs (#11543)
+# --------------------------------------------------------------------------
+
+def _verifier_checkout_git(chemin: Path) -> str | None:
+    """None si `chemin` est le checkout réel d'une racine de runner, sinon raison."""
+    try:
+        if chemin.is_symlink() or not chemin.is_dir():
+            return "checkout absent ou lien"
+        work = chemin.parent.parent
+        root = work.parent
+        if work.name != "_work":
+            return "chemin inattendu (hors _work)"
+        if len(chemin.relative_to(work).parts) != 2:
+            return "profondeur inattendue sous _work"
+        if root.name[:1] != "r" or not root.name[1:].isdigit():
+            return "racine de runner inattendue"
+        for composant in (root, work, chemin.parent, chemin):
+            if composant.is_symlink():
+                return "lien symbolique dans le chemin"
+        config = root / ".runner"
+        if config.is_symlink() or not config.is_file():
+            return "pas une racine de runner (.runner absent)"
+        gitdir = chemin / ".git"
+        if gitdir.is_symlink() or not gitdir.is_dir():
+            return ".git absent ou lien"
+        for nom in ("objects", "refs"):
+            if (gitdir / nom).is_symlink():
+                return "lien dans .git (%s)" % nom
+        pack = gitdir / "objects" / "pack"
+        if pack.is_symlink():
+            return "lien dans .git (objects/pack)"
+        if chemin.stat().st_uid != os.getuid() or gitdir.stat().st_uid != os.getuid():
+            return "propriétaire inattendu"
+        if gitdir.stat().st_dev != chemin.stat().st_dev:
+            return "point de montage dans le checkout"
+        for nom in ("HEAD", "objects", "refs"):
+            if not (gitdir / nom).exists():
+                return ".git incomplet (%s absent)" % nom
+    except (OSError, ValueError):
+        return "checkout illisible"
+    return None
+
+
+def _verrous_git(gitdir: Path) -> list[Path]:
+    """Verrous git présents : un checkout qui en porte n'est pas touché."""
+    verrous = list(gitdir.glob("*.lock"))
+    refs = gitdir / "refs"
+    if refs.is_dir() and not refs.is_symlink():
+        for racine, dossiers, fichiers in os.walk(refs, followlinks=False):
+            dossiers[:] = [nom for nom in dossiers
+                           if not (Path(racine) / nom).is_symlink()]
+            for nom in fichiers:
+                if nom.endswith(".lock"):
+                    verrous.append(Path(racine) / nom)
+    pack = gitdir / "objects" / "pack"
+    if pack.is_dir() and not pack.is_symlink():
+        verrous += list(pack.glob("*.lock"))
+    return verrous
+
+
+def _refs_git_mortes(checkout: Path):
+    """Refs de PR laissées par actions/checkout, avec leur objet ; ou l'erreur."""
+    code, sortie, erreur = commande(
+        ["git", "-C", str(checkout), "for-each-ref",
+         "--format=%(refname) %(objectname)", *REFS_GIT_MORTES], timeout=30)
+    if code != 0:
+        return None, "for-each-ref : %s" % (erreur.strip() or "code %d" % code)
+    refs = []
+    for ligne in sortie.splitlines():
+        if not ligne.strip():
+            continue
+        morceaux = ligne.split(" ", 1)
+        if len(morceaux) != 2:
+            return None, "sortie for-each-ref illisible"
+        nom, oid = morceaux
+        if not any(nom.startswith(prefix + "/") for prefix in REFS_GIT_MORTES):
+            continue
+        if not re.fullmatch(r"[0-9a-f]{40,64}", oid):
+            return None, "objet de ref illisible"
+        refs.append((nom, oid))
+    return refs, None
+
+
+def _tmp_git(gitdir: Path, dry_run: bool) -> tuple[int, int]:
+    """Compte (et retire hors essai) les `tmp_*` abandonnés par un fetch tué."""
+    trouves = []
+    for dossier in (gitdir / "objects", gitdir / "objects" / "pack"):
+        if dossier.is_symlink() or not dossier.is_dir():
+            continue
+        try:
+            entrees = list(dossier.iterdir())
+        except OSError:
+            continue
+        for entree in entrees:
+            if not entree.name.startswith("tmp_"):
+                continue
+            try:
+                info = entree.lstat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                continue
+            trouves.append((entree, info.st_size))
+            if len(trouves) >= MAX_TMP_GIT:
+                break
+        if len(trouves) >= MAX_TMP_GIT:
+            break
+    if not dry_run:
+        for entree, _ in trouves:
+            try:
+                entree.unlink()
+            except OSError:
+                pass
+    return len(trouves), sum(taille for _, taille in trouves)
+
+
+def _etat_objets_git(checkout: Path):
+    """(nombre de packs, objets lâches) ou None si git ne répond pas."""
+    pack = checkout / ".git" / "objects" / "pack"
+    packs = (len(list(pack.glob("pack-*.pack")))
+             if pack.is_dir() and not pack.is_symlink() else 0)
+    code, sortie, _ = commande(
+        ["git", "-C", str(checkout), "count-objects", "-v"], timeout=30)
+    if code != 0:
+        return None
+    for ligne in sortie.splitlines():
+        m = re.match(r"count:\s+(\d+)\s*$", ligne)
+        if m:
+            return packs, int(m.group(1))
+    return None
+
+
+def _lire_horodatage_git(chemin: Path) -> dict | None:
+    """État du dernier gc : `ts`, `ok`, `differe` (#11543, B de revue)."""
+    try:
+        if chemin.is_symlink():
+            return None
+        info = chemin.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_size > 4096):
+            return None
+        brut = json.loads(chemin.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(brut, dict):
+        return None
+    ts = brut.get("ts")
+    if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+        return None
+    return {"ts": float(ts), "ok": bool(brut.get("ok")),
+            "differe": bool(brut.get("differe"))}
+
+
+def _ecrire_horodatage_git(chemin: Path, ts: float, ok: bool,
+                           differe: bool = False) -> None:
+    try:
+        _ecrire_etat(chemin, {"ts": ts, "ok": bool(ok),
+                              "differe": bool(differe)})
+    except OSError:
+        pass
+
+
+def _entretenir_checkout(chemin: Path, dry_run: bool = False,
+                         maintenant: float | None = None) -> dict:
+    """Entretient un checkout de job : refs de PR mortes, tmp, puis gc borné.
+
+    Appelé par le job lui-même sur SON checkout (GITHUB_WORKSPACE) : aucun
+    autre job ne peut le modifier en parallèle. Ne touche ni branches locales,
+    ni tags, ni HEAD, ni l'arbre de travail ; un verrou git présent saute la
+    passe. Le gc est borné à 6 h entre deux passages (ou packs/objets lâches
+    au-delà des seuils) pour ne pas repayer un repack à chaque job.
+    """
+    chemin = Path(chemin)
+    etiquette = "%s/%s" % (chemin.parent.parent.parent.name, chemin.name)
+    def resultat(sortie, libere=0):
+        return {"etape": "entretien checkout git", "checkout": str(chemin),
+                "libelle": etiquette, "libere": libere, "sortie": sortie}
+
+    raison = _verifier_checkout_git(chemin)
+    if raison:
+        return resultat("%s ignoré : %s" % (etiquette, raison))
+    gitdir = chemin / ".git"
+    verrous = _verrous_git(gitdir)
+    if verrous:
+        return resultat("%s préservé : verrou git présent (%s)"
+                        % (etiquette, verrous[0].name))
+    maintenant = time.time() if maintenant is None else maintenant
+    refs, erreur = _refs_git_mortes(chemin)
+    if refs is None:
+        return resultat("%s préservé : %s" % (etiquette, erreur))
+    avant = _taille_arbre(gitdir)
+    tmp_nb, tmp_octets = _tmp_git(gitdir, dry_run)
+    details = []
+    if refs:
+        details.append("%d ref(s) de PR %s"
+                       % (len(refs), "à retirer" if dry_run else "retirées"))
+    if tmp_nb:
+        details.append("%d tmp_* (%s)" % (tmp_nb, gib(tmp_octets)))
+    refs_retirees = 0
+    if refs and not dry_run:
+        entree = "".join("delete %s %s\n" % (nom, oid) for nom, oid in refs)
+        code, _, err = _commande_entree(
+            ["git", "-C", str(chemin), "update-ref", "--stdin"],
+            entree, timeout=DELAI_GIT_COURT_S)
+        if code != 0:
+            details.append("refs non retirées : %s" % (err.strip() or "code %d" % code))
+            apres = _taille_arbre(gitdir)
+            return resultat("%s — %s" % (etiquette, " ; ".join(details)),
+                            max(0, avant - apres))
+        refs_retirees = len(refs)
+    etat = _etat_objets_git(chemin)
+    if etat is None:
+        details.append("count-objects illisible ; gc sauté")
+        return resultat("%s — %s" % (etiquette, " ; ".join(details)))
+    packs, laches = etat
+    horodatage = gitdir / ".ameesh-entretien"
+    precedent = _lire_horodatage_git(horodatage)
+    dernier = precedent["ts"] if precedent else None
+    differe = bool(precedent and precedent.get("differe"))
+    recent = dernier is not None and 0 <= maintenant - dernier < AGE_GIT_ENTRETIEN_H * 3600
+    # Un gc différé (refs retirées dans la fenêtre des 6 h) reste dû même si
+    # les refs ont disparu au passage suivant : `differe` est persisté
+    # jusqu'au gc effectif (B de revue #11543).
+    besoin = packs > 1 or laches > 0 or refs_retirees > 0 or differe
+    gc_du = (packs > MAX_PACKS_GIT or laches > MAX_OBJETS_LACHES_GIT
+             or (besoin and not recent))
+    if dry_run:
+        if gc_du:
+            details.append("gc serait lancé (%d pack(s), %d objet(s) lâche(s))"
+                           % (packs, laches))
+        elif besoin:
+            details.append("gc différé (dernier il y a moins de %.0f h)" % AGE_GIT_ENTRETIEN_H)
+        else:
+            details.append("déjà compact")
+        return resultat("%s (essai) — %s" % (etiquette, " ; ".join(details)))
+    if not besoin:
+        details.append("déjà compact (%d pack(s))" % packs)
+        return resultat("%s — %s" % (etiquette, " ; ".join(details)),
+                        max(0, avant - _taille_arbre(gitdir)))
+    if gc_du:
+        commande(["git", "-C", str(chemin), "reflog", "expire",
+                  "--expire=now", "--all"], timeout=DELAI_GIT_COURT_S)
+        code, _, err = _commande_git_longue(
+            ["git", "-C", str(chemin), "gc", "--prune=now", "--quiet"],
+            timeout=DELAI_GC_GIT_S)
+        _ecrire_horodatage_git(horodatage, maintenant, code == 0,
+                               differe=code != 0)
+        if code == 0:
+            details.append("gc fait (%d pack(s), %d objet(s) lâche(s) avant)"
+                           % (packs, laches))
+        else:
+            details.append("gc non conclu : %s" % (err.strip() or "code %d" % code))
+    else:
+        _ecrire_horodatage_git(
+            horodatage, dernier if dernier is not None else maintenant,
+            bool(precedent and precedent.get("ok")), differe=True)
+        details.append("gc différé (%d pack(s), %d objet(s) lâche(s))"
+                       % (packs, laches))
+    apres = _taille_arbre(gitdir)
+    return resultat("%s — %s" % (etiquette, " ; ".join(details)),
+                    max(0, avant - apres))
+
+
+def entretien_checkout(dry_run: bool = False, checkout: Path | None = None,
+                       force: bool = False) -> int:
+    """Entretien du checkout du job courant ; jamais un verdict (code 0)."""
+    if os.environ.get("GITHUB_ACTIONS") != "true" and not force:
+        print("entretien checkout : hors job (GITHUB_ACTIONS != true), rien fait ; "
+              "--force pour un essai explicite")
+        return 0
+    if checkout is None:
+        espace_travail = os.environ.get("GITHUB_WORKSPACE")
+        if not espace_travail:
+            print("entretien checkout : GITHUB_WORKSPACE absent, étape sautée")
+            return 0
+        checkout = Path(espace_travail)
+    resultat = _entretenir_checkout(checkout, dry_run=dry_run)
+    print("entretien checkout %s : %s (%s)"
+          % (resultat["libelle"], gib(resultat["libere"]), resultat["sortie"]))
+    return 0
+
+
 def menage(dry_run: bool = False, force: bool = False,
            images_inutilisees: bool = False) -> int:
     if os.environ.get("GITHUB_ACTIONS") != "true" and not force:
@@ -1911,6 +2259,15 @@ def _analyse(argv=None):
                                     "(ménage dédié ; jamais dans un job de tests)")
     sous.add_parser("chemin-verrou",
                     help="imprime le fichier du verrou de ménage de l'hôte (#10788)")
+    entretien_parser = sous.add_parser(
+        "entretien-checkout",
+        help="entretien git du checkout du job courant (#11543)")
+    entretien_parser.add_argument("--dry-run", action="store_true",
+                                  help="imprime les décisions, ne modifie rien")
+    entretien_parser.add_argument("--checkout", default=None,
+                                  help="chemin explicite (essai encadré)")
+    entretien_parser.add_argument("--force", action="store_true",
+                                  help="accepte de tourner hors job (essai explicite)")
     return analyseur.parse_args(argv)
 
 
@@ -1940,6 +2297,11 @@ def main(argv=None) -> int:
     if args.mode == "rapport":
         rapport(complet=args.complet, seuil_gib=args.seuil_gib)
         return 0
+    if args.mode == "entretien-checkout":
+        return entretien_checkout(
+            dry_run=args.dry_run,
+            checkout=Path(args.checkout) if args.checkout else None,
+            force=args.force)
     return menage(dry_run=args.dry_run, force=args.force,
                   images_inutilisees=args.images_inutilisees)
 

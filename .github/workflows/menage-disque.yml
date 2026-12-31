@@ -48,7 +48,7 @@ jobs:
   menage:
     name: ménage disque ${{ matrix.slot }}
     runs-on: ["self-hosted", "linux", "ameesh-ci"]
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -72,3 +72,8 @@ jobs:
         if: ${{ !inputs.pip-cache }}
         continue-on-error: true
         run: python3 scripts/ci-disque.py rapport
+      - &entretien_checkout
+        name: entretien du checkout git (#11543)
+        if: always() && runner.environment == 'self-hosted'
+        continue-on-error: true
+        run: python3 scripts/ci-disque.py entretien-checkout
