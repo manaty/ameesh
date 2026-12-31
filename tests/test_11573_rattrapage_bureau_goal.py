@@ -345,6 +345,9 @@ class CatchupFlowTest(unittest.TestCase):
         start_patch = (mock.patch.object(h, "start_runtime", side_effect=start_runtime)
                        if start_runtime is not None else
                        mock.patch.object(h, "start_runtime", return_value=True))
+        unit_patch = (mock.patch.object(h, "unit_active", side_effect=unit_active)
+                      if callable(unit_active) else
+                      mock.patch.object(h, "unit_active", return_value=unit_active))
         with mock.patch.object(h, "BASE", self.state), \
                 mock.patch.object(h, "verify_target",
                                   return_value=self.fake_fetched()), \
@@ -353,8 +356,7 @@ class CatchupFlowTest(unittest.TestCase):
                 mock.patch.object(h, "run_installer", side_effect=installer), \
                 mock.patch.object(h, "runtime_health", side_effect=health), \
                 mock.patch.object(h, "adapter_catchup", side_effect=adapter_call), \
-                mock.patch.object(h, "unit_active", return_value=unit_active), \
-                start_patch:
+                unit_patch, start_patch:
             return h.execute(active, now=NOW, bureau_base_path=self.bureau,
                              adapter_base_path=self.adapter,
                              previous=previous)
@@ -776,6 +778,110 @@ class CatchupFlowTest(unittest.TestCase):
         self.assertEqual(saved["was_active"], True)
         self.assertEqual(saved["sha"], B)
 
+    def test_new_commit_recovers_durable_marker_before_install(self):
+        """Témoin B #60683 : preuve persistée honorée sur un nouveau SHA."""
+        running = [False]
+        starts = []
+        seen = []
+
+        def health(base, expect, **kwargs):
+            info = h.installed_venv(base)
+            if base == self.bureau and info and info["prefix"].startswith(expect):
+                if not running[0]:
+                    return {"verdict": "non-concluant", "state": "inactive",
+                            "venv": info["venv"], "reason": "unité inactive"}
+                return {"verdict": "sain", "venv": info["venv"]}
+            return self.fake_health(base, expect, **kwargs)
+
+        def installer(script, step, arg=None, home=None, budget=None,
+                      rollback=False):
+            if step == "relancer":
+                path = self.state / h.RESTART_FILE
+                seen.append(json.loads(path.read_text())
+                            if path.exists() else None)
+            return self.fake_installer(script, step, arg=arg, home=home,
+                                       budget=budget, rollback=rollback)
+
+        def unit_state(**kwargs):
+            return running[0]
+
+        def start(**kwargs):
+            starts.append(kwargs)
+            running[0] = True
+            return True
+
+        # Interruption après stop lors d'une relance du SHA A : la preuve
+        # reste sur disque, l'unité est arrêtée, puis la release B est
+        # attestée avant le passage suivant.
+        h.persist_restart_marker(A, NOW - 30, "relancer", True,
+                                 base=self.state)
+        receipt, code = self.run_execute(
+            self.fake_adapter("ok"),
+            active=h.ActiveRelease(11, B, "v2.60.5"),
+            health=health, installer=installer, start_runtime=start,
+            unit_active=unit_state)
+        self.assertEqual((receipt["verdict"], code), ("ok", 0))
+        self.assertTrue(running[0])
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(receipt["runtime"]["state"], "installe")
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["sha"], B)
+        self.assertIs(seen[0]["was_active"], True)
+        self.assertFalse((self.state / h.RESTART_FILE).exists())
+
+    def test_new_commit_does_not_overwrite_was_active_proof(self):
+        """Témoin B #60683 : un nouveau passage ne perd pas was_active."""
+        self._installed_at_b()
+        starts = []
+        seen = []
+
+        def rouge(base, expect, **kwargs):
+            info = h.installed_venv(base)
+            if base == self.bureau and info and expect == B12:
+                return {"verdict": "rouge", "venv": info["venv"],
+                        "reason": "mauvais processus"}
+            return self.fake_health(base, expect, **kwargs)
+
+        def installer(script, step, arg=None, home=None, budget=None,
+                      rollback=False):
+            if step == "relancer":
+                path = self.state / h.RESTART_FILE
+                seen.append(json.loads(path.read_text())
+                            if path.exists() else None)
+            return self.fake_installer(script, step, arg=arg, home=home,
+                                       budget=budget, rollback=rollback)
+
+        def start_fail(**kwargs):
+            starts.append(False)
+            return False
+
+        h.persist_restart_marker(A, NOW - 30, "relancer", True,
+                                 base=self.state)
+        receipt, code = self.run_execute(
+            self.fake_adapter("ok"),
+            active=h.ActiveRelease(11, B, "v2.60.5"),
+            health=rouge, installer=installer, start_runtime=start_fail,
+            unit_active=False)
+        self.assertEqual((receipt["verdict"], code), ("sante-ko", 1))
+        self.assertEqual(starts, [False])
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["sha"], B)
+        self.assertIs(seen[0]["was_active"], True)
+        saved = json.loads((self.state / h.RESTART_FILE).read_text())
+        self.assertEqual(saved["sha"], B)
+        self.assertIs(saved["was_active"], True)
+
+    def test_marker_persist_preserves_earlier_was_active_proof(self):
+        h.persist_restart_marker(A, NOW - 30, "relancer", True,
+                                 base=self.state)
+        marker = h.persist_restart_marker(
+            B, NOW, "relancer", False, base=self.state)
+        self.assertEqual(marker["sha"], B)
+        self.assertIs(marker["was_active"], True)
+        saved = h.read_restart_marker(self.state / h.RESTART_FILE)
+        self.assertEqual(saved["sha"], B)
+        self.assertIs(saved["was_active"], True)
+
     def test_interrupted_adapter_after_switch_restores_then_next_pass_installs(self):
         def interrupted(tag, sha, *, budget=None):
             self.adapter_calls.append((tag, sha))
@@ -964,6 +1070,63 @@ class HealthAndRetryTest(unittest.TestCase):
         # A transient refusal after a red attempt keeps the long delay.
         self.assertIsNotNone(h.retry_wait(
             prev("refus", NOW - 60, red=True), B, now=NOW))
+
+    def test_restart_proof_recovers_unit_when_staging_read_fails(self):
+        state = self.root / "state"
+        state.mkdir()
+        receipt = state / "catchup.json"
+        old = {"schema": h.SCHEMA, "verdict": "sante-ko", "at": NOW - 60,
+               "sha": B, "red": True}
+        receipt.write_text(json.dumps(old))
+        h.persist_restart_marker(B, NOW, "relancer", True, base=state)
+        starts = []
+        out = io.StringIO()
+        with mock.patch.object(h, "BASE", state), \
+                mock.patch.object(h, "RECEIPT", receipt), \
+                mock.patch.object(h, "unit_active", return_value=False), \
+                mock.patch.object(
+                    h, "start_runtime",
+                    side_effect=lambda **kw: starts.append(kw) or True), \
+                mock.patch.object(h, "read_active_release",
+                                  side_effect=h.Refused("unreadable")), \
+                contextlib.redirect_stdout(out):
+            code = h.run_locked()
+        self.assertEqual(code, 3)
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(json.loads(receipt.read_text()), old)
+        marker = json.loads((state / h.RESTART_FILE).read_text())
+        self.assertIs(marker["was_active"], True)
+        self.assertIn("sante-non-concluante", out.getvalue())
+
+    def test_restart_proof_recovers_unit_before_retry_filter(self):
+        state = self.root / "state"
+        state.mkdir()
+        receipt = state / "catchup.json"
+        old = {"schema": h.SCHEMA, "verdict": "sante-ko",
+               "at": h.time.time() - 60, "sha": B, "red": True}
+        receipt.write_text(json.dumps(old))
+        h.persist_restart_marker(B, NOW, "relancer", True, base=state)
+        starts = []
+        out = io.StringIO()
+        active = h.ActiveRelease(10, B, "v2.60.5")
+        with mock.patch.object(h, "BASE", state), \
+                mock.patch.object(h, "RECEIPT", receipt), \
+                mock.patch.object(h, "bureau_base", return_value=self.base), \
+                mock.patch.object(h, "unit_active", return_value=False), \
+                mock.patch.object(
+                    h, "start_runtime",
+                    side_effect=lambda **kw: starts.append(kw) or True), \
+                mock.patch.object(h, "read_active_release",
+                                  return_value=active), \
+                contextlib.redirect_stdout(out):
+            code = h.run_locked()
+        self.assertEqual(code, 0)
+        self.assertEqual(len(starts), 1)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["verdict"], "reporte")
+        self.assertTrue(payload["relance"]["recovery"])
+        marker = json.loads((state / h.RESTART_FILE).read_text())
+        self.assertIs(marker["was_active"], True)
 
     def test_transient_db_failure_does_not_overwrite_receipt(self):
         state = self.root / "state"

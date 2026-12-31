@@ -237,11 +237,15 @@ rattrapage manuel :
   persiste atomiquement dans `/opt/ameesh-bureau-goal-catchup/restart.json`
   l'intention et l'état actif (`sha`, `was_active`, étape, date) : la preuve
   survit à une erreur ou à une interruption du processus après le stop, avant
-  le reçu final, et n'est effacée qu'une fois un passage conclu `ok`. Si une
-  relance a été tentée pour ce commit alors que l'unité était active avant et
-  que le stop coupé la laisse `inactive`, le helper la redémarre explicitement
-  (`systemctl --user start`, sous `bureau`), au passage courant et au suivant,
-  même sans reçu précédent, tant que cette preuve ou le reçu l'atteste ;
+  le reçu final, et n'est effacée qu'une fois un passage conclu `ok` (ou
+  `a-jour`). Si une relance a été tentée alors que l'unité était active avant
+  et que le stop coupé la laisse `inactive`, le helper la redémarre
+  explicitement (`systemctl --user start`, sous `bureau`) dès le début du
+  passage suivant — avant la lecture de la release active, avant les filtres
+  de report et indépendamment du SHA attesté (lecture base en échec ou
+  nouvelle release comprise) — même sans reçu précédent, tant que cette
+  preuve ou le reçu l'atteste. Une nouvelle preuve n'écrase jamais un
+  `was_active: true` antérieur, même pour un autre commit ;
 - elle lance le helper root existant
   `/usr/local/sbin/ameesh-vm-adapter-catchup` (forme `vX.Y.Z <sha>` quand
   l'attestation porte l'étiquette, sinon `--staging <sha>`) ;
@@ -272,7 +276,8 @@ rattrapage manuel :
   qu'après 6 h ou sur un nouveau commit attesté, et l'unité du bureau n'est
   jamais relancée plus d'une fois pour un même commit. Un échec transitoire de
   lecture de la base n'écrase pas le reçu (le report en cours est conservé),
-  et la preuve `restart.json` n'est effacée qu'après un passage conclu `ok`.
+  et la preuve `restart.json` n'est effacée qu'après un passage conclu `ok`
+  ou `a-jour`.
 
 Le lot `#10438` (`empreinte:ameesh:deploiement:…`) ne s'ouvre plus que si
 l'automatisme échoue au-delà de sa borne : la minuterie passe chaque minute

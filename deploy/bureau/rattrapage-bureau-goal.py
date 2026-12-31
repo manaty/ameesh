@@ -38,7 +38,8 @@ Every timer pass, under a non-blocking lock:
    budget (the restart intent and ``was_active`` state are persisted
    atomically in ``restart.json`` before the stop; if a stop cut or a
    process interruption leaves the unit inactive, the current or next pass
-   starts the unit explicitly from that proof), and updates the VM adapter
+   starts the unit explicitly from that proof, before reading the staging
+   attestation and independently of its commit SHA), and updates the VM adapter
    with the existing root helper ``/usr/local/sbin/ameesh-vm-adapter-catchup``;
 6. checks health: the bureau runner unit must be active with its MainPID
    launched from the target ``venv-<sha12>``, and the adapter catch-up
@@ -846,14 +847,11 @@ def rollback_runtime(script, previous_name, *, bureau_base_path, budget=None,
     # The installer runs with RELANCE=0: the explicit restart moves the
     # unit (and its loaded code) back onto the restored link.  If the stop
     # is cut while the unit was active, start it again rather than leaving
-    # the bureau switched off.  Persist the intent (preserving an earlier
-    # was_active proof for this commit) before the stop.
+    # the bureau switched off.  Persist the intent (preserving any earlier
+    # was_active proof, whatever the commit) before the stop.
     was_active = unit_active(budget=budget)
     if sha:
-        previous_marker = read_restart_marker()
-        if (isinstance(previous_marker, dict)
-                and previous_marker.get('sha') == sha
-                and previous_marker.get('was_active') is True):
+        if restart_marker_proof(read_restart_marker()):
             was_active = True
         persist_restart_marker(
             sha, time.time() if now is None else now, 'relancer', was_active)
@@ -1190,18 +1188,48 @@ def read_restart_marker(path=None):
     return marker
 
 
+def restart_marker_proof(marker):
+    """Whether a marker proves the unit was active before a restart stop."""
+    if not isinstance(marker, dict) or marker.get('was_active') is not True:
+        return False
+    return marker.get('schema') in (None, RESTART_SCHEMA)
+
+
 def persist_restart_marker(sha, now, step, was_active, *, base=None):
     """Persist the relaunch intent and active state BEFORE stopping the unit.
 
     A crash or timeout after ``systemctl --user stop`` and before the final
     receipt must still leave proof that the unit was active before the
     relaunch, so the next pass starts it again instead of leaving the bureau
-    stopped.
+    stopped.  A previous ``was_active: true`` proof survives a new pass and
+    a new commit SHA: it must never be overwritten by a pass that finds the
+    unit stopped because of the interrupted relaunch.
     """
+    previous = read_restart_marker(restart_marker_path(base))
+    if restart_marker_proof(previous):
+        was_active = True
     marker = {'schema': RESTART_SCHEMA, 'sha': sha, 'at': now,
               'step': step, 'was_active': was_active}
     write_atomic(marker, restart_marker_path(base), prefix='.restart-')
     return marker
+
+
+def recover_restart_intent(*, base=None, budget=None):
+    """Start the bureau unit from the durable proof, whatever the release.
+
+    The proof is independent of the staging attestation: it is honoured
+    before the release read, the retry filters and any new relaunch, even
+    when the database read fails or another commit is attested.  Returns
+    ``(marker, recovery)``; ``recovery`` is the relaunch record when a start
+    was attempted, else None.
+    """
+    marker = read_restart_marker(restart_marker_path(base))
+    if not restart_marker_proof(marker):
+        return marker, None
+    if unit_active(budget=budget) is not False:
+        return marker, None
+    started = start_runtime(budget=budget)
+    return marker, {'step': 'relancer', 'start': started, 'recovery': True}
 
 
 def clear_restart_marker(*, base=None):
@@ -1239,15 +1267,24 @@ def fast_path(receipt, active, *, bureau_base_path, adapter_base_path):
 
 
 def execute(active, *, now=None, bureau_base_path=None,
-            adapter_base_path=None, previous=None):
+            adapter_base_path=None, previous=None, budget=None,
+            recovery=None, recovery_checked=False):
     """Apply one active release; return (receipt, exit_code)."""
     now = time.time() if now is None else float(now)
     base = Path(BASE)
-    budget = Budget()
+    budget = budget or Budget()
     bureau_base_path = (bureau_base() if bureau_base_path is None
                         else Path(bureau_base_path))
     adapter_base_path = (Path(ADAPTER_BASE) if adapter_base_path is None
                          else Path(adapter_base_path))
+    # Recover a durable restart intent before fetching, deciding or
+    # relaunching anything, independently of the active release and its
+    # commit SHA.  ``run_locked`` may already have done it with the same
+    # pass budget: never start the unit twice in one pass.
+    if recovery_checked:
+        marker = read_restart_marker(restart_marker_path(base))
+    else:
+        marker, recovery = recover_restart_intent(base=base, budget=budget)
     work = Path(tempfile.mkdtemp(prefix='.work-', dir=str(base)))
     os.chmod(work, 0o755)
     try:
@@ -1261,21 +1298,16 @@ def execute(active, *, now=None, bureau_base_path=None,
             active.sha, fetched.version, ad_installed,
             resolve=fetched.resolve, descends=fetched.descends)
 
-        marker = read_restart_marker(restart_marker_path(base))
         marker_current = (isinstance(marker, dict)
                           and marker.get('sha') == active.sha)
-        restart = None
+        carried = None
         if isinstance(previous, dict) and previous.get('schema') == SCHEMA:
-            carried = previous.get('restart')
-            if isinstance(carried, dict) and carried.get('sha') == active.sha:
-                restart = carried
-        if marker_current:
-            restart = marker
-        restart_used = restart is not None
-        previous_failed = (
-            isinstance(previous, dict)
-            and previous.get('schema') == SCHEMA
-            and previous.get('verdict') not in ('ok', 'a-jour'))
+            previous_restart = previous.get('restart')
+            if (isinstance(previous_restart, dict)
+                    and previous_restart.get('sha') == active.sha):
+                carried = previous_restart
+        restart = marker if isinstance(marker, dict) else carried
+        restart_used = marker_current or carried is not None
 
         runtime = {'state': 'non-tente',
                    'venv': current_venv_name(bureau_base_path)}
@@ -1351,14 +1383,14 @@ def execute(active, *, now=None, bureau_base_path=None,
         elif rt_state in ('already', 'conserve'):
             expected = rt_installed['prefix'] if rt_installed else ''
             health = runtime_health(bureau_base_path, expected, budget=budget)
-            relance = None
+            relance = recovery
             if (health.get('state') == 'inactive'
-                    and isinstance(restart, dict)
-                    and restart.get('was_active') is True
-                    and (previous_failed or marker_current)):
-                # A relaunch was attempted for this sha while the unit was
-                # active before: an interrupted stop must not leave the
-                # bureau off across passes.
+                    and restart_marker_proof(restart)
+                    and recovery is None):
+                # A relaunch was attempted while the unit was active before:
+                # an interrupted stop must not leave the bureau off across
+                # passes.  The proof is honoured regardless of the active
+                # commit SHA, but never start twice in the same pass.
                 started = start_runtime(budget=budget)
                 relance = {'step': 'relancer', 'start': started,
                            'recovery': True}
@@ -1687,11 +1719,15 @@ def retry_wait(previous, sha, *, now, force=False):
 
 
 def run_locked(*, force=False):
+    budget = Budget()
+    _marker, recovery = recover_restart_intent(base=BASE, budget=budget)
     try:
         active = read_active_release()
     except (Refused, OSError, ValueError):
         value = {'schema': SCHEMA, 'verdict': 'sante-non-concluante',
                  'at': time.time(), 'detail': 'release active illisible'}
+        if recovery is not None:
+            value['relance'] = recovery
         # A transient read failure never overwrites the last receipt: the
         # retry delay of a previous red health must survive it.
         _emit(value, receipt=False)
@@ -1699,26 +1735,39 @@ def run_locked(*, force=False):
     if active is None:
         value = {'schema': SCHEMA, 'verdict': 'sante-non-concluante',
                  'at': time.time(), 'detail': 'aucune release active attestée'}
+        if recovery is not None:
+            value['relance'] = recovery
         _emit(value, receipt=False)
         return 3
     previous = read_receipt()
     bureau_path = bureau_base()
     if fast_path(previous, active, bureau_base_path=bureau_path,
                  adapter_base_path=ADAPTER_BASE):
-        print(json.dumps({'schema': SCHEMA, 'verdict': 'a-jour',
-                          'sha': active.sha, 'already': True},
-                         ensure_ascii=False, sort_keys=True), flush=True)
+        try:
+            clear_restart_marker(base=BASE)
+        except OSError:
+            pass
+        value = {'schema': SCHEMA, 'verdict': 'a-jour',
+                 'sha': active.sha, 'already': True}
+        if recovery is not None:
+            value['relance'] = recovery
+        print(json.dumps(value, ensure_ascii=False, sort_keys=True),
+              flush=True)
         return 0
     wait = retry_wait(previous, active.sha, now=time.time(), force=force)
     if wait is not None:
-        print(json.dumps({'schema': SCHEMA, 'verdict': 'reporte',
-                          'sha': active.sha, 'detail': wait},
-                         ensure_ascii=False, sort_keys=True), flush=True)
+        value = {'schema': SCHEMA, 'verdict': 'reporte',
+                 'sha': active.sha, 'detail': wait}
+        if recovery is not None:
+            value['relance'] = recovery
+        print(json.dumps(value, ensure_ascii=False, sort_keys=True),
+              flush=True)
         return 0
     try:
         receipt, code = execute(active, bureau_base_path=bureau_path,
                                 adapter_base_path=ADAPTER_BASE,
-                                previous=previous)
+                                previous=previous, budget=budget,
+                                recovery=recovery, recovery_checked=True)
     except Refused as exc:
         receipt = {
             'schema': SCHEMA, 'verdict': 'refus', 'at': time.time(),
@@ -1735,8 +1784,7 @@ def run_locked(*, force=False):
                 receipt['red'] = True
         if 'restart' not in receipt:
             marker = read_restart_marker()
-            if (isinstance(marker, dict)
-                    and marker.get('sha') == active.sha):
+            if isinstance(marker, dict):
                 receipt['restart'] = marker
         code = 1
     _emit(receipt)
