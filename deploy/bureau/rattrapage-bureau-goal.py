@@ -710,8 +710,8 @@ def _runner_probe(argv, *, home=None, budget=None, init=None):
     return run_child(command, cwd='/', timeout=timeout)
 
 
-def unit_active(*, unit=UNIT, home=None, budget=None):
-    """Whether the runner unit is active (True/False), or None if unreadable."""
+def unit_state(*, unit=UNIT, home=None, budget=None):
+    """Raw ActiveState of the runner unit, or None when unreadable."""
     budget = budget or Budget()
     code, out, _err = _runner_probe(
         ['/usr/bin/systemctl', '--user', 'show', '-p', 'ActiveState',
@@ -719,6 +719,12 @@ def unit_active(*, unit=UNIT, home=None, budget=None):
     if code != 0:
         return None
     state = out.decode('utf-8', 'replace').strip()
+    return state or None
+
+
+def unit_active(*, unit=UNIT, home=None, budget=None):
+    """Whether the runner unit is active (True/False), or None if unreadable."""
+    state = unit_state(unit=unit, home=home, budget=budget)
     if state == 'active':
         return True
     if state in ('inactive', 'failed', 'deactivating', 'maintenance'):
@@ -848,7 +854,7 @@ def rollback_runtime(script, previous_name, *, bureau_base_path, budget=None,
     # unit (and its loaded code) back onto the restored link.  If the stop
     # is cut while the unit was active, start it again rather than leaving
     # the bureau switched off.  Persist the intent (preserving any earlier
-    # was_active proof, whatever the commit) before the stop.
+    # pending was_active proof, whatever the commit) before the stop.
     was_active = unit_active(budget=budget)
     if sha:
         if restart_marker_proof(read_restart_marker()):
@@ -861,12 +867,16 @@ def rollback_runtime(script, previous_name, *, bureau_base_path, budget=None,
                             budget=budget, rollback=True)
     relance = {'step': 'relancer', 'code': code}
     if was_active is True and health.get('state') == 'inactive':
-        started = start_runtime(budget=budget, rollback=True)
-        relance['start'] = started
+        _marker, started = start_recovery(
+            budget=budget, rollback=True, now=now)
+        if started is not None:
+            relance['start'] = started
         if started:
             health = runtime_health(bureau_base_path,
                                     previous_name[len('venv-'):],
                                     budget=budget, rollback=True)
+    if health.get('verdict') == 'sain':
+        consume_restart_proof(now=now)
     ok = health.get('verdict') == 'sain'
     return {'ok': ok, 'venv': restored, 'health': health,
             'relance': relance}
@@ -1189,10 +1199,22 @@ def read_restart_marker(path=None):
 
 
 def restart_marker_proof(marker):
-    """Whether a marker proves the unit was active before a restart stop."""
+    """Whether a marker still holds a pending restart-stop proof.
+
+    ``was_active: true`` records that the unit was running before the
+    helper's stop.  The proof authorizes at most one recovery start: once a
+    recovery was attempted (``recovered_at``) or the unit was seen active
+    again (``consumed_at``), a later stop may be voluntary and must never
+    be undone by the helper.
+    """
     if not isinstance(marker, dict) or marker.get('was_active') is not True:
         return False
-    return marker.get('schema') in (None, RESTART_SCHEMA)
+    if marker.get('schema') not in (None, RESTART_SCHEMA):
+        return False
+    if (marker.get('recovered_at') is not None
+            or marker.get('consumed_at') is not None):
+        return False
+    return True
 
 
 def persist_restart_marker(sha, now, step, was_active, *, base=None):
@@ -1201,9 +1223,11 @@ def persist_restart_marker(sha, now, step, was_active, *, base=None):
     A crash or timeout after ``systemctl --user stop`` and before the final
     receipt must still leave proof that the unit was active before the
     relaunch, so the next pass starts it again instead of leaving the bureau
-    stopped.  A previous ``was_active: true`` proof survives a new pass and
-    a new commit SHA: it must never be overwritten by a pass that finds the
-    unit stopped because of the interrupted relaunch.
+    stopped.  A previous pending ``was_active: true`` proof survives a new
+    pass and a new commit SHA: it must never be overwritten by a pass that
+    finds the unit stopped because of the interrupted relaunch.  A proof
+    already attempted or consumed is not carried over: the next stop is a
+    new observation, not a revival of the old one.
     """
     previous = read_restart_marker(restart_marker_path(base))
     if restart_marker_proof(previous):
@@ -1214,21 +1238,87 @@ def persist_restart_marker(sha, now, step, was_active, *, base=None):
     return marker
 
 
-def recover_restart_intent(*, base=None, budget=None):
-    """Start the bureau unit from the durable proof, whatever the release.
+def consume_restart_proof(*, base=None, now=None):
+    """Consume a pending proof once the unit is seen active after relaunch.
+
+    Honoured whatever the adapter verdict: once the runner is healthy again
+    (or a recovery start succeeded), any later stop of the unit no longer
+    belongs to the helper's relaunch and must not be undone.
+    """
+    path = restart_marker_path(base)
+    marker = read_restart_marker(path)
+    if not isinstance(marker, dict):
+        return None
+    if marker.get('consumed_at') is not None:
+        return marker
+    if not restart_marker_proof(marker) and marker.get('recovered_at') is None:
+        return marker
+    updated = dict(marker)
+    updated['consumed_at'] = time.time() if now is None else now
+    write_atomic(updated, path, prefix='.restart-')
+    return updated
+
+
+def consume_restart_proof_for(marker, *, base=None, now=None):
+    """Consume the on-disk proof and keep it in the receipt when it matches."""
+    consumed = consume_restart_proof(base=base, now=now)
+    if isinstance(consumed, dict) and (
+            not isinstance(marker, dict)
+            or consumed.get('sha') == marker.get('sha')):
+        return consumed
+    return marker
+
+
+def start_recovery(*, base=None, budget=None, rollback=False, now=None):
+    """Attempt the one recovery start authorized by a pending proof.
+
+    ``recovered_at`` is persisted before the ``start`` call, so a failed or
+    interrupted recovery is never retried in a loop for the same marker; a
+    successful start also consumes the proof (``consumed_at``).  Returns
+    ``(marker, started)`` with ``started`` None when no attempt was allowed.
+    """
+    path = restart_marker_path(base)
+    marker = read_restart_marker(path)
+    if not restart_marker_proof(marker):
+        return marker, None
+    attempted = dict(marker)
+    attempted['recovered_at'] = time.time() if now is None else now
+    write_atomic(attempted, path, prefix='.restart-')
+    started = bool(start_runtime(budget=budget, rollback=rollback))
+    updated = attempted
+    if started:
+        updated = dict(attempted)
+        updated['consumed_at'] = time.time() if now is None else now
+        write_atomic(updated, path, prefix='.restart-')
+    return updated, started
+
+
+def recover_restart_intent(*, base=None, budget=None, now=None):
+    """Start the bureau unit once from a durable proof, whatever the release.
 
     The proof is independent of the staging attestation: it is honoured
     before the release read, the retry filters and any new relaunch, even
-    when the database read fails or another commit is attested.  Returns
+    when the database read fails or another commit is attested.  Only an
+    ``inactive`` unit is restarted, never ``failed``, ``deactivating`` or
+    ``maintenance`` (a voluntary stop in progress or a broken unit is not
+    the helper's stop); one attempt is allowed per marker.  If the unit is
+    already ``active``, the proof is consumed without any start.  Returns
     ``(marker, recovery)``; ``recovery`` is the relaunch record when a start
     was attempted, else None.
     """
-    marker = read_restart_marker(restart_marker_path(base))
+    path = restart_marker_path(base)
+    marker = read_restart_marker(path)
     if not restart_marker_proof(marker):
         return marker, None
-    if unit_active(budget=budget) is not False:
+    state = unit_state(budget=budget)
+    if state == 'active':
+        consumed = consume_restart_proof(base=base, now=now)
+        return consumed or marker, None
+    if state != 'inactive':
         return marker, None
-    started = start_runtime(budget=budget)
+    marker, started = start_recovery(base=base, budget=budget, now=now)
+    if started is None:
+        return marker, None
     return marker, {'step': 'relancer', 'start': started, 'recovery': True}
 
 
@@ -1284,7 +1374,8 @@ def execute(active, *, now=None, bureau_base_path=None,
     if recovery_checked:
         marker = read_restart_marker(restart_marker_path(base))
     else:
-        marker, recovery = recover_restart_intent(base=base, budget=budget)
+        marker, recovery = recover_restart_intent(
+            base=base, budget=budget, now=now)
     work = Path(tempfile.mkdtemp(prefix='.work-', dir=str(base)))
     os.chmod(work, 0o755)
     try:
@@ -1347,14 +1438,20 @@ def execute(active, *, now=None, bureau_base_path=None,
                 health = runtime_health(bureau_base_path, active.sha[:12],
                                         budget=budget)
                 if active_before is True and health.get('state') == 'inactive':
-                    started = start_runtime(budget=budget)
-                    relance = dict(relance or {}, step='relancer',
-                                   start=started)
+                    recovered_marker, started = start_recovery(
+                        base=base, budget=budget, now=now)
+                    if isinstance(recovered_marker, dict):
+                        restart = recovered_marker
+                    if started is not None:
+                        relance = dict(relance or {}, step='relancer',
+                                       start=started)
                     if started:
                         health = runtime_health(bureau_base_path,
                                                 active.sha[:12],
                                                 budget=budget)
                 if health.get('verdict') == 'sain':
+                    restart = consume_restart_proof_for(
+                        restart, base=base, now=now)
                     runtime = {'state': 'installe',
                                'venv': current_venv_name(bureau_base_path),
                                'previous': previous_venv, 'health': health}
@@ -1391,13 +1488,19 @@ def execute(active, *, now=None, bureau_base_path=None,
                 # an interrupted stop must not leave the bureau off across
                 # passes.  The proof is honoured regardless of the active
                 # commit SHA, but never start twice in the same pass.
-                started = start_runtime(budget=budget)
-                relance = {'step': 'relancer', 'start': started,
-                           'recovery': True}
+                recovered_marker, started = start_recovery(
+                    base=base, budget=budget, now=now)
+                if isinstance(recovered_marker, dict):
+                    restart = recovered_marker
+                if started is not None:
+                    relance = {'step': 'relancer', 'start': started,
+                               'recovery': True}
                 if started:
                     health = runtime_health(bureau_base_path, expected,
                                             budget=budget)
             if health.get('verdict') == 'sain':
+                restart = consume_restart_proof_for(
+                    restart, base=base, now=now)
                 runtime = {'state': 'deja' if rt_state == 'already'
                            else 'conserve',
                            'venv': current_venv_name(bureau_base_path),
@@ -1423,12 +1526,18 @@ def execute(active, *, now=None, bureau_base_path=None,
                                              budget=budget)
                     if (active_before is True
                             and health2.get('state') == 'inactive'):
-                        started = start_runtime(budget=budget)
-                        relance['start'] = started
+                        recovered_marker, started = start_recovery(
+                            base=base, budget=budget, now=now)
+                        if isinstance(recovered_marker, dict):
+                            restart = recovered_marker
+                        if started is not None:
+                            relance['start'] = started
                         if started:
                             health2 = runtime_health(
                                 bureau_base_path, expected, budget=budget)
                     if health2.get('verdict') == 'sain':
+                        restart = consume_restart_proof_for(
+                            restart, base=base, now=now)
                         runtime = {
                             'state': 'relance',
                             'venv': current_venv_name(bureau_base_path),
