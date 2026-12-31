@@ -192,15 +192,19 @@ def _beyond(report: cr.Report, pair: cr.Pair,
     Staging et poste comptent les releases actives consécutives manquées :
     la borne est le nombre toléré, un lot s'ouvre **au-delà**. Un geste root
     se juge sur l'âge depuis l'activation : au-delà de ``root_age_seconds``.
-    Un hôte reportable de §14 ne dépasse rien pour un lot.
+    Les deux composants rattrapés automatiquement (#11573) suivent la borne
+    du rattrapage quel que soit leur placement (``runtime-controleur`` en
+    staging, ``vm-adapter`` en root), et ouvrent immédiatement sur un reçu
+    ``sante-ko`` de la release active. Un hôte reportable de §14 ne dépasse
+    rien pour un lot.
     """
     if pair.placement == "poste" and pair.online is not True:
         return False, "poste éteint ou non attesté en ligne"
     if not _liable(pair):
         return False, "hôte reportable §14, aucun lot de pose"
     proof = (report.automatic_catchup or {}).get(pair.host) or {}
-    if (pair.placement == "staging" and pair.component in
-            ("runtime-controleur", "vm-adapter") and proof.get("active") is True):
+    if (pair.component in ("runtime-controleur", "vm-adapter")
+            and proof.get("active") is True):
         receipt = proof.get("receipt") or {}
         if (report.release and receipt.get("sha") == report.release.sha
                 and receipt.get("verdict") == "sante-ko"):
