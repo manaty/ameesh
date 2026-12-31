@@ -8721,42 +8721,75 @@ def _run_pass(cfg, db, policy: Policy, *, host: str, actor: str, dry_run: bool =
                         "detail": "housekeeping summary",
                         "data": dict(report_measure, orphans=len(orphans),
                                      orphan_bytes=sum(o["bytes"] for o in orphans))})
-        storage.of(db).housekeeping.log(host, entries, actor=actor)
         # #11618 : un `tmp_unowned` de plus de 7 jours ouvre son lot
         # déterministe (agent vivant de l'hôte), et la ligne `gone` le clôt.
-        # Jamais fatal au passage ; le notificateur rattrape aussi.
-        gone = [entry.get("path") for entry in entries
-                if entry.get("kind") == "tmp" and entry.get("action") == "gone"
-                and entry.get("path")]
-        if unowned or gone:
+        # La clôture est tentée AVANT d'écrire `gone` : sur `retry`, la ligne
+        # `gone` est retenue, le constat `unowned` reste le dernier du chemin
+        # et la passe suivante reproduit `gone` pour retenter. Jamais fatal
+        # au passage ; le notificateur rattrape aussi avec son intention
+        # durable (#11618 relecture).
+        gone_entries = [entry for entry in entries
+                        if entry.get("kind") == "tmp"
+                        and entry.get("action") == "gone"
+                        and entry.get("path")]
+        if unowned or gone_entries:
             try:
                 from . import tmp_unowned_lots
-                due = [row for row in unowned
-                       if row.get("first_seen") is not None
-                       and now - float(row["first_seen"])
-                       >= tmp_unowned_lots.THRESHOLD_S]
-                closed = tmp_unowned_lots._closed_hosts(db) if due or gone else set()
-                for row in due:
-                    alert = {"type": "tmp_unowned", "agent": row.get("agent"),
-                             "host": host, "path": row["path"],
-                             "since": row.get("first_seen"),
-                             "command": row.get("command")}
+            except Exception:  # noqa: BLE001 — import en échec : retenir gone
+                tmp_unowned_lots = None
+            if tmp_unowned_lots is None:
+                for entry in gone_entries:
                     try:
-                        tmp_unowned_lots.ensure_lot(
-                            db, alert, listing=agent_rows,
-                            closed_hosts=closed, cfg=cfg, now=now)
-                    except Exception as exc:  # noqa: BLE001 — ménage d'abord
-                        skipped.append("tmp_unowned lot not created for %s: %s"
-                                       % (row["path"], type(exc).__name__))
-                for path in gone:
+                        entries.remove(entry)
+                    except ValueError:
+                        pass
+                    skipped.append(
+                        "tmp_unowned lot not closed for %s (module unavailable); "
+                        "gone line held for the next pass" % entry.get("path"))
+            else:
+                try:
+                    due = [row for row in unowned
+                           if row.get("first_seen") is not None
+                           and now - float(row["first_seen"])
+                           >= tmp_unowned_lots.THRESHOLD_S]
+                    closed = tmp_unowned_lots._closed_hosts(db) if due else set()
+                    for row in due:
+                        alert = {"type": "tmp_unowned",
+                                 "agent": row.get("agent"),
+                                 "host": host, "path": row["path"],
+                                 "since": row.get("first_seen"),
+                                 "command": row.get("command")}
+                        try:
+                            tmp_unowned_lots.ensure_lot(
+                                db, alert, listing=agent_rows,
+                                closed_hosts=closed, cfg=cfg, now=now)
+                        except Exception as exc:  # noqa: BLE001 — ménage d'abord
+                            skipped.append("tmp_unowned lot not created for %s: %s"
+                                           % (row["path"], type(exc).__name__))
+                except Exception:  # noqa: BLE001 — lecture en échec
+                    pass
+                for entry in gone_entries:
+                    path = entry.get("path")
                     try:
-                        tmp_unowned_lots.resolve_for_source(
+                        status = tmp_unowned_lots.resolve_for_source(
                             db, host, path, log=None)
                     except Exception as exc:  # noqa: BLE001
-                        skipped.append("tmp_unowned lot not closed for %s: %s"
-                                       % (path, type(exc).__name__))
-            except Exception:  # noqa: BLE001 — import/lecture en échec
-                pass
+                        status = "retry"
+                        reason = type(exc).__name__
+                    else:
+                        reason = "retry"
+                    if status == "retry":
+                        # La clôture reste due : ne pas écrire `gone` (qui
+                        # deviendrait la dernière ligne du chemin et ne serait
+                        # plus reproduit), la passe suivante le refera.
+                        try:
+                            entries.remove(entry)
+                        except ValueError:
+                            pass
+                        skipped.append(
+                            "tmp_unowned lot not closed for %s (%s); gone line "
+                            "held for the next pass" % (path, reason))
+        storage.of(db).housekeeping.log(host, entries, actor=actor)
     return {"host": host, "dry_run": dry_run, "entries": entries, "plan": plan,
             "skipped": skipped, "orphans": orphans, "unowned": unowned,
             "measure": report_measure,

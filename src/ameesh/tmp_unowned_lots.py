@@ -275,11 +275,14 @@ def _is_open(row: dict) -> bool:
     return str(row.get("state") or "") not in tuple(work.COMPLETED)
 
 
-def _find_existing(db, source: str, ref: str | None = None) -> dict | None:
+def _find_existing(db, source: str, ref: str | None = None, *,
+                   strict: bool = False) -> dict | None:
     ref = ref if ref is not None else source
     try:
         row = storage.of(db).work.by_unique_ref(ref)
     except Exception:  # noqa: BLE001 — lecture de repli
+        if strict:
+            raise
         row = None
     if row is not None:
         return row
@@ -288,6 +291,8 @@ def _find_existing(db, source: str, ref: str | None = None) -> dict | None:
     try:
         rows = list(storage.of(db).work.by_source(source))
     except Exception:  # noqa: BLE001
+        if strict:
+            raise
         rows = []
     if not rows:
         return None
@@ -384,7 +389,16 @@ def resolve_lot(db, alert: dict | None = None, *, host: str | None = None,
         source = source_for(alert)
         if not source:
             return "terminal"
-        existing = _find_existing(db, source)
+        # #11618 (relecture) : sans `lot` lié, la recherche par source fait
+        # partie de la clôture durable ; une lecture en échec doit être
+        # retentée, jamais confondue avec « pas de lot » (`terminal`).
+        try:
+            existing = _find_existing(db, source, strict=True)
+        except Exception as exc:  # noqa: BLE001 — lecture en échec, à retenter
+            if log is not None:
+                log("[tmp_unowned] lot for %s unreadable: %s"
+                    % (source, type(exc).__name__))
+            return "retry"
         if existing is None:
             return "terminal"
         lot_id = int(existing["id"])
