@@ -118,3 +118,8 @@ jobs:
             echo "- image : $image ($taille octets)"
             echo "- template du pourvoyeur, data-files et entrée ameesh : présents"
           } >> "$GITHUB_STEP_SUMMARY"
+      - &entretien_checkout
+        name: entretien du checkout git (#11543)
+        if: always() && runner.environment == 'self-hosted'
+        continue-on-error: true
+        run: python3 scripts/ci-disque.py entretien-checkout

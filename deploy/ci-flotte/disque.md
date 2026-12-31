@@ -52,6 +52,44 @@ Le service a sa propre borne de 15 minutes. Le ménage docker garde les
 politiques existantes de #5325 ; les images étiquetées sans conteneur ne
 sont pas élaguées par cette passe (le workflow quotidien s'en charge).
 
+## Entretien des checkouts git des jobs (#11543)
+
+Mesure du 30/12/2026 : le `.git` persistant de chaque checkout de runner
+(`/home/runner/rN/_work/ameesh/ameesh/.git`) pèse 2,3 à 7,3 GiB, soit 27 à
+30 GiB par hôte. `actions/checkout` laisse `gc.auto=0` et empile les refs de
+PR (`refs/remotes/pull/<N>/merge`), les packs, les objets lâches et les
+`tmp_pack_*` d'un fetch interrompu ; la rétention historique n'effleurait
+jamais les objets git, d'où +1 GiB/jour/hôte malgré les passes.
+
+Les jobs self-hosted dont le plafond est d'au moins 15 min (psycopg,
+psycopg-apres, psql, fs-class, ménage disque quotidien, images) appellent en
+dernière étape, non bloquante (`if: always()`, `continue-on-error: true`),
+`python3 scripts/ci-disque.py entretien-checkout`. Les jobs courts (5 à
+10 min) ne le font pas : un premier gc peut durer deux minutes et ne doit
+pas les faire dépasser leur plafond ; les jobs longs du même runner
+nettoient les refs et objets qu'ils laissent. Le script n'agit que sur
+`GITHUB_WORKSPACE`, vérifié comme checkout réel d'une racine de runner
+(`.runner`, aucun lien, propriétaire courant, `.git` réel) : il retire les
+refs `refs/remotes/pull` et `refs/pull` par `git update-ref --stdin` avec
+l'ancien oid, les `tmp_*` sous `.git/objects`, puis lance `git reflog expire
+--expire=now --all` et `git gc --prune=now` (150 s maximum, groupe de
+processus tué au délai). Le gc est espacé de 6 h par checkout (fichier
+`.git/ameesh-entretien`, qui persiste aussi `differe` : un gc dû après
+suppression de refs reste dû au passage suivant même sans nouvelle ref morte),
+ou anticipé au-delà de 20 packs ou 10 000 objets lâches. Branches locales,
+tags, HEAD et arbre de travail restent intacts ;
+un verrou git présent fait sauter la passe. La minuterie ne touche jamais
+aux checkouts : un `git gc` concurrent d'un fetch pourrait casser un job, et
+un job est le seul propriétaire de son checkout pendant son étape.
+`rapport --complet` publie aussi la taille de chaque `.git` (`git rN/...`).
+Les anciennes copies `bin.<v>`/`externals.<v>` des auto-updates restent
+conservées par la règle #5635 ; ce lot ne change pas cette règle.
+
+La copie installée de `ci-disque.py` sur ci-1, ci-2 et ci-3 le 30/12 précède
+#10789 (le snapshot ne porte pas encore le champ `menage`) : le bureau la
+réinstalle après intégration depuis un checkout à jour, sur chaque VM :
+`sudo bash deploy/ci-flotte/install-disque.sh --install`, puis `--check`.
+
 ## Caches `_work/_update` des auto-updates (#5635)
 
 Le mécanisme officiel du runner (source `actions/runner`,
