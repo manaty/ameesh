@@ -35,9 +35,11 @@ Every timer pass, under a non-blocking lock:
    extracted from the verified target commit as the bureau account (never as
    root) with ``RELANCE=0``, then performs the stop/start itself with a
    bound above the runner's ``TimeoutStopSec`` (35 min) and inside the pass
-   budget (if a stop cut leaves the unit inactive after a relaunch attempt,
-   it starts the unit explicitly), and updates the VM adapter with the
-   existing root helper ``/usr/local/sbin/ameesh-vm-adapter-catchup``;
+   budget (the restart intent and ``was_active`` state are persisted
+   atomically in ``restart.json`` before the stop; if a stop cut or a
+   process interruption leaves the unit inactive, the current or next pass
+   starts the unit explicitly from that proof), and updates the VM adapter
+   with the existing root helper ``/usr/local/sbin/ameesh-vm-adapter-catchup``;
 6. checks health: the bureau runner unit must be active with its MainPID
    launched from the target ``venv-<sha12>``, and the adapter catch-up
    receipt must not be red.  On red health the component is rolled back to
@@ -825,7 +827,8 @@ def runtime_health(bureau_base_path, expect_prefix, *, unit=UNIT,
     return {'verdict': 'sain', 'venv': info['venv'], 'pid': pid}
 
 
-def rollback_runtime(script, previous_name, *, bureau_base_path, budget=None):
+def rollback_runtime(script, previous_name, *, bureau_base_path, budget=None,
+                     sha='', now=None):
     """Restore the runtime's previous venv and restart it, then re-check."""
     budget = budget or Budget()
     if not previous_name:
@@ -843,8 +846,17 @@ def rollback_runtime(script, previous_name, *, bureau_base_path, budget=None):
     # The installer runs with RELANCE=0: the explicit restart moves the
     # unit (and its loaded code) back onto the restored link.  If the stop
     # is cut while the unit was active, start it again rather than leaving
-    # the bureau switched off.
+    # the bureau switched off.  Persist the intent (preserving an earlier
+    # was_active proof for this commit) before the stop.
     was_active = unit_active(budget=budget)
+    if sha:
+        previous_marker = read_restart_marker()
+        if (isinstance(previous_marker, dict)
+                and previous_marker.get('sha') == sha
+                and previous_marker.get('was_active') is True):
+            was_active = True
+        persist_restart_marker(
+            sha, time.time() if now is None else now, 'relancer', was_active)
     code = run_installer(script, 'relancer', budget=budget, rollback=True)
     health = runtime_health(bureau_base_path,
                             previous_name[len('venv-'):],
@@ -1102,8 +1114,12 @@ def rollback_adapter(previous_name, snapshot, *, base=None, work_dir=None):
 # Receipts, lock, orchestration
 # ---------------------------------------------------------------------------
 
-def read_receipt(path=None):
-    path = Path(RECEIPT if path is None else path)
+RESTART_SCHEMA = 'ameesh-bureau-goal-catchup-restart/1'
+RESTART_FILE = 'restart.json'
+
+
+def _read_json(path):
+    path = Path(path)
     try:
         info = path.lstat()
         if (not stat.S_ISREG(info.st_mode) or info.st_size > MAX_JSON):
@@ -1115,11 +1131,16 @@ def read_receipt(path=None):
     return data if isinstance(data, dict) else None
 
 
-def write_receipt(value, path=None):
-    path = Path(RECEIPT if path is None else path)
+def read_receipt(path=None):
+    return _read_json(RECEIPT if path is None else path)
+
+
+def write_atomic(value, path, *, prefix='.json-'):
+    """Write one JSON value atomically and durably (temp + fsync + rename)."""
+    path = Path(path)
     path.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     data = (json.dumps(value, ensure_ascii=False, sort_keys=True) + '\n').encode()
-    fd, temporary = tempfile.mkstemp(prefix='.receipt-', dir=str(path.parent))
+    fd, temporary = tempfile.mkstemp(prefix=prefix, dir=str(path.parent))
     try:
         with os.fdopen(fd, 'wb') as stream:
             stream.write(data)
@@ -1133,6 +1154,61 @@ def write_receipt(value, path=None):
         except OSError:
             pass
         raise
+    # Best effort: make the rename itself durable after a crash.
+    try:
+        directory = os.open(str(path.parent), os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return
+    try:
+        os.fsync(directory)
+    except OSError:
+        pass
+    finally:
+        os.close(directory)
+
+
+def write_receipt(value, path=None):
+    write_atomic(value, RECEIPT if path is None else path, prefix='.receipt-')
+
+
+def restart_marker_path(base=None):
+    return Path(BASE if base is None else base) / RESTART_FILE
+
+
+def read_restart_marker(path=None):
+    """Read the persisted restart intent, or None when absent/incoherent."""
+    marker = _read_json(restart_marker_path() if path is None else path)
+    if not isinstance(marker, dict):
+        return None
+    if marker.get('schema') != RESTART_SCHEMA:
+        return None
+    if not isinstance(marker.get('sha'), str) or not SHA.fullmatch(marker['sha']):
+        return None
+    was_active = marker.get('was_active')
+    if not (was_active is True or was_active is False or was_active is None):
+        return None
+    return marker
+
+
+def persist_restart_marker(sha, now, step, was_active, *, base=None):
+    """Persist the relaunch intent and active state BEFORE stopping the unit.
+
+    A crash or timeout after ``systemctl --user stop`` and before the final
+    receipt must still leave proof that the unit was active before the
+    relaunch, so the next pass starts it again instead of leaving the bureau
+    stopped.
+    """
+    marker = {'schema': RESTART_SCHEMA, 'sha': sha, 'at': now,
+              'step': step, 'was_active': was_active}
+    write_atomic(marker, restart_marker_path(base), prefix='.restart-')
+    return marker
+
+
+def clear_restart_marker(*, base=None):
+    try:
+        restart_marker_path(base).unlink()
+    except FileNotFoundError:
+        pass
 
 
 def fast_path(receipt, active, *, bureau_base_path, adapter_base_path):
@@ -1185,11 +1261,16 @@ def execute(active, *, now=None, bureau_base_path=None,
             active.sha, fetched.version, ad_installed,
             resolve=fetched.resolve, descends=fetched.descends)
 
+        marker = read_restart_marker(restart_marker_path(base))
+        marker_current = (isinstance(marker, dict)
+                          and marker.get('sha') == active.sha)
         restart = None
         if isinstance(previous, dict) and previous.get('schema') == SCHEMA:
             carried = previous.get('restart')
             if isinstance(carried, dict) and carried.get('sha') == active.sha:
                 restart = carried
+        if marker_current:
+            restart = marker
         restart_used = restart is not None
         previous_failed = (
             isinstance(previous, dict)
@@ -1208,14 +1289,13 @@ def execute(active, *, now=None, bureau_base_path=None,
             # restart itself with a bound above TimeoutStopSec and keeps a
             # recovery start if the stop cut leaves the unit inactive.
             active_before = unit_active(budget=budget)
-            restart = {'sha': active.sha, 'at': now, 'step': 'installer',
-                       'was_active': active_before}
             code = run_installer(script, 'installer', active.sha,
                                  budget=budget)
             if code != 0:
                 rolled = rollback_runtime(script, previous_venv,
                                           bureau_base_path=bureau_base_path,
-                                          budget=budget)
+                                          budget=budget, sha=active.sha,
+                                          now=now)
                 runtime = {'state': 'retour' if rolled.get('ok') else 'echec',
                            'venv': current_venv_name(bureau_base_path),
                            'previous': previous_venv,
@@ -1225,12 +1305,13 @@ def execute(active, *, now=None, bureau_base_path=None,
             else:
                 relance = None
                 if active_before is not False:
+                    # Persist the intent atomically before the stop: an
+                    # interruption after stop leaves this proof on disk.
+                    restart = persist_restart_marker(
+                        active.sha, now, 'relancer', active_before, base=base)
                     relance_code = run_installer(script, 'relancer',
                                                  budget=budget)
                     relance = {'step': 'relancer', 'code': relance_code}
-                    restart = {'sha': active.sha, 'at': now,
-                               'step': 'relancer',
-                               'was_active': active_before}
                 health = runtime_health(bureau_base_path, active.sha[:12],
                                         budget=budget)
                 if active_before is True and health.get('state') == 'inactive':
@@ -1250,7 +1331,8 @@ def execute(active, *, now=None, bureau_base_path=None,
                 elif health.get('verdict') == 'rouge':
                     rolled = rollback_runtime(
                         script, previous_venv,
-                        bureau_base_path=bureau_base_path, budget=budget)
+                        bureau_base_path=bureau_base_path, budget=budget,
+                        sha=active.sha, now=now)
                     runtime = {
                         'state': 'retour' if rolled.get('ok') else 'echec',
                         'venv': current_venv_name(bureau_base_path),
@@ -1271,9 +1353,9 @@ def execute(active, *, now=None, bureau_base_path=None,
             health = runtime_health(bureau_base_path, expected, budget=budget)
             relance = None
             if (health.get('state') == 'inactive'
-                    and previous_failed
                     and isinstance(restart, dict)
-                    and restart.get('was_active') is True):
+                    and restart.get('was_active') is True
+                    and (previous_failed or marker_current)):
                 # A relaunch was attempted for this sha while the unit was
                 # active before: an interrupted stop must not leave the
                 # bureau off across passes.
@@ -1301,9 +1383,8 @@ def execute(active, *, now=None, bureau_base_path=None,
                     rt_red = True
                 else:
                     active_before = unit_active(budget=budget)
-                    restart = {'sha': active.sha, 'at': now,
-                               'step': 'relancer',
-                               'was_active': active_before}
+                    restart = persist_restart_marker(
+                        active.sha, now, 'relancer', active_before, base=base)
                     code = run_installer(script, 'relancer', budget=budget)
                     relance = {'step': 'relancer', 'code': code}
                     health2 = runtime_health(bureau_base_path, expected,
@@ -1528,6 +1609,11 @@ def execute(active, *, now=None, bureau_base_path=None,
             receipt['restart'] = restart
         if verdict == 'sante-ko':
             receipt['red'] = True
+        if verdict == 'ok':
+            try:
+                clear_restart_marker(base=base)
+            except OSError:
+                pass
         return receipt, code
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -1647,6 +1733,11 @@ def run_locked(*, force=False):
             if previous.get('verdict') == 'sante-ko' or previous.get(
                     'red') is True:
                 receipt['red'] = True
+        if 'restart' not in receipt:
+            marker = read_restart_marker()
+            if (isinstance(marker, dict)
+                    and marker.get('sha') == active.sha):
+                receipt['restart'] = marker
         code = 1
     _emit(receipt)
     return code

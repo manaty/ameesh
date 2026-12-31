@@ -233,11 +233,15 @@ rattrapage manuel :
   contrôle que l'unité `ameesh-runner-agent@bureau.service` est active et que
   son MainPID porte le `venv-<sha12>` cible ; une unité `inactive` (MainPID 0,
   non démarrée) est un constat **non concluant** : le lien `venv` sur la cible
-  est conservé, sans retour arrière. Si une relance a été tentée pour ce
-  commit alors que l'unité était active avant et que le stop coupé la laisse
-  `inactive`, le helper la redémarre explicitement (`systemctl --user start`,
-  sous `bureau`), au passage courant et au suivant tant que le reçu
-  l'atteste ;
+  est conservé, sans retour arrière. Avant chaque stop (`relancer`), le helper
+  persiste atomiquement dans `/opt/ameesh-bureau-goal-catchup/restart.json`
+  l'intention et l'état actif (`sha`, `was_active`, étape, date) : la preuve
+  survit à une erreur ou à une interruption du processus après le stop, avant
+  le reçu final, et n'est effacée qu'une fois un passage conclu `ok`. Si une
+  relance a été tentée pour ce commit alors que l'unité était active avant et
+  que le stop coupé la laisse `inactive`, le helper la redémarre explicitement
+  (`systemctl --user start`, sous `bureau`), au passage courant et au suivant,
+  même sans reçu précédent, tant que cette preuve ou le reçu l'atteste ;
 - elle lance le helper root existant
   `/usr/local/sbin/ameesh-vm-adapter-catchup` (forme `vX.Y.Z <sha>` quand
   l'attestation porte l'étiquette, sinon `--staging <sha>`) ;
@@ -259,6 +263,7 @@ rattrapage manuel :
   `TimeoutStartSec=160min`, au-dessus de ces 155 min, pour ne jamais
   interrompre un retour arrière ;
 - elle écrit son reçu borné dans `/opt/ameesh-bureau-goal-catchup/catchup.json`
+  (et sa preuve de relance en cours dans `restart.json` avant chaque stop)
   (verdict `ok`, `sante-ko`, `sante-non-concluante` ou `refus`, détail des
   deux composants ; une interruption de l'adaptateur donne
   `sante-non-concluante` avec l'état `interrompu` et la restauration). Un même
@@ -266,7 +271,8 @@ rattrapage manuel :
   commit en santé rouge (retour arrière ou relance en échec) n'est retenté
   qu'après 6 h ou sur un nouveau commit attesté, et l'unité du bureau n'est
   jamais relancée plus d'une fois pour un même commit. Un échec transitoire de
-  lecture de la base n'écrase pas le reçu (le report en cours est conservé).
+  lecture de la base n'écrase pas le reçu (le report en cours est conservé),
+  et la preuve `restart.json` n'est effacée qu'après un passage conclu `ok`.
 
 Le lot `#10438` (`empreinte:ameesh:deploiement:…`) ne s'ouvre plus que si
 l'automatisme échoue au-delà de sa borne : la minuterie passe chaque minute

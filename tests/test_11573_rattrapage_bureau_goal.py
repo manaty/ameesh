@@ -611,6 +611,9 @@ class CatchupFlowTest(unittest.TestCase):
                          ("sante-non-concluante", 3))
         self.assertFalse(running[0])
         self.assertEqual(first["restart"]["was_active"], True)
+        marker_path = self.state / h.RESTART_FILE
+        self.assertTrue(marker_path.exists())
+        self.assertEqual(json.loads(marker_path.read_text())["was_active"], True)
 
         def start_ok(**kwargs):
             starts.append(True)
@@ -624,6 +627,154 @@ class CatchupFlowTest(unittest.TestCase):
         self.assertTrue(running[0])
         self.assertEqual(starts, [False, True])
         self.assertEqual(second["runtime"]["state"], "deja")
+        self.assertFalse(marker_path.exists())
+
+    def test_interrupted_process_after_stop_persists_marker_and_next_pass_recovers(self):
+        """Témoin #60678 : tuer le processus après le stop, sans reçu final."""
+        running = [True]
+        starts = []
+        seen = []
+
+        def health(base, expect, **kwargs):
+            info = h.installed_venv(base)
+            if base == self.bureau and info and info["prefix"].startswith(expect):
+                if not running[0]:
+                    return {"verdict": "non-concluant", "state": "inactive",
+                            "venv": info["venv"], "reason": "unité inactive"}
+                return {"verdict": "sain", "venv": info["venv"]}
+            return self.fake_health(base, expect, **kwargs)
+
+        class Killed(SystemExit):
+            pass
+
+        def installer(script, step, arg=None, home=None, budget=None,
+                      rollback=False):
+            if (step == "relancer"
+                    and (self.bureau / "venv").resolve().name == "venv-" + B12):
+                marker_path = self.state / h.RESTART_FILE
+                seen.append((marker_path.exists(),
+                             json.loads(marker_path.read_text())
+                             if marker_path.exists() else None))
+                running[0] = False
+                raise Killed(137)
+            return self.fake_installer(script, step, arg=arg, home=home,
+                                       budget=budget, rollback=rollback)
+
+        with self.assertRaises(Killed):
+            self.run_execute(self.fake_adapter("ok"), health=health,
+                             installer=installer, unit_active=True)
+
+        marker_path = self.state / h.RESTART_FILE
+        # L'intention et l'état actif sont déjà sur disque AVANT le stop,
+        # et le processus tué ne peut pas les effacer.
+        self.assertEqual(seen, [(True, {
+            "schema": h.RESTART_SCHEMA, "sha": B, "at": NOW,
+            "step": "relancer", "was_active": True})])
+        self.assertTrue(marker_path.exists())
+        saved = json.loads(marker_path.read_text())
+        self.assertEqual(saved["sha"], B)
+        self.assertEqual(saved["was_active"], True)
+        self.assertFalse(running[0])
+        self.assertEqual((self.bureau / "venv").resolve().name, "venv-" + B12)
+        self.assertFalse((self.state / "catchup.json").exists())
+
+        def start(**kwargs):
+            starts.append(kwargs)
+            running[0] = True
+            return True
+
+        # Passage suivant sans aucun reçu précédent : la preuve persistée
+        # suffit à redémarrer le bureau.
+        receipt, code = self.run_execute(
+            self.fake_adapter("ok"), health=health,
+            start_runtime=start, unit_active=False)
+        self.assertEqual((receipt["verdict"], code), ("ok", 0))
+        self.assertTrue(running[0])
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(receipt["runtime"]["state"], "deja")
+        self.assertTrue(receipt["runtime"]["relance"]["recovery"])
+        self.assertEqual(receipt["restart"]["was_active"], True)
+        self.assertFalse(marker_path.exists())
+
+    def test_restart_marker_survives_an_error_and_next_pass_recovers(self):
+        running = [True]
+        starts = []
+
+        def health(base, expect, **kwargs):
+            info = h.installed_venv(base)
+            if base == self.bureau and info and info["prefix"].startswith(expect):
+                if not running[0]:
+                    return {"verdict": "non-concluant", "state": "inactive",
+                            "venv": info["venv"], "reason": "unité inactive"}
+                return {"verdict": "sain", "venv": info["venv"]}
+            return self.fake_health(base, expect, **kwargs)
+
+        def installer(script, step, arg=None, home=None, budget=None,
+                      rollback=False):
+            if (step == "relancer"
+                    and (self.bureau / "venv").resolve().name == "venv-" + B12):
+                running[0] = False
+                return 124
+            return self.fake_installer(script, step, arg=arg, home=home,
+                                       budget=budget, rollback=rollback)
+
+        def start_fail(**kwargs):
+            return False
+
+        def adapter_refused(tag, sha, *, budget=None):
+            raise h.Refused("rapport adaptateur illisible")
+
+        with self.assertRaises(h.Refused):
+            self.run_execute(adapter_refused, health=health,
+                             installer=installer, start_runtime=start_fail,
+                             unit_active=True)
+        marker_path = self.state / h.RESTART_FILE
+        self.assertTrue(marker_path.exists())
+        self.assertEqual(json.loads(marker_path.read_text())["was_active"], True)
+        self.assertFalse(running[0])
+
+        def start_ok(**kwargs):
+            starts.append(True)
+            running[0] = True
+            return True
+
+        receipt, code = self.run_execute(
+            self.fake_adapter("ok"), health=health, previous=None,
+            start_runtime=start_ok, unit_active=False)
+        self.assertEqual((receipt["verdict"], code), ("ok", 0))
+        self.assertTrue(running[0])
+        self.assertEqual(starts, [True])
+        self.assertEqual(receipt["runtime"]["state"], "deja")
+        self.assertTrue(receipt["runtime"]["relance"]["recovery"])
+        self.assertFalse(marker_path.exists())
+
+    def test_restart_marker_precedes_all_relancers_and_survives_red(self):
+        self.runtime_red = True
+        seen = []
+
+        def installer(script, step, arg=None, home=None, budget=None,
+                      rollback=False):
+            if step == "relancer":
+                path = self.state / h.RESTART_FILE
+                seen.append((path.exists(),
+                             json.loads(path.read_text())
+                             if path.exists() else None))
+            return self.fake_installer(script, step, arg=arg, home=home,
+                                       budget=budget, rollback=rollback)
+
+        receipt, code = self.run_execute(
+            self.fake_adapter("ok"), installer=installer, unit_active=True)
+        self.assertEqual((receipt["verdict"], code), ("sante-ko", 1))
+        self.assertEqual([item[0] for item in seen], [True, True])
+        for _exists, marker in seen:
+            self.assertEqual(marker["schema"], h.RESTART_SCHEMA)
+            self.assertEqual(marker["sha"], B)
+            self.assertEqual(marker["was_active"], True)
+        marker_path = self.state / h.RESTART_FILE
+        self.assertTrue(marker_path.exists())
+        saved = json.loads(marker_path.read_text())
+        self.assertEqual(saved["was_active"], True)
+        self.assertEqual(saved["sha"], B)
 
     def test_interrupted_adapter_after_switch_restores_then_next_pass_installs(self):
         def interrupted(tag, sha, *, budget=None):
