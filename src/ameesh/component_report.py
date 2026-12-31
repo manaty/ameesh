@@ -234,6 +234,7 @@ class Report:
     #: relire le canon. Hors du schéma JSON : c'est la provenance de la lecture.
     hosts: tuple[HostEntry, ...] = ()
     action_warnings: tuple[dict, ...] = ()
+    automatic_catchup: dict | None = None
 
     def counts(self, *, required_only: bool = True) -> dict:
         out = {state: 0 for state in dc.STATES}
@@ -1381,7 +1382,20 @@ def report_from_db(db, cfg, *, now: float | None = None, registry=None,
     report = collect(registry, read_release, read_observations, history,
                      hosts=hosts, now=now, local=here, shared=shared,
                      carriers=carriers)
-    return replace(report, action_warnings=tuple(
+    ticks = events.recent_type(vm_adapter.WORKER_TICK_EVENT, 60,
+                               ADAPTER_TICKS, object="vm-adapter:worker")
+    proof = {}
+    newest = {}
+    for tick in ticks:
+        host = (tick.get("data") or {}).get("host")
+        if host and int(tick.get("id") or 0) > int((newest.get(host) or {}).get("id") or 0):
+            newest[host] = tick
+    for host, tick in newest.items():
+        if 0 <= now - float(tick.get("ts") or 0) <= staging_watch.EXECUTOR_TICK_MAX_S:
+            value = (tick.get("data") or {}).get("automatic_catchup")
+            if isinstance(value, dict):
+                proof[host] = value
+    return replace(report, automatic_catchup=proof, action_warnings=tuple(
         dict(w, host=name) for name, items in sorted(warnings_by_host.items()) for w in items))
 
 
