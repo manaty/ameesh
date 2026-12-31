@@ -90,7 +90,8 @@ CARTE_ARTIFACT = "carte"
 #: Depuis #3343, `carte.yml` tourne aussi sur `pull_request` ; le filtre de
 #: branche du run écarté, un artefact de PR fournirait une carte dont la tête
 #: n'est pas ancêtre de la cible, que `scripts/test-plan.py` refuserait
-#: ensuite (`card-stale`) jusqu'au prochain run carte de `main`.
+#: ensuite (`selection-unsafe`, ou `card-stale` si la carte est aussi périmée)
+#: jusqu'au prochain run carte de `main`.
 CARTE_BRANCH = "main"
 #: #10255 : artefacts `carte` lus par l'API, du plus récent au plus ancien. Le
 #: run planifié sauté par sa fenêtre finit vert **sans artefact** (#6157) ;
