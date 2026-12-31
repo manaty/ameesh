@@ -2620,6 +2620,24 @@ def run(cfg, db, *, now: float | None = None, state: dict | None = None,
             verdict = roadmap_state(notes, project)
             if verdict != EXHAUSTED_STATE:
                 _stale_pending_drop(state, int(split["id"]))
+            # #11577 : un hold de découpage qui cite des lots est relu quand
+            # tous ses lots cités sont pris, livrés ou validés : le pilote est
+            # réveillé pour servir ou relever le hold.
+            if not dry_run:
+                try:
+                    hold = creation_gate.project_hold(db, project, cfg=cfg, now=now)
+                except Exception:  # noqa: BLE001 - porte illisible : pas de revue
+                    hold = None
+                if hold:
+                    try:
+                        reviewed = review_hold(
+                            db, project, split, hold, listing=listing, cfg=cfg,
+                            canons=canons, actor=actor)
+                    except Exception:  # noqa: BLE001 - un courrier ne renverse pas la passe
+                        reviewed = None
+                    if reviewed:
+                        out.append(dict(reviewed, kind="hold_review",
+                                        project=project))
         if item.startable or item.baskets or verdict == REOPENED_STATE:
             reason = REOPEN_REASON % project if verdict == REOPENED_STATE else None
             woken = [] if dry_run else _wake(db, project, listing, reason=reason)
@@ -2865,6 +2883,9 @@ UNDERUSE_NOTE_PREFIX = "underuse task:"
 REFUSED_NOTE_PREFIX = "exhausted note refused:"
 #: #11296 : lots nommés dans le courrier du pilote
 TASK_LOT_LIMIT = 12
+#: #11577 : marque, sur le lot de découpage, de la revue de hold envoyée au
+#: pilote quand tous les lots cités par le hold sont pris, livrés ou validés.
+HOLD_REVIEW_NOTE_PREFIX = "split hold review:"
 
 
 def unclaimed_intake(lots: list, project: str, *, exclude=()) -> list:
@@ -3045,6 +3066,79 @@ def underuse_task(db, project: str, split: dict, item: Measure,
     if not alerted:
         return None
     return {"lot": lot, "pilots": alerted, "count": count, "window": key}
+
+
+def _hold_cited_state(db, ident: int) -> bool | None:
+    """#11577 : le lot cité `ident` est-il pris, livré ou validé ? None s'il
+    n'existe pas (référence étrangère : message, décision). Une lecture en
+    échec ne conclut pas : False (le doute ne réveille pas)."""
+    try:
+        item = work.get(db, int(ident))
+    except Exception:  # noqa: BLE001 - lecture en échec : pas de conclusion
+        return False
+    if item is None:
+        return None
+    if str(item.get("assignee") or "").strip():
+        return True
+    state = str(item.get("state") or "")
+    if state in lifecycle.DELIVERED or state == lifecycle.VALIDATED:
+        return True
+    if (state == lifecycle.CLOSED
+            and str(item.get("close_reason") or "") in ("delivered", "done")):
+        return True
+    return False
+
+
+def hold_cited_lots(db, split_id: int, note: str) -> tuple[list[int], list[int]]:
+    """#11577 : `(connus, non résolus)` des lots cités `#N` par un hold de
+    découpage. Le lot de découpage lui-même et les références étrangères
+    (numéro qui ne désigne aucun lot : message, décision) sont ignorés."""
+    known: list[int] = []
+    pending: list[int] = []
+    for ident in referenced_lots(note):
+        number = int(ident)
+        if number == int(split_id) or number in known:
+            continue
+        resolved = _hold_cited_state(db, number)
+        if resolved is None:
+            continue
+        known.append(number)
+        if not resolved:
+            pending.append(number)
+    return known, pending
+
+
+def review_hold(db, project: str, split: dict, hold: dict, *, listing=(),
+                cfg=None, canons=None, actor: str = DECOUPAGE_ACTOR) -> dict | None:
+    """#11577 : un hold de découpage qui cite des lots est relu quand tous ses
+    lots cités sont pris, livrés ou validés : le pilote (porteur du lot de
+    découpage) est réveillé une fois par hold (`pilote : servir ou relever le
+    hold de #N`, marque `hold review:` sur le lot). Le hold lui-même reste au
+    pilote : la passe ne le lève ni ne touche à l'état `roadmap:`. Rend le
+    geste ou None."""
+    if split is None or not hold:
+        return None
+    lot = int(split["id"])
+    note = str(hold.get("note") or "")
+    known, pending = hold_cited_lots(db, lot, note)
+    if not known or pending:
+        return None
+    import hashlib
+    digest = hashlib.sha256(note.encode("utf-8")).hexdigest()[:12]
+    key = "%d-%s" % (int(float(hold.get("since") or 0.0)), digest)
+    taken = ", ".join("#%d" % ident for ident in known)
+    body = (
+        "Hold de découpage #%d (%s) : les lots cités %s sont tous pris, livrés "
+        "ou validés. Le hold n'a plus d'objet : pilote : servir ou relever le "
+        "hold de #%d (ameesh work note %d \"unhold: …\")."
+        % (lot, project, taken, lot, lot))
+    alerted = _send_task(db, project, split, body,
+                         prefix=HOLD_REVIEW_NOTE_PREFIX, key=key,
+                         summary="%d resolved" % len(known), listing=listing,
+                         cfg=cfg, canons=canons, actor=actor)
+    if not alerted:
+        return None
+    return {"lot": lot, "pilots": alerted, "cited": known}
 
 
 def refuse_exhaustion(db, project: str, split: dict, notes: list, lots: list, *,
