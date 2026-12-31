@@ -4199,8 +4199,7 @@ def kept_detail(why: str, st: dict) -> str:
     """#4442 : `<why>: kept — <raison normalisée>` ; des commits non poussés
     restent nommés même quand des fichiers modifiés expliquent la garde."""
     reason = kept_reason(st.get("reason") or "")
-    if not st.get("pushed") and not st.get("integrated") \
-            and "commits not pushed" not in reason:
+    if not st.get("pushed") and "commits not pushed" not in reason:
         reason = "commits not pushed" + ("; %s" % reason if reason else "")
     return "%s: kept — %s" % (why, reason)
 
@@ -4209,7 +4208,7 @@ def _unsaved_work(st: dict) -> str:
     """#4442 : ce qu'un retrait perdrait — fichiers modifiés ou non suivis,
     commits absents de la forge, ou les deux (texte stable pour l'archive)."""
     dirty = not st.get("clean")
-    unpushed = bool(st.get("head")) and not st.get("pushed") and not st.get("integrated")
+    unpushed = bool(st.get("head")) and not st.get("pushed")
     if dirty and unpushed:
         return "modified or untracked files and commits not pushed"
     if dirty:
