@@ -37,6 +37,7 @@ import contextlib
 import dataclasses
 import datetime as _dt
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -4761,6 +4762,40 @@ def notice_recipients_done(slot: dict, version: str,
     return [str(name) for name in names if name]
 
 
+def notice_attempted(slot: dict, version: str, kind: str = "info") -> bool:
+    """#11589: whether a notice of `kind` was attempted for `version`.
+
+    A total delivery failure records an empty witness list: unlike a missing
+    entry (a legacy announcement from before the witness existed), it stays
+    retryable.
+    """
+    entries = slot.get(RELEASE_NOTICES_KEY)
+    if not isinstance(entries, dict):
+        return False
+    entry = entries.get(str(version or "").strip())
+    if not isinstance(entry, dict):
+        return False
+    return isinstance(entry.get(_notice_kind(kind)), list)
+
+
+def mark_notice_attempt(slot: dict, version: str, kind: str = "info") -> None:
+    """#11589: keep the trace of an attempted notice before any delivery."""
+    version = str(version or "").strip()
+    if version in ("", "?"):
+        return
+    entries = slot.setdefault(RELEASE_NOTICES_KEY, {})
+    if not isinstance(entries, dict):
+        entries = {}
+        slot[RELEASE_NOTICES_KEY] = entries
+    entry = entries.setdefault(version, {})
+    if not isinstance(entry, dict):
+        entry = {}
+        entries[version] = entry
+    field = _notice_kind(kind)
+    if not isinstance(entry.get(field), list):
+        entry[field] = []
+
+
 def release_notice_missing(cfg, db, project: ProjectRelease, slot: dict,
                            version: str, kind: str = "info"
                            ) -> list[str] | None:
@@ -4838,6 +4873,8 @@ def send_release_notice(cfg, db, project: ProjectRelease, state: dict,
     kwargs = {}
     if served:
         kwargs["only"] = missing
+    mark_notice_attempt(slot, version, kind)
+    save_state(cfg, state)
     result = send_report(cfg, db, project, body, report,
                          urgent=urgent, info=info, **kwargs)
     if isinstance(result, dict):
@@ -4852,6 +4889,237 @@ def send_release_notice(cfg, db, project: ProjectRelease, state: dict,
     pending = [name for name in targets
                if name not in set(notice_recipients_done(slot, version, kind))]
     return result, pending
+
+
+#: #11589: reconciliation memory (per version) and update notices. A second
+#: pass on an already tagged cutoff must not repeat the release mail; only an
+#: explicit change (staging relaunched/resumed, notes regenerated) is mailed,
+#: and then as an update.
+RECONCILIATIONS_KEY = "reconciliations"
+RECONCILIATION_NOTICES_KEY = "reconciliation_notices"
+RECONCILIATION_KEEP = 16
+
+
+def _notes_fingerprint(notes: str) -> str:
+    return hashlib.sha256((notes or "").encode("utf-8")).hexdigest()[:16]
+
+
+def _known_reconciliation(slot: dict, version: str) -> dict:
+    entries = slot.get(RECONCILIATIONS_KEY)
+    if not isinstance(entries, dict):
+        return {}
+    entry = entries.get(str(version or "").strip())
+    return entry if isinstance(entry, dict) else {}
+
+
+def _remember_reconciliation(slot: dict, version: str, meta: dict) -> None:
+    version = str(version or "").strip()
+    if version in ("", "?"):
+        return
+    entries = slot.get(RECONCILIATIONS_KEY)
+    if not isinstance(entries, dict):
+        entries = {}
+        slot[RECONCILIATIONS_KEY] = entries
+    entry = entries.get(version)
+    if not isinstance(entry, dict):
+        entry = {}
+    for key in ("tag", "sha", "notes", "staging_request", "staging_done"):
+        if key in meta:
+            entry[key] = meta[key]
+    entries[version] = entry
+    while len(entries) > RECONCILIATION_KEEP:
+        del entries[next(iter(entries))]
+
+
+def _legacy_announced(slot: dict, version: str, report: dict, at: float) -> bool:
+    """#11589: an announcement recorded before the #11584 witness existed.
+
+    Old code set `staging_queued_request`/`cutoff` and `last_release` before
+    mailing the single notice. No witness entry (not even an empty attempt)
+    means that notice already left: adopt it rather than sending it again
+    when the new code reconciles the same tag.
+    """
+    version = str(version or "").strip()
+    if version in ("", "?"):
+        return False
+    if notice_attempted(slot, version, "info"):
+        return False
+    if notice_recipients_done(slot, version, "info"):
+        return False
+    last = slot.get("last_release")
+    if isinstance(last, dict):
+        if (str(last.get("version") or "") == version
+                and str(last.get("tag") or "") == str(report.get("tag") or "")
+                and str(last.get("sha") or "") == str(report.get("release_sha") or "")):
+            return True
+    return bool(slot.get("staging_queued_cutoff") == at
+                and slot.get("staging_queued_request")
+                and (not isinstance(last, dict)
+                     or str(last.get("version") or "") == version))
+
+
+def _notice_update_entry(slot: dict, version: str) -> dict:
+    entries = slot.get(RECONCILIATION_NOTICES_KEY)
+    if not isinstance(entries, dict):
+        return {}
+    entry = entries.get(str(version or "").strip())
+    return entry if isinstance(entry, dict) else {}
+
+
+def _update_prefix(report: dict, changes: list[str]) -> str:
+    return ("Mise à jour de la release %s — réconciliation du tag %s : %s.\n\n"
+            % (report.get("version", "?"), report.get("tag", "?"),
+               "; ".join(changes)))
+
+
+def send_reconciliation_update(cfg, db, project: ProjectRelease, state: dict,
+                               slot: dict, report: dict, body: str,
+                               changes: list[str]) -> dict:
+    """#11589: mail an explicit update once per version and change set.
+
+    The witness is separate from the release notice: the first notice stays
+    the release's one announcement, while a reconciliation that really
+    changed something (staging relaunched or resumed, notes regenerated)
+    says so as an update. A partial delivery retries only the missing
+    recipients for the same change set.
+    """
+    version = str(report.get("version") or "").strip()
+    if version in ("", "?"):
+        return send_report(cfg, db, project, body, report, urgent=False, info=True)
+    signature = "%s|%s" % (report.get("tag") or "", ";".join(changes))
+    entries = slot.get(RECONCILIATION_NOTICES_KEY)
+    if not isinstance(entries, dict):
+        entries = {}
+        slot[RECONCILIATION_NOTICES_KEY] = entries
+    entry = entries.get(version)
+    if not isinstance(entry, dict) or entry.get("signature") != signature:
+        entry = {"signature": signature, "changes": list(changes), "recipients": []}
+        entries[version] = entry
+    served = [str(name) for name in (entry.get("recipients") or []) if name]
+    targets = report_recipients(cfg, db, project)
+    missing = [name for name in targets if name not in set(served)]
+    if not missing:
+        return {}
+    kwargs = {"only": missing} if served else {}
+    result = send_report(cfg, db, project, body, report, urgent=False, info=True,
+                         **kwargs)
+    if isinstance(result, dict):
+        delivered = [name for name in missing if result.get(name)]
+    else:
+        delivered = list(missing)
+    if delivered:
+        entry["recipients"] = served + [name for name in delivered
+                                         if name not in served]
+        # The update carries the whole report and serves as the release notice
+        # for a recipient the first one never reached.
+        record_release_notice(slot, version, delivered, "info")
+        save_state(cfg, state)
+    while len(entries) > RECONCILIATION_KEEP:
+        del entries[next(iter(entries))]
+    return result
+
+
+def prepare_reconciliation(cfg, db, project: ProjectRelease, report: dict,
+                           state: dict, state_slot: dict, staging: dict | None,
+                           at: float) -> dict | None:
+    """#11589: classify a reconciled pass (first, unchanged, update).
+
+    A reconciliation of an already announced tag with the same commit and the
+    same staging request is a no-change pass: it is written to the JSON report
+    and no new mail leaves. A real change is recorded as an explicit update.
+    """
+    if report.get("result") != "reconciled" \
+            and not isinstance(report.get("reconciliation"), dict):
+        return None
+    meta = report.get("reconciliation")
+    meta = dict(meta) if isinstance(meta, dict) else {}
+    version = str(report.get("version") or meta.get("version") or "").strip()
+    tag = str(meta.get("tag") or report.get("tag") or "")
+    sha = str(meta.get("release_sha") or report.get("release_sha") or "")
+    meta.update(tag=tag, release_sha=sha)
+    if version in ("", "?"):
+        report["reconciliation"] = meta
+        return meta
+    known = _known_reconciliation(state_slot, version)
+    prior_announced = any(notice_recipients_done(state_slot, version, kind)
+                          for kind in RELEASE_NOTICE_KINDS) \
+        or _legacy_announced(state_slot, version, report, at)
+    changes = [str(change) for change in (meta.get("changes") or []) if change]
+    notes_regenerated = bool(meta.get("notes_regenerated"))
+    notes_fp = str(meta.get("notes") or "")
+    if notes_regenerated:
+        if known.get("notes") != notes_fp \
+                and "notes de version régénérées" not in changes:
+            changes.append("notes de version régénérées")
+    current_request = None
+    if staging and staging.get("queued"):
+        current_request = str(staging.get("request") or "") or None
+    done = bool(staging and not staging.get("queued")
+                and staging.get("exit") is not None
+                and staging.get("exit") == 0)
+    if "staging_request" in known:
+        previous_request = known.get("staging_request") or None
+    elif state_slot.get("staging_queued_cutoff") == at:
+        previous_request = state_slot.get("staging_queued_request") or None
+    elif isinstance(state_slot.get("last_staging"), dict) \
+            and state_slot["last_staging"].get("queued"):
+        previous_request = state_slot["last_staging"].get("request") or None
+    else:
+        previous_request = None
+    if current_request and prior_announced \
+            and previous_request != current_request:
+        if previous_request:
+            change = "staging repris (demande %s)" % current_request
+        else:
+            change = "staging lancé (demande %s)" % current_request
+        if change not in changes:
+            changes.append(change)
+    elif meta.get("staging_launched") and prior_announced \
+            and not known.get("staging_done"):
+        change = "staging repris" if previous_request else "staging lancé"
+        if change not in changes:
+            changes.append(change)
+    if db is not None:
+        pending = _notice_update_entry(state_slot, version)
+        if pending and pending.get("changes"):
+            served = {str(name) for name in (pending.get("recipients") or [])
+                      if name}
+            targets = report_recipients(cfg, db, project)
+            if any(name not in served for name in targets):
+                if not changes:
+                    changes = [str(change) for change in pending["changes"]
+                               if change]
+                prior_announced = True
+    meta.update({
+        "tag": tag, "release_sha": sha,
+        "version": version,
+        "already_announced": prior_announced,
+        "changed": bool(changes),
+        "changes": changes,
+        "state": ("update" if prior_announced and changes
+                  else "unchanged" if prior_announced else "first"),
+        "notes": notes_fp,
+        "notes_regenerated": notes_regenerated,
+        "staging_request": (current_request if current_request is not None
+                            else previous_request),
+        "staging_done": done,
+    })
+    report["reconciliation"] = meta
+    deviations = report.setdefault("deviations", [])
+    reconciled_line = "reconciled an existing tag created at/after the cutoff"
+    if report.get("result") == "reconciled" and reconciled_line not in deviations:
+        deviations.insert(0, reconciled_line)
+    for change in changes:
+        line = ("mise à jour : %s" % change) if prior_announced else change
+        if line not in deviations:
+            deviations.append(line)
+    if db is not None and _legacy_announced(state_slot, version, report, at):
+        recipients = report_recipients(cfg, db, project)
+        if recipients:
+            record_release_notice(state_slot, version, recipients, "info")
+            save_state(cfg, state)
+    _remember_reconciliation(state_slot, version, meta)
+    return meta
 
 
 def write_report(cfg, project: ProjectRelease, report: dict) -> str:
@@ -5129,7 +5397,8 @@ def _execute_locked(cfg, db, project: ProjectRelease, *, now: float, force: bool
         migrations = migrations_between(project.repo, since, release_sha)
         included = sorted({lot for packet in packets for lot in packet.units}
                           | {lot for row in direct for lot in row["lots"]})
-        if not notes:
+        notes_regenerated = not notes
+        if notes_regenerated:
             notes, included, _ = generate_notes(
                 project=project, repo=project.repo, since=since, target=release_sha,
                 version=version_out, cutoff_label=label, cutoff_at=at, rules=rules,
@@ -5141,13 +5410,22 @@ def _execute_locked(cfg, db, project: ProjectRelease, *, now: float, force: bool
                               release_sha, reconciled)
         staging = (None if no_staging else
                    _staging_step(project, release_sha, included, cfg.state_dir, db=db))
+        staging_launched = bool(
+            staging and not staging.get("queued") and not staging.get("skipped")
+            and staging.get("exit") == 0)
         report = {"schema": SCHEMA, "result": "reconciled", "project": project.name,
                   "version": version_out, "tag": recent["tag"],
                   "release_sha": release_sha, "target_head": target_head,
                   "cutoff_at": at, "label": label, "canon_commit": source.commit,
                   "previous": previous, "staging": staging,
                   "started_at": started,
-                  "deviations": reconciled}
+                  "deviations": reconciled,
+                  "reconciliation": {
+                      "tag": recent["tag"], "release_sha": release_sha,
+                      "version": version_out,
+                      "notes": _notes_fingerprint(notes),
+                      "notes_regenerated": notes_regenerated,
+                      "staging_launched": staging_launched}}
         return finish(cfg, db, project, report, state, state_slot, at, label, rules,
                       previous, None, staging, no_staging)
 
@@ -5825,6 +6103,8 @@ def finish(cfg, db, project: ProjectRelease, report: dict, state: dict,
     """Write the durable report, mail the owner, record the cutoff."""
     result = report.get("result")
     queued = bool(staging and staging.get("queued"))
+    meta = prepare_reconciliation(cfg, db, project, report, state, state_slot,
+                                  staging, at)
     if staging is not None:
         # #7372 : le rapport de coupure nomme le dernier geste de rattrapage
         # déclaré et le droit owner qui le couvre ; une lecture illisible
@@ -5870,9 +6150,33 @@ def finish(cfg, db, project: ProjectRelease, report: dict, state: dict,
         if db is not None:
             # #11584: one notice per version and recipient; a partial delivery
             # retries only the missing recipients even after `informed`.
+            changes = (list(meta.get("changes") or [])
+                       if isinstance(meta, dict) else [])
+            update_due = bool(changes and meta.get("already_announced"))
             missing = release_notice_missing(cfg, db, project, state_slot,
                                              report.get("version", ""), "info")
-            if not informed or missing:
+            if update_due:
+                # #11589: an unchanged reconciliation stays silent; a real
+                # change (staging relaunched, notes regenerated) is an
+                # explicit update, never a second release announcement.
+                body = _report_body(project, plan, result=result,
+                                    version=report.get("version", "?"),
+                                    tag=report.get("tag", "?"),
+                                    release_sha=report.get("release_sha", "?"),
+                                    staging=staging,
+                                    deviations=report.get("deviations") or [],
+                                    previous=previous, cutoff_at=at,
+                                    cutoff_label=label, rules=rules,
+                                    landing_sha=report.get("landing_sha", ""))
+                body += ("\n\nCoupure %s faite : tag %s sur %s ; staging en cours, "
+                         "rien à corriger et aucun second tag ne sera posé."
+                         % (report.get("version", "?"), report.get("tag", "?"),
+                            str(report.get("release_sha") or "?")[:12]))
+                body += "\n\nRapport JSON: %s" % path
+                send_reconciliation_update(cfg, db, project, state, state_slot,
+                                           report, _update_prefix(report, changes) + body,
+                                           changes)
+            elif not informed or missing:
                 body = _report_body(project, plan, result=result,
                                     version=report.get("version", "?"),
                                     tag=report.get("tag", "?"),
@@ -5927,10 +6231,20 @@ def finish(cfg, db, project: ProjectRelease, report: dict, state: dict,
         # #10453: a release tagged and active in staging asks no gesture.
         urgent = not report["staging_ok"] or result == "refused-red"
         version = report.get("version", "")
+        changes = (list(meta.get("changes") or [])
+                   if isinstance(meta, dict) else [])
+        update_due = bool(changes and meta.get("already_announced"))
+        if update_due:
+            # #11589: the update carries the change explicitly; an urgent
+            # failure keeps its own alert and still names the update.
+            body = _update_prefix(report, changes) + body
         kind = "failure" if urgent else "info"
         missing = release_notice_missing(cfg, db, project, state_slot,
                                          version, kind)
-        if missing is not None and not missing:
+        if update_due and not urgent:
+            send_reconciliation_update(cfg, db, project, state, state_slot,
+                                       report, body, changes)
+        elif missing is not None and not missing:
             # #11487 / #11584 : un seul avis par version, par type et par
             # destinataire ; l'échec final garde son propre témoin.
             print("release: %s final notice not mailed, already served (%s) "
