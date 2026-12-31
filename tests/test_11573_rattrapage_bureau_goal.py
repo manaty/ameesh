@@ -9,13 +9,16 @@ au-delà de sa borne.
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -186,14 +189,17 @@ class NoDowngradeTest(unittest.TestCase):
         self.assertEqual(decide(A, "2.60.4", installed_b)[0], "refuse")
         # Same version, older ancestor: conserved, never switched.
         self.assertEqual(decide(A, "2.60.5", installed_b)[0], "conserve")
-        # Same version with an unknown installed commit: fail closed.
+        # Unknown installed commit without proven filiation: fail closed,
+        # even when the target version number is higher.
         self.assertEqual(decide(C, "2.60.5", {"prefix": "ddd",
                                               "version": "2.60.5"})[0],
                          "refuse")
-        # Higher version with an unknown installed commit: upgrade.
         self.assertEqual(decide(C, "2.60.6", {"prefix": "ddd",
                                               "version": "2.60.5"})[0],
-                         "install")
+                         "refuse")
+        self.assertEqual(decide(C, "2.60.4", {"prefix": "ddd",
+                                              "version": "2.60.5"})[0],
+                         "refuse")
 
     def test_installed_commit_is_not_switched_when_target_is_older(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -293,7 +299,8 @@ class CatchupFlowTest(unittest.TestCase):
         fetched.descends = descends
         return fetched
 
-    def fake_installer(self, script, step, arg=None, home=None):
+    def fake_installer(self, script, step, arg=None, home=None,
+                       budget=None, rollback=False):
         self.installer_calls.append((step, arg))
         if step == "installer":
             make_venv(self.bureau, B12, "2.60.5")
@@ -321,7 +328,7 @@ class CatchupFlowTest(unittest.TestCase):
         return {"verdict": "rouge", "reason": "old process"}
 
     def fake_adapter(self, verdict):
-        def call(tag, sha):
+        def call(tag, sha, *, budget=None):
             self.adapter_calls.append((tag, sha))
             make_venv(self.adapter, B12, "2.60.5")
             point_link(self.adapter, "venv-" + B12)
@@ -329,18 +336,21 @@ class CatchupFlowTest(unittest.TestCase):
             return {"verdict": verdict, "health": {"verdict": "sans-objet"}}
         return call
 
-    def run_execute(self, adapter_call, *, active=None):
+    def run_execute(self, adapter_call, *, active=None, previous=None,
+                    health=None):
         active = active or h.ActiveRelease(10, B, "v2.60.5")
+        health = health or self.fake_health
         with mock.patch.object(h, "BASE", self.state), \
                 mock.patch.object(h, "verify_target",
                                   return_value=self.fake_fetched()), \
                 mock.patch.object(h, "extract_installer",
                                   return_value=self.root / "installer.sh"), \
                 mock.patch.object(h, "run_installer", side_effect=self.fake_installer), \
-                mock.patch.object(h, "runtime_health", side_effect=self.fake_health), \
+                mock.patch.object(h, "runtime_health", side_effect=health), \
                 mock.patch.object(h, "adapter_catchup", side_effect=adapter_call):
             return h.execute(active, now=NOW, bureau_base_path=self.bureau,
-                             adapter_base_path=self.adapter)
+                             adapter_base_path=self.adapter,
+                             previous=previous)
 
     def test_success_updates_both_components_and_reports_ok(self):
         receipt, code = self.run_execute(
@@ -395,6 +405,68 @@ class CatchupFlowTest(unittest.TestCase):
         self.assertEqual((self.adapter / "venv").resolve().name,
                          "venv-" + B12)
 
+    def test_inactive_runner_keeps_target_link_and_never_rolls_back(self):
+        def non_conclusive(base, expect, **kwargs):
+            info = h.installed_venv(base)
+            if info and expect == B12:
+                return {"verdict": "non-concluant", "venv": info["venv"],
+                        "reason": "unité inactive"}
+            return self.fake_health(base, expect, **kwargs)
+        receipt, code = self.run_execute(
+            self.fake_adapter("ok"), health=non_conclusive)
+        self.assertEqual((receipt["verdict"], code),
+                         ("sante-non-concluante", 3))
+        self.assertFalse(receipt["rollback"])
+        self.assertEqual(receipt["runtime"]["state"], "installe")
+        self.assertEqual((self.bureau / "venv").resolve().name,
+                         "venv-" + B12)
+        self.assertEqual([step for step, _ in self.installer_calls],
+                         ["installer"])
+        self.assertEqual(receipt["adapter"]["state"], "installe")
+
+    def test_already_installed_inactive_unit_keeps_link_without_retour(self):
+        make_venv(self.bureau, B12, "2.60.5")
+        point_link(self.bureau, "venv-" + B12)
+        make_venv(self.adapter, B12, "2.60.5")
+        point_link(self.adapter, "venv-" + B12)
+
+        def non_conclusive(base, expect, **kwargs):
+            return {"verdict": "non-concluant", "venv": "venv-" + B12,
+                    "reason": "unité inactive"}
+        receipt, code = self.run_execute(
+            self.fake_adapter("ok"), health=non_conclusive)
+        self.assertEqual((receipt["verdict"], code),
+                         ("sante-non-concluante", 3))
+        self.assertEqual(receipt["runtime"]["state"], "deja")
+        self.assertFalse(receipt["rollback"])
+        self.assertEqual(self.installer_calls, [])
+        self.assertEqual((self.bureau / "venv").resolve().name,
+                         "venv-" + B12)
+
+    def test_runner_unit_is_restarted_at_most_once_per_commit(self):
+        make_venv(self.bureau, B12, "2.60.5")
+        point_link(self.bureau, "venv-" + B12)
+        make_venv(self.adapter, B12, "2.60.5")
+        point_link(self.adapter, "venv-" + B12)
+
+        def always_red(base, expect, **kwargs):
+            return {"verdict": "rouge", "venv": "venv-" + B12,
+                    "reason": "mauvais processus"}
+        first, code1 = self.run_execute(
+            self.fake_adapter("ok"), health=always_red)
+        self.assertEqual((first["verdict"], code1), ("sante-ko", 1))
+        self.assertEqual([step for step, _ in self.installer_calls],
+                         ["relancer"])
+        self.assertEqual(first["restart"]["sha"], B)
+        second, code2 = self.run_execute(
+            self.fake_adapter("ok"), previous=first, health=always_red)
+        self.assertEqual((second["verdict"], code2), ("sante-ko", 1))
+        # No second relancer for the same commit.
+        self.assertEqual([step for step, _ in self.installer_calls],
+                         ["relancer"])
+        self.assertEqual(second["restart"]["sha"], B)
+        self.assertIn("déjà relancée", second["runtime"]["detail"])
+
     def test_fast_path_needs_same_release_links_and_healthy_runner(self):
         make_venv(self.bureau, B12, "2.60.5")
         point_link(self.bureau, "venv-" + B12)
@@ -421,6 +493,109 @@ class CatchupFlowTest(unittest.TestCase):
             self.assertFalse(h.fast_path(
                 receipt, active, bureau_base_path=self.bureau,
                 adapter_base_path=self.adapter))
+
+
+class HealthAndRetryTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.base = self.root / "bureau"
+        self.base.mkdir()
+        make_venv(self.base, B12, "2.60.5")
+        point_link(self.base, "venv-" + B12)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_inactive_unit_is_non_conclusive_not_red(self):
+        def child(argv, **kwargs):
+            if "MainPID" in argv:
+                return 0, b"0\n", b""
+            return 0, b"inactive\n", b""
+        with mock.patch.object(h, "bureau_account", return_value=(1000, self.root)), \
+                mock.patch.object(h, "run_child", side_effect=child):
+            health = h.runtime_health(self.base, B12)
+        self.assertEqual(health["verdict"], "non-concluant")
+        self.assertIn("inactive", health["reason"])
+
+    def test_failed_unit_is_red(self):
+        def child(argv, **kwargs):
+            if "MainPID" in argv:
+                return 0, b"0\n", b""
+            return 0, b"failed\n", b""
+        with mock.patch.object(h, "bureau_account", return_value=(1000, self.root)), \
+                mock.patch.object(h, "run_child", side_effect=child):
+            health = h.runtime_health(self.base, B12)
+        self.assertEqual(health["verdict"], "rouge")
+
+    def test_retry_delays_red_health_long_and_others_short(self):
+        def prev(verdict, at, sha=B, **extra):
+            value = {"schema": h.SCHEMA, "verdict": verdict, "at": at,
+                     "sha": sha}
+            value.update(extra)
+            return value
+        self.assertIsNotNone(h.retry_wait(
+            prev("sante-ko", NOW - 1000), B, now=NOW))
+        self.assertIsNotNone(h.retry_wait(
+            prev("sante-ko", NOW - h.LONG_RETRY_S + 1), B, now=NOW))
+        self.assertIsNone(h.retry_wait(
+            prev("sante-ko", NOW - h.LONG_RETRY_S), B, now=NOW))
+        self.assertIsNone(h.retry_wait(
+            prev("sante-ko", NOW - 1000, sha=C), B, now=NOW))
+        self.assertIsNotNone(h.retry_wait(
+            prev("refus", NOW - 60), B, now=NOW))
+        self.assertIsNotNone(h.retry_wait(
+            prev("sante-non-concluante", NOW - 60), B, now=NOW))
+        self.assertIsNone(h.retry_wait(
+            prev("sante-non-concluante", NOW - h.RETRY_S), B, now=NOW))
+        self.assertIsNone(h.retry_wait(
+            prev("sante-ko", NOW - 1), B, now=NOW, force=True))
+        # A transient refusal after a red attempt keeps the long delay.
+        self.assertIsNotNone(h.retry_wait(
+            prev("refus", NOW - 60, red=True), B, now=NOW))
+
+    def test_transient_db_failure_does_not_overwrite_receipt(self):
+        state = self.root / "state"
+        state.mkdir()
+        receipt = state / "catchup.json"
+        old = {"schema": h.SCHEMA, "verdict": "sante-ko", "at": NOW - 60,
+               "sha": B, "red": True}
+        receipt.write_text(json.dumps(old))
+        out = io.StringIO()
+        with mock.patch.object(h, "RECEIPT", receipt), \
+                mock.patch.object(h, "read_active_release",
+                                  side_effect=h.Refused("unreadable")), \
+                contextlib.redirect_stdout(out):
+            code = h.run_locked()
+        self.assertEqual(code, 3)
+        self.assertEqual(json.loads(receipt.read_text()), old)
+        self.assertIn("sante-non-concluante", out.getvalue())
+
+    def test_budget_reserves_rollback_time_and_service_covers_it(self):
+        self.assertLessEqual(h.PASS_BUDGET_S + h.ROLLBACK_RESERVE_S,
+                             h.SERVICE_TIMEOUT_S)
+        total = h.PASS_BUDGET_S + h.ROLLBACK_RESERVE_S
+        with mock.patch.object(h.time, "monotonic", return_value=10.0):
+            budget = h.Budget()
+            self.assertEqual(budget.timeout(10_000), h.PASS_BUDGET_S)
+            self.assertEqual(budget.timeout(10_000, rollback=True), total)
+            self.assertEqual(budget.timeout(10), 10)
+            self.assertEqual(budget.timeout(10, rollback=True), 10)
+        with mock.patch.object(
+                h.time, "monotonic",
+                return_value=10.0 + h.PASS_BUDGET_S + 100.0):
+            self.assertEqual(budget.timeout(10_000), 0.0)
+            self.assertEqual(budget.timeout(10_000, rollback=True), 500.0)
+        with mock.patch.object(
+                h.time, "monotonic", return_value=10.0 + total + 1.0):
+            self.assertEqual(budget.timeout(10, rollback=True), 0.0)
+
+    def test_run_child_timeout_kills_process_group(self):
+        started = time.monotonic()
+        code, _out, _err = h.run_child(
+            ["/bin/sh", "-c", "sleep 30 & wait"], timeout=0.3)
+        self.assertEqual(code, 124)
+        self.assertLess(time.monotonic() - started, 5.0)
 
 
 class NoDriftLotTest(unittest.TestCase):
@@ -504,6 +679,9 @@ class InstallationFilesTest(unittest.TestCase):
                       service)
         self.assertIn("OnUnitInactiveSec=60s", timer)
         self.assertIn("Unit=ameesh-bureau-goal-catchup.service", timer)
+        self.assertIn("TimeoutStartSec=90min", service)
+        self.assertLessEqual(h.PASS_BUDGET_S + h.ROLLBACK_RESERVE_S,
+                             h.SERVICE_TIMEOUT_S)
         self.assertEqual(
             h.SELF, Path("/usr/local/sbin/ameesh-bureau-goal-catchup"))
 

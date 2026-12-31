@@ -60,6 +60,7 @@ from pathlib import Path
 import pwd
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -95,11 +96,23 @@ MAX_JSON = 1024 * 1024
 MAX_DB_OUTPUT = 4 * 1024 * 1024
 MAX_SCRIPT = 1024 * 1024
 RETRY_S = 900
-#: Minutes-like bounded timeouts for the fixed children.
+#: A rolled-back or red-health commit is retried only after this long delay
+#: (or immediately when a new commit is attested): never reinstall/restart
+#: the same commit every 15 minutes.
+LONG_RETRY_S = 6 * 3600
+#: Bounded timeouts for the fixed children.
 GIT_TIMEOUT = 600
 INSTALL_TIMEOUT = 1800
 RESTART_TIMEOUT = 300
 ADAPTER_TIMEOUT = 1200
+HEALTH_TIMEOUT = 30
+#: Global pass bound: the main phase may spend PASS_BUDGET_S, keeping
+#: ROLLBACK_RESERVE_S for the rollbacks; the oneshot unit timeout
+#: (TimeoutStartSec=90min) stays above their sum so systemd never interrupts
+#: a rollback.
+PASS_BUDGET_S = 4200
+ROLLBACK_RESERVE_S = 600
+SERVICE_TIMEOUT_S = 5400
 #: A minimal, fixed child environment: no inherited credential or proxy.
 ENV = {
     'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'HOME': '/root',
@@ -113,6 +126,25 @@ class Refused(ValueError):
     """A bounded refusal; its text is safe to print."""
 
 
+class Budget:
+    """One pass budget: main work never eats the rollback reserve."""
+
+    def __init__(self, seconds=None):
+        if seconds is None:
+            seconds = PASS_BUDGET_S + ROLLBACK_RESERVE_S
+        self.deadline = time.monotonic() + float(seconds)
+
+    def left(self):
+        return max(0.0, self.deadline - time.monotonic())
+
+    def timeout(self, cap, *, rollback=False):
+        available = self.left() if rollback else (
+            self.left() - ROLLBACK_RESERVE_S)
+        if available <= 0:
+            return 0.0
+        return min(float(cap), available)
+
+
 @dataclasses.dataclass(frozen=True)
 class ActiveRelease:
     """The newest active staging attestation."""
@@ -124,26 +156,30 @@ class ActiveRelease:
 
 class Fetched:
     """A verified target commit and the root-owned bare repository holding it."""
-    def __init__(self, sha, version, tag, git, work):
+    def __init__(self, sha, version, tag, git, work, budget=None):
         self.sha = sha
         self.version = version
         self.tag = tag
         self.git = tuple(git)
         self.work = Path(work)
+        self.budget = budget
+
+    def _timeout(self, cap):
+        return cap if self.budget is None else self.budget.timeout(cap)
 
     def resolve(self, prefix):
         if not isinstance(prefix, str) or not HEX.fullmatch(prefix):
             return None
         try:
             out = run(self.git + ['rev-parse', '--disambiguate=' + prefix],
-                      cwd='/', timeout=60).decode().split()
+                      cwd='/', timeout=self._timeout(60)).decode().split()
         except Refused:
             return None
         commits = []
         for name in out:
             try:
                 kind = run(self.git + ['cat-file', '-t', name],
-                           cwd='/', timeout=60).decode().strip()
+                           cwd='/', timeout=self._timeout(60)).decode().strip()
             except Refused:
                 continue
             if kind == 'commit':
@@ -153,7 +189,8 @@ class Fetched:
     def descends(self, ancestor, descendant):
         try:
             run(self.git + ['merge-base', '--is-ancestor',
-                            ancestor, descendant], cwd='/', timeout=60)
+                            ancestor, descendant], cwd='/',
+                timeout=self._timeout(60))
         except Refused:
             return False
         return True
@@ -179,30 +216,38 @@ def trusted(path, *, directory=False):
 
 def run(argv, *, cwd='/', timeout=600, stdout=subprocess.PIPE):
     """Run a fixed argv with a scrubbed environment; child stderr stays hidden."""
-    try:
-        result = subprocess.run([str(a) for a in argv], cwd=str(cwd), env=ENV,
-                                stdin=subprocess.DEVNULL, stdout=stdout,
-                                stderr=subprocess.PIPE, timeout=timeout,
-                                check=False)
-    except (OSError, subprocess.SubprocessError):
-        raise Refused('fixed command failed: ' + Path(str(argv[0])).name) from None
-    if result.returncode:
+    code, out, _err = run_child(argv, cwd=cwd, timeout=timeout)
+    if code != 0:
         raise Refused('fixed command failed: ' + Path(str(argv[0])).name)
-    return result.stdout
+    return out
 
 
 def run_child(argv, *, cwd='/', env=None, timeout=600, input_data=None):
-    """Run a bounded child and return (returncode, stdout, stderr)."""
-    try:
-        result = subprocess.run([str(a) for a in argv], cwd=str(cwd),
-                                env=dict(ENV if env is None else env),
-                                input=input_data, stdin=subprocess.DEVNULL
-                                if input_data is None else None,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                timeout=timeout, check=False)
-    except (OSError, subprocess.SubprocessError):
+    """Run a bounded child in its own group; on timeout kill the group."""
+    if timeout <= 0:
         return 124, b'', b''
-    return result.returncode, result.stdout, result.stderr
+    try:
+        process = subprocess.Popen(
+            [str(a) for a in argv], cwd=str(cwd),
+            env=dict(ENV if env is None else env),
+            stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True)
+    except OSError:
+        return 124, b'', b''
+    try:
+        out, err = process.communicate(input=input_data, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            process.communicate(timeout=5)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        return 124, b'', b''
+    return process.returncode, out, err
 
 
 # ---------------------------------------------------------------------------
@@ -366,9 +411,10 @@ def pyproject_version(git, sha, work):
     return found[1]
 
 
-def verify_target(sha, tag, work, *, origin=None):
+def verify_target(sha, tag, work, *, origin=None, budget=None):
     """Fetch the protected forge and verify the attested target anchor."""
     origin = ORIGIN if origin is None else origin
+    budget = budget or Budget()
     sha = str(sha or '').lower()
     if not SHA.fullmatch(sha):
         raise Refused('full deployed commit required')
@@ -379,49 +425,49 @@ def verify_target(sha, tag, work, *, origin=None):
         tag = None
     repo = Path(work) / 'repository.git'
     run(['/usr/bin/git', '-c', 'init.templateDir=', 'init', '--bare', repo],
-        cwd=work, timeout=60)
+        cwd=work, timeout=budget.timeout(60))
     git = ['/usr/bin/git', '--git-dir=' + str(repo),
            '-c', 'core.hooksPath=/dev/null']
     refspecs = ['refs/heads/main:refs/remotes/origin/main']
     if tag:
         refspecs.insert(0, 'refs/tags/' + tag + ':refs/tags/' + tag)
     run(git + ['fetch', '--no-tags', origin] + refspecs, cwd=work,
-        timeout=GIT_TIMEOUT)
+        timeout=budget.timeout(GIT_TIMEOUT))
     if tag:
         resolved = run(git + ['rev-parse', '--verify',
                               'refs/tags/' + tag + '^{commit}'],
-                       cwd=work, timeout=60).decode().strip().lower()
+                       cwd=work, timeout=budget.timeout(60)).decode().strip().lower()
         if not SHA.fullmatch(resolved):
             raise Refused('full release commit required')
         if resolved != sha:
             raise Refused('tag resolves to another commit than the staging')
         run(git + ['merge-base', '--is-ancestor', sha,
-                   'refs/remotes/origin/main'], cwd=work, timeout=60)
+                   'refs/remotes/origin/main'], cwd=work, timeout=budget.timeout(60))
         message = run(git + ['show', '-s', '--format=%B', sha],
-                      cwd=work, timeout=60).decode()
+                      cwd=work, timeout=budget.timeout(60)).decode()
         version = tag[1:]
         if ('ameesh-release: ' + version) not in message.splitlines():
             raise Refused('tag is not a release engine commit')
         if pyproject_version(git, sha, work) != version:
             raise Refused('package version differs from release tag')
         run(git + ['cat-file', '-e', sha + ':docs/versions/' + version + '.md'],
-            cwd=work, timeout=60)
+            cwd=work, timeout=budget.timeout(60))
     else:
         try:
             resolved = run(git + ['rev-parse', '--verify',
                                   sha + '^{commit}'],
-                           cwd=work, timeout=60).decode().strip().lower()
+                           cwd=work, timeout=budget.timeout(60)).decode().strip().lower()
         except Refused:
             raise Refused('staging commit absent from the forge main history') from None
         if resolved != sha:
             raise Refused('staging commit is not the forge commit')
         try:
             run(git + ['merge-base', '--is-ancestor', sha,
-                       'refs/remotes/origin/main'], cwd=work, timeout=60)
+                       'refs/remotes/origin/main'], cwd=work, timeout=budget.timeout(60))
         except Refused:
             raise Refused('staging commit is not on the protected main') from None
         version = pyproject_version(git, sha, work)
-    return Fetched(sha, version, tag, git, work)
+    return Fetched(sha, version, tag, git, work, budget=budget)
 
 
 # ---------------------------------------------------------------------------
@@ -527,11 +573,9 @@ def update_decision(target_sha, target_version, installed, *,
         return 'already', 'préfixe du commit déjà installé'
     if tv is None or iv is None:
         return 'refuse', 'version installée ou cible illisible'
-    if tv > iv:
-        return 'install', 'version supérieure'
-    if tv == iv:
-        return 'refuse', 'commit installé inconnu et version inchangée'
-    return 'refuse', 'descente de version refusée'
+    # Unknown installed commit: no numeric shortcut without a proven
+    # filiation, fail closed (a newer number alone does not prove descent).
+    return 'refuse', 'commit installé introuvable : filiation non prouvée'
 
 
 # ---------------------------------------------------------------------------
@@ -552,11 +596,12 @@ def bureau_base(home=None):
     return bureau_account()[1] / '.local/share/ameesh'
 
 
-def extract_installer(fetched, work):
+def extract_installer(fetched, work, *, budget=None):
     """Write the verified target's bureau installer as a root-owned script."""
+    budget = budget or Budget()
     data = run(fetched.git + ['show', fetched.sha
                               + ':deploy/bureau/installer-bureau-goal.sh'],
-               cwd=work, timeout=60)
+               cwd=work, timeout=budget.timeout(60))
     if len(data) > MAX_SCRIPT:
         raise Refused('installer script too large')
     os.chmod(work, 0o755)
@@ -567,8 +612,10 @@ def extract_installer(fetched, work):
     return path
 
 
-def run_installer(script, step, arg=None, *, home=None):
+def run_installer(script, step, arg=None, *, home=None, budget=None,
+                  rollback=False):
     """Run the bureau installer step as the bureau account, never as root."""
+    budget = budget or Budget()
     uid, account_home = bureau_account()
     if home is not None:
         account_home = Path(home)
@@ -587,6 +634,7 @@ def run_installer(script, step, arg=None, *, home=None):
     if arg is not None:
         argv.append(str(arg))
     timeout = INSTALL_TIMEOUT if step == 'installer' else RESTART_TIMEOUT
+    timeout = budget.timeout(timeout, rollback=rollback)
     code, _out, _err = run_child(argv, cwd='/', timeout=timeout)
     return code
 
@@ -614,8 +662,16 @@ def proc_venv_commit(pid, *, proc='/proc'):
 
 
 def runtime_health(bureau_base_path, expect_prefix, *, unit=UNIT,
-                   home=None):
-    """Prove the runner unit is active on the expected versioned venv."""
+                   home=None, budget=None, rollback=False):
+    """Prove the runner unit is active on the expected versioned venv.
+
+    A stopped unit (inactive, MainPID 0) is non-conclusive, never red: the
+    installer leaves it stopped until its next start ("elle chargera
+    venv-X à son démarrage"), so the new link stays in place without
+    rollback.  Only a failed unit or an active unit running another venv is
+    red.
+    """
+    budget = budget or Budget()
     try:
         info = installed_venv(bureau_base_path)
     except Refused as exc:
@@ -637,11 +693,12 @@ def runtime_health(bureau_base_path, expect_prefix, *, unit=UNIT,
         'LANG=C.UTF-8', 'PATH=/usr/local/bin:/usr/bin:/bin',
         'PYTHONDONTWRITEBYTECODE=1',
     ]
+    timeout = budget.timeout(HEALTH_TIMEOUT, rollback=rollback)
     probe = ['/usr/sbin/runuser', '-u', BUREAU_USER, '--', '/usr/bin/env']
     probe.extend(base_env)
     probe.extend(['/usr/bin/systemctl', '--user', 'show', '-p', 'MainPID',
                   '--value', unit])
-    code, out, _err = run_child(probe, cwd='/', timeout=30)
+    code, out, _err = run_child(probe, cwd='/', timeout=timeout)
     if code != 0:
         return {'verdict': 'non-concluant', 'venv': info['venv'],
                 'reason': 'systemctl --user illisible'}
@@ -650,22 +707,28 @@ def runtime_health(bureau_base_path, expect_prefix, *, unit=UNIT,
     except ValueError:
         return {'verdict': 'non-concluant', 'venv': info['venv'],
                 'reason': 'MainPID illisible'}
-    if pid <= 0:
-        return {'verdict': 'rouge', 'venv': info['venv'], 'pid': pid,
-                'reason': 'unité inactive'}
     state_probe = ['/usr/sbin/runuser', '-u', BUREAU_USER, '--',
                    '/usr/bin/env']
     state_probe.extend(base_env)
     state_probe.extend(['/usr/bin/systemctl', '--user', 'show', '-p',
                         'ActiveState', '--value', unit])
-    code, state_out, _err = run_child(state_probe, cwd='/', timeout=30)
+    code, state_out, _err = run_child(state_probe, cwd='/', timeout=timeout)
     if code != 0:
         return {'verdict': 'non-concluant', 'venv': info['venv'],
                 'pid': pid, 'reason': 'ActiveState illisible'}
     state = state_out.decode('utf-8', 'replace').strip()
+    if state == 'inactive':
+        return {'verdict': 'non-concluant', 'venv': info['venv'],
+                'pid': pid, 'reason': 'unité inactive (non démarrée)'}
     if state != 'active':
-        return {'verdict': 'rouge', 'venv': info['venv'], 'pid': pid,
-                'reason': 'unité %s' % (state or 'inconnue')}
+        if state == 'failed':
+            return {'verdict': 'rouge', 'venv': info['venv'], 'pid': pid,
+                    'reason': 'unité failed'}
+        return {'verdict': 'non-concluant', 'venv': info['venv'],
+                'pid': pid, 'reason': 'unité %s' % (state or 'inconnue')}
+    if pid <= 0:
+        return {'verdict': 'non-concluant', 'venv': info['venv'],
+                'pid': pid, 'reason': 'MainPID 0 sur unité active'}
     launched = proc_venv_commit(pid)
     if launched is None or not (
             launched.startswith(info['prefix'])
@@ -675,13 +738,14 @@ def runtime_health(bureau_base_path, expect_prefix, *, unit=UNIT,
     return {'verdict': 'sain', 'venv': info['venv'], 'pid': pid}
 
 
-def rollback_runtime(script, previous_name, *, bureau_base_path):
+def rollback_runtime(script, previous_name, *, bureau_base_path, budget=None):
     """Restore the runtime's previous venv and restart it, then re-check."""
+    budget = budget or Budget()
     if not previous_name:
         return {'ok': False, 'reason': 'aucun venv précédent'}
     current = current_venv_name(bureau_base_path)
     if current != previous_name:
-        code = run_installer(script, 'retour')
+        code = run_installer(script, 'retour', budget=budget, rollback=True)
         if code != 0:
             return {'ok': False, 'reason': 'retour en échec (code %s)' % code,
                     'venv': current_venv_name(bureau_base_path)}
@@ -690,7 +754,8 @@ def rollback_runtime(script, previous_name, *, bureau_base_path):
         return {'ok': False, 'reason': 'lien non rétabli',
                 'venv': restored}
     health = runtime_health(bureau_base_path,
-                            previous_name[len('venv-'):])
+                            previous_name[len('venv-'):],
+                            budget=budget, rollback=True)
     return {'ok': health.get('verdict') == 'sain',
             'venv': restored, 'health': health}
 
@@ -699,14 +764,16 @@ def rollback_runtime(script, previous_name, *, bureau_base_path):
 # VM adapter catch-up and rollback
 # ---------------------------------------------------------------------------
 
-def adapter_catchup(tag, sha):
+def adapter_catchup(tag, sha, *, budget=None):
     """Run the existing root adapter catch-up helper and parse its receipt."""
+    budget = budget or Budget()
     argv = [str(ADAPTER_HELPER)]
     if tag:
         argv.extend([tag, sha])
     else:
         argv.extend(['--staging', sha])
-    code, out, _err = run_child(argv, cwd='/', timeout=ADAPTER_TIMEOUT)
+    code, out, _err = run_child(
+        argv, cwd='/', timeout=budget.timeout(ADAPTER_TIMEOUT))
     data = {}
     try:
         lines = [line for line in out.decode('utf-8', 'replace').splitlines()
@@ -872,10 +939,11 @@ def fast_path(receipt, active, *, bureau_base_path, adapter_base_path):
 
 
 def execute(active, *, now=None, bureau_base_path=None,
-            adapter_base_path=None):
+            adapter_base_path=None, previous=None):
     """Apply one active release; return (receipt, exit_code)."""
     now = time.time() if now is None else float(now)
     base = Path(BASE)
+    budget = Budget()
     bureau_base_path = (bureau_base() if bureau_base_path is None
                         else Path(bureau_base_path))
     adapter_base_path = (Path(ADAPTER_BASE) if adapter_base_path is None
@@ -883,7 +951,7 @@ def execute(active, *, now=None, bureau_base_path=None,
     work = Path(tempfile.mkdtemp(prefix='.work-', dir=str(base)))
     os.chmod(work, 0o755)
     try:
-        fetched = verify_target(active.sha, active.tag, work)
+        fetched = verify_target(active.sha, active.tag, work, budget=budget)
         rt_installed = installed_venv(bureau_base_path)
         ad_installed = installed_venv(adapter_base_path)
         rt_state, rt_reason = update_decision(
@@ -893,66 +961,99 @@ def execute(active, *, now=None, bureau_base_path=None,
             active.sha, fetched.version, ad_installed,
             resolve=fetched.resolve, descends=fetched.descends)
 
+        restart = None
+        if isinstance(previous, dict) and previous.get('schema') == SCHEMA:
+            carried = previous.get('restart')
+            if isinstance(carried, dict) and carried.get('sha') == active.sha:
+                restart = carried
+        restart_used = restart is not None
+
         runtime = {'state': 'non-tente',
                    'venv': current_venv_name(bureau_base_path)}
         rt_red = rt_refused = rt_nonconcluant = False
         script = None
         if rt_state != 'refuse':
-            script = extract_installer(fetched, work)
+            script = extract_installer(fetched, work, budget=budget)
         if rt_state == 'install':
-            previous = rt_installed['venv'] if rt_installed else ''
-            code = run_installer(script, 'installer', active.sha)
+            previous_venv = rt_installed['venv'] if rt_installed else ''
+            restart = {'sha': active.sha, 'at': now, 'step': 'installer'}
+            code = run_installer(script, 'installer', active.sha,
+                                 budget=budget)
             if code != 0:
-                rolled = rollback_runtime(script, previous,
-                                          bureau_base_path=bureau_base_path)
+                rolled = rollback_runtime(script, previous_venv,
+                                          bureau_base_path=bureau_base_path,
+                                          budget=budget)
                 runtime = {'state': 'retour' if rolled.get('ok') else 'echec',
                            'venv': current_venv_name(bureau_base_path),
-                           'previous': previous, 'detail': 'installateur code %s' % code,
+                           'previous': previous_venv,
+                           'detail': 'installateur code %s' % code,
                            'rollback': rolled}
                 rt_red = True
             else:
-                health = runtime_health(bureau_base_path, active.sha[:12])
+                health = runtime_health(bureau_base_path, active.sha[:12],
+                                        budget=budget)
                 if health.get('verdict') == 'sain':
                     runtime = {'state': 'installe',
                                'venv': current_venv_name(bureau_base_path),
-                               'previous': previous, 'health': health}
+                               'previous': previous_venv, 'health': health}
                 elif health.get('verdict') == 'rouge':
-                    rolled = rollback_runtime(script, previous,
-                                              bureau_base_path=bureau_base_path)
+                    rolled = rollback_runtime(
+                        script, previous_venv,
+                        bureau_base_path=bureau_base_path, budget=budget)
                     runtime = {
                         'state': 'retour' if rolled.get('ok') else 'echec',
                         'venv': current_venv_name(bureau_base_path),
-                        'previous': previous, 'health': health,
+                        'previous': previous_venv, 'health': health,
                         'rollback': rolled}
                     rt_red = True
                 else:
                     runtime = {'state': 'installe',
                                'venv': current_venv_name(bureau_base_path),
-                               'previous': previous, 'health': health}
+                               'previous': previous_venv, 'health': health}
                     rt_nonconcluant = True
         elif rt_state in ('already', 'conserve'):
             expected = rt_installed['prefix'] if rt_installed else ''
-            health = runtime_health(bureau_base_path, expected)
+            health = runtime_health(bureau_base_path, expected, budget=budget)
             if health.get('verdict') == 'sain':
                 runtime = {'state': 'deja' if rt_state == 'already'
                            else 'conserve',
                            'venv': current_venv_name(bureau_base_path),
                            'health': health, 'detail': rt_reason}
             elif health.get('verdict') == 'rouge':
-                code = run_installer(script, 'relancer')
-                health2 = runtime_health(bureau_base_path, expected)
-                if code == 0 and health2.get('verdict') == 'sain':
-                    runtime = {
-                        'state': 'relance',
-                        'venv': current_venv_name(bureau_base_path),
-                        'health': health2, 'detail': rt_reason}
-                else:
+                if restart_used:
                     runtime = {
                         'state': 'sante-ko',
                         'venv': current_venv_name(bureau_base_path),
-                        'health': health2, 'detail': 'relance code %s' % code}
-                    rt_red = health2.get('verdict') == 'rouge'
-                    rt_nonconcluant = not rt_red
+                        'health': health,
+                        'detail': 'unité déjà relancée pour ce commit : '
+                                  'pas de nouveau redémarrage'}
+                    rt_red = True
+                else:
+                    code = run_installer(script, 'relancer', budget=budget)
+                    restart = {'sha': active.sha, 'at': now,
+                               'step': 'relancer'}
+                    health2 = runtime_health(bureau_base_path, expected,
+                                             budget=budget)
+                    if code == 0 and health2.get('verdict') == 'sain':
+                        runtime = {
+                            'state': 'relance',
+                            'venv': current_venv_name(bureau_base_path),
+                            'health': health2, 'detail': rt_reason}
+                    elif health2.get('verdict') == 'rouge':
+                        runtime = {
+                            'state': 'sante-ko',
+                            'venv': current_venv_name(bureau_base_path),
+                            'health': health2,
+                            'detail': 'relance code %s' % code}
+                        rt_red = True
+                    else:
+                        runtime = {
+                            'state': 'deja' if rt_state == 'already'
+                            else 'conserve',
+                            'venv': current_venv_name(bureau_base_path),
+                            'health': health2,
+                            'detail': 'relance code %s' % code}
+                        rt_nonconcluant = True
             else:
                 runtime = {'state': 'deja' if rt_state == 'already'
                            else 'conserve',
@@ -983,28 +1084,29 @@ def execute(active, *, now=None, bureau_base_path=None,
                        'detail': ad_reason}
         else:
             snapshot = snapshot_adapter(adapter_base_path)
-            previous = ad_installed['venv'] if ad_installed else ''
-            parsed = adapter_catchup(active.tag, active.sha)
+            previous_adapter = ad_installed['venv'] if ad_installed else ''
+            parsed = adapter_catchup(active.tag, active.sha, budget=budget)
             verdict = parsed.get('verdict')
             if verdict in ('ok', 'sante-sans-objet'):
                 adapter = {'state': 'installe', 'verdict': verdict,
                            'venv': current_venv_name(adapter_base_path),
-                           'previous': previous,
+                           'previous': previous_adapter,
                            'health': parsed.get('health')}
             elif verdict == 'sante-ko':
                 rolled = rollback_adapter(
-                    previous, snapshot, base=adapter_base_path)
+                    previous_adapter, snapshot, base=adapter_base_path)
                 adapter = {
                     'state': 'retour' if rolled.get('ok') else 'echec',
                     'verdict': verdict,
                     'venv': current_venv_name(adapter_base_path),
-                    'previous': previous, 'health': parsed.get('health'),
+                    'previous': previous_adapter,
+                    'health': parsed.get('health'),
                     'rollback': rolled}
                 ad_red = True
             elif verdict == 'sante-non-concluante':
                 adapter = {'state': 'installe', 'verdict': verdict,
                            'venv': current_venv_name(adapter_base_path),
-                           'previous': previous,
+                           'previous': previous_adapter,
                            'health': parsed.get('health')}
                 ad_nonconcluant = True
             elif verdict == 'refus':
@@ -1034,11 +1136,16 @@ def execute(active, *, now=None, bureau_base_path=None,
         receipt = {
             'schema': SCHEMA, 'verdict': verdict, 'at': now,
             'sha': active.sha, 'version': fetched.version,
-            'tag': active.tag or '', 'anchor': 'release' if active.tag else 'staging',
+            'tag': active.tag or '',
+            'anchor': 'release' if active.tag else 'staging',
             'runtime': runtime, 'adapter': adapter,
             'rollback': (runtime.get('state') == 'retour'
                          or adapter.get('state') == 'retour'),
         }
+        if restart is not None:
+            receipt['restart'] = restart
+        if verdict == 'sante-ko':
+            receipt['red'] = True
         return receipt, code
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -1083,18 +1190,48 @@ def _emit(value, *, receipt=True):
     print(json.dumps(value, ensure_ascii=False, sort_keys=True), flush=True)
 
 
+def retry_wait(previous, sha, *, now, force=False):
+    """Whether an identical failed commit must wait before a new attempt.
+
+    Returns the report reason, or None when a pass may proceed.  A red
+    health attempt (rollback or relancer) waits LONG_RETRY_S so the same
+    commit is never reinstalled/restarted every 15 minutes; a refusal or a
+    non-conclusive observation waits RETRY_S (no full clone every minute).
+    """
+    if force or not isinstance(previous, dict):
+        return None
+    if previous.get('schema') != SCHEMA or previous.get('sha') != sha:
+        return None
+    verdict = previous.get('verdict')
+    if verdict == 'sante-ko' or previous.get('red') is True:
+        wait = LONG_RETRY_S
+    elif verdict in ('refus', 'sante-non-concluante'):
+        wait = RETRY_S
+    else:
+        return None
+    at = previous.get('at')
+    if not isinstance(at, (int, float)):
+        return None
+    if float(now) - float(at) < wait:
+        return ('nouvel essai différé après santé rouge'
+                if wait == LONG_RETRY_S else 'nouvel essai après échec')
+    return None
+
+
 def run_locked(*, force=False):
     try:
         active = read_active_release()
     except (Refused, OSError, ValueError):
         value = {'schema': SCHEMA, 'verdict': 'sante-non-concluante',
                  'at': time.time(), 'detail': 'release active illisible'}
-        _emit(value)
+        # A transient read failure never overwrites the last receipt: the
+        # retry delay of a previous red health must survive it.
+        _emit(value, receipt=False)
         return 3
     if active is None:
         value = {'schema': SCHEMA, 'verdict': 'sante-non-concluante',
                  'at': time.time(), 'detail': 'aucune release active attestée'}
-        _emit(value)
+        _emit(value, receipt=False)
         return 3
     previous = read_receipt()
     bureau_path = bureau_base()
@@ -1104,20 +1241,16 @@ def run_locked(*, force=False):
                           'sha': active.sha, 'already': True},
                          ensure_ascii=False, sort_keys=True), flush=True)
         return 0
-    if (not force and isinstance(previous, dict)
-            and previous.get('schema') == SCHEMA
-            and previous.get('sha') == active.sha
-            and previous.get('verdict') in ('sante-ko', 'refus')):
-        at = previous.get('at')
-        if isinstance(at, (int, float)) and time.time() - float(at) < RETRY_S:
-            print(json.dumps({'schema': SCHEMA, 'verdict': 'reporte',
-                              'sha': active.sha,
-                              'detail': 'nouvel essai après échec'},
-                             ensure_ascii=False, sort_keys=True), flush=True)
-            return 0
+    wait = retry_wait(previous, active.sha, now=time.time(), force=force)
+    if wait is not None:
+        print(json.dumps({'schema': SCHEMA, 'verdict': 'reporte',
+                          'sha': active.sha, 'detail': wait},
+                         ensure_ascii=False, sort_keys=True), flush=True)
+        return 0
     try:
         receipt, code = execute(active, bureau_base_path=bureau_path,
-                                adapter_base_path=ADAPTER_BASE)
+                                adapter_base_path=ADAPTER_BASE,
+                                previous=previous)
     except Refused as exc:
         receipt = {
             'schema': SCHEMA, 'verdict': 'refus', 'at': time.time(),
@@ -1125,6 +1258,13 @@ def run_locked(*, force=False):
             'anchor': 'release' if active.tag else 'staging',
             'detail': str(exc)[:300],
         }
+        if (isinstance(previous, dict) and previous.get('schema') == SCHEMA
+                and previous.get('sha') == active.sha):
+            if isinstance(previous.get('restart'), dict):
+                receipt['restart'] = previous['restart']
+            if previous.get('verdict') == 'sante-ko' or previous.get(
+                    'red') is True:
+                receipt['red'] = True
         code = 1
     _emit(receipt)
     return code

@@ -221,11 +221,15 @@ rattrapage manuel :
   release unique sur le commit attesté, ou tête verte ancêtre de `main`),
   comme `adapter-catchup.py` ;
 - elle ne redescend jamais sous la version ou le commit en place (version
-  numérique, ascendance Git) ; un composant déjà en avance reste intact ;
+  numérique, ascendance Git) ; un commit installé introuvable sans preuve de
+  filiation est refusé (aucune acceptation sur la seule version numérique) ;
+  un composant déjà en avance reste intact ;
 - elle installe le runtime du bureau avec l'`installer-bureau-goal.sh` extrait
   du **commit vérifié**, exécuté sous le compte `bureau` (jamais root), puis
   contrôle que l'unité `ameesh-runner-agent@bureau.service` est active et que
-  son MainPID porte le `venv-<sha12>` cible ;
+  son MainPID porte le `venv-<sha12>` cible ; une unité `inactive` (MainPID 0,
+  non démarrée) est un constat **non concluant** : le lien `venv` sur la cible
+  est conservé, sans retour arrière ;
 - elle lance le helper root existant
   `/usr/local/sbin/ameesh-vm-adapter-catchup` (forme `vX.Y.Z <sha>` quand
   l'attestation porte l'étiquette, sinon `--staging <sha>`) ;
@@ -233,9 +237,18 @@ rattrapage manuel :
   l'installateur pour le runtime, lien `venv-previous` et copies root
   précédentes pour l'adaptateur. Un reçu de santé non concluant est consigné
   sans bloquer (§3) ;
+- chaque passage est borné globalement : 70 min de travail puis 10 min
+  réservées aux retours arrière (le helper coupe ses enfants à l'échéance et
+  tue leur groupe de processus) ; l'unité porte `TimeoutStartSec=90min`,
+  au-dessus de ces 80 min, pour ne jamais interrompre un retour arrière ;
 - elle écrit son reçu borné dans `/opt/ameesh-bureau-goal-catchup/catchup.json`
   (verdict `ok`, `sante-ko`, `sante-non-concluante` ou `refus`, détail des
-  deux composants). Un même commit en échec n'est retenté qu'après 15 min.
+  deux composants). Un même commit en `refus` ou non concluant n'est retenté
+  qu'après 15 min ; un même commit en santé rouge (retour arrière ou relance
+  en échec) n'est retenté qu'après 6 h ou sur un nouveau commit attesté, et
+  l'unité du bureau n'est jamais relancée plus d'une fois pour un même
+  commit. Un échec transitoire de lecture de la base n'écrase pas le reçu
+  (le report en cours est conservé).
 
 Le lot `#10438` (`empreinte:ameesh:deploiement:…`) ne s'ouvre plus que si
 l'automatisme échoue au-delà de sa borne : la minuterie passe chaque minute
