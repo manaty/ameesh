@@ -1247,6 +1247,28 @@ class CollectionTest(unittest.TestCase):
                 self.assertIn("lot with issue_ref", text)
         self.assertIn("information → lot note and wake its author", texts["digest"])
         self.assertIn("question → answer on the ticket", texts["instruction"])
+        for name, text in texts.items():
+            with self.subTest(closure_rule=name):
+                self.assertIn("not proof while the ticket stays open", text)
+        for name in ("reminder", "escalation"):
+            with self.subTest(proof_rule=name):
+                self.assertIn("only once the ticket is actually closed",
+                              texts[name])
+
+    def test_closure_claim_detection_keeps_ordinary_answers_distinct(self):
+        for text in (
+                "Duplicate of #6474, fixed by lot #8268 and delivered in 1.74.0",
+                "Fixed on main, released in v1.74.0",
+                "Doublon de #6474, corrigé en 1.74.0",
+                "Corrigé dans la version 1.74.0, livré en production"):
+            with self.subTest(closure=text):
+                self.assertTrue(watch.CLOSURE_CLAIM.search(text))
+        for text in (
+                "Answered: the setting lives in the project card",
+                "Please retry with the new flag and tell us the result",
+                "Merci, voici l'information demandée"):
+            with self.subTest(ordinary=text):
+                self.assertIsNone(watch.CLOSURE_CLAIM.search(text))
 
     def test_digest_is_bounded_and_every_entry_keeps_its_link(self):
         events = watch.collect(Api([issue(n) for n in range(1, 4)]), SUB, NOW)

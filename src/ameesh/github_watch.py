@@ -572,8 +572,26 @@ CLOSURE_RULE = (
     "duplicate of an already fixed/delivered ticket or fixed in a released version → "
     "close the ticket (state_reason not_planned for a duplicate, completed for a "
     "delivered fix) with a brief final comment naming the canonical ticket or "
-    "version, never a comment alone; if the fix is not delivered yet, create or link "
-    "a lot with issue_ref so the mirror closes the ticket on delivery")
+    "version, never a comment alone (a closure reply is not proof while the ticket "
+    "stays open); if the fix is not delivered yet, create or link a lot with "
+    "issue_ref so the mirror closes the ticket on delivery")
+
+#: #11608 : une réponse qui annonce un doublon ou un correctif livré ne prouve
+#: le traitement que si le ticket est effectivement fermé (ou rattaché à un lot
+#: portant son issue_ref) ; sinon le suivi continue, relance et escalade
+#: comprises. Les réponses ordinaires (informations, questions) restent une
+#: preuve sans lecture supplémentaire de l'état du ticket.
+CLOSURE_CLAIM = re.compile(
+    r"(?i)(?:"
+    r"\b(?:duplicate|duplicated|doublon|doublonne)\b"
+    r"|\b(?:already|d[ée]j[àa])\s+(?:fixed|corrected|delivered|corrig[ée]e?s?|"
+    r"livr[ée]e?s?)\b"
+    r"|\b(?:fixed|corrected|resolved|delivered|shipped|corrig[ée]e?s?|"
+    r"r[ée]solu(?:e)?s?|livr[ée]e?s?|publi[ée]e?s?)\s+"
+    r"(?:in|by|on|as|with|dans|par|en|sur)\b"
+    r"|\b(?:released|merged)\s+(?:in|as|into)\b"
+    r"|\b(?:clos(?:e|ed|ing)|cl[ôo]tur[ée]e?s?)\s+(?:this|the|it|as|#\d+)\b"
+    r")")
 
 
 def _actions(issue_ref, *, plural=False):
@@ -949,7 +967,8 @@ PROOF_RULE = (
     "Proof read by ameesh on every pass: a lot carrying the issue_ref (for a comment, "
     "a lot created after its delivery), a lot note citing the input's URL, or a mesh "
     "reply on the ticket (" + REPLY_MARKER + ", or a `gh` comment from a turn) posted "
-    "after the delivery.")
+    "after the delivery; a reply announcing a duplicate or a delivered fix is proof "
+    "only once the ticket is actually closed (or a lot carries its issue_ref).")
 
 
 def reminder(entries, now):
@@ -974,11 +993,27 @@ def escalation(project, entries, now):
     return "\n".join(lines)
 
 
+def _ticket_state(api, entry, cache):
+    """Ticket state read once per issue and pass; None when unreadable."""
+    repo, _, number = entry["issue_ref"].rpartition("#")
+    key = ("state", repo, number)
+    if key not in cache:
+        try:
+            row = api.get("/repos/%s/issues/%s" % (repo, number), ttl=0)
+        except Exception:  # noqa: BLE001 - unreadable: retried next pass
+            row = None
+        cache[key] = row.get("state") if isinstance(row, dict) else None
+    return cache[key]
+
+
 def _mesh_reply(api, entry, cache):
     """A ticket comment carrying the reply marker, posted after the delivery.
 
-    One read per issue and pass (``cache``); None when the read failed, so the
-    caller neither resolves nor counts the input as proven.
+    A closure reply (duplicate, delivered fix) only proves the input processed
+    once the ticket is actually closed; while it stays open the follow-up keeps
+    going until closure or a lot carrying its issue_ref (#11608). Ordinary
+    replies remain proof. One read per issue and pass (``cache``); None when the
+    read failed, so the caller neither resolves nor counts the input as proven.
     """
     repo, _, number = entry["issue_ref"].rpartition("#")
     key = (repo, number)
@@ -997,6 +1032,12 @@ def _mesh_reply(api, entry, cache):
         body = (row.get("body") or "") if isinstance(row, dict) else ""
         if ((REPLY_MARKER in body or MANUAL_MARKER.search(body))
                 and str(row.get("created_at") or "") >= since):
+            if CLOSURE_CLAIM.search(body):
+                state = _ticket_state(api, entry, cache)
+                if state is None:
+                    return None
+                if state != "closed":
+                    continue
             return "mesh reply %s" % (row.get("html_url") or entry["issue_ref"])
     return ""
 
