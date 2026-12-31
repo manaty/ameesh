@@ -67,6 +67,92 @@ Le rapport est écrit par défaut dans un dossier `mktemp` et affiché à la fin
 `--rapport DOSSIER` fixe le dossier ; `--etat DOSSIER` fixe l'état du banc (le
 défaut est sous `$TMPDIR`). `--garder` laisse le banc monté après l'exercice.
 
+## Adoption depuis EP8.3 et veille expérimentale
+
+Avec l'image du banc déjà construite, lancer depuis la racine du dépôt :
+
+```bash
+ameesh heavy -- deploy/serveur/patroni/banc/ep83.sh
+```
+
+`BANC_IMAGE` permet de choisir l'image ; le défaut est
+`ameesh-banc-grappe:6902`. Le script exige `TMPDIR`, crée trois conteneurs et
+un réseau privés, puis les supprime à la sortie. Il initialise un primaire
+PostgreSQL et deux répliques avant de lancer les vraies phases d'adoption,
+vérifie la grappe et une donnée écrite avant adoption, puis étudie la pause
+Patroni, la veille avec un seul nœud et le réveil. Les services systemd sont
+simulés uniquement dans ces conteneurs ; l'authentification initiale est
+volontairement permissive. Ce banc ne qualifie ni le système d'exploitation
+des hôtes réels ni leurs configurations de sécurité.
+
+La topologie de cet essai diffère de la topologie livrée : `banc-3`, qui
+joue le hub, est candidat au lieu d'être `nofailover`, et le primaire préféré
+est `banc-2`. Le banc adopte et conserve le hub primaire malgré cette préférence.
+Cette topologie ne lève donc pas
+le blocage de #6959 et ne constitue pas un plan à exécuter. Sur le banc, une
+pause seule laisse le commit ordinaire attendre le standby synchrone après
+l'arrêt des deux autres nœuds. L'essai d'un commit explicitement local sert à
+observer le réveil : il ne conserve pas la garantie de réplication pendant la
+veille. Le vrai `mode-veille.sh entrer` est aussi exercé avec un adaptateur
+`pg_ctlcluster` propre au conteneur : il refuse l'entrée car la liste
+synchrone reste tenue par un autre gestionnaire. Ce refus ne constitue pas
+une intégration fonctionnelle avec Patroni. Une seconde expérience désactive
+la gestion synchrone de Patroni avec quorum, appelle le vrai `entrer` avec une
+table de tours jetable vide, puis met Patroni en pause : après l'arrêt des
+deux répliques et 40 secondes, un commit ordinaire réussit. La durabilité est
+réduite pendant cette période. Une tentative de `sortir` sans réplique est
+refusée avec son diagnostic ; l'état reste en veille, la liste synchrone
+reste vide et une nouvelle écriture ordinaire réussit. Le second réveil rétablit ensuite le quorum et les
+répliques, appelle le vrai `sortir`, reprend Patroni et réactive son mode
+synchrone ; la grappe et les témoins écrits en veille sont vérifiés sur les
+trois nœuds. Au premier réveil, le banc vérifie le
+quorum, la présence de `standby.signal` et l'identifiant système PostgreSQL
+des deux répliques avant leur démarrage, avec des cas négatifs. Ces contrôles
+ne prouvent ni la compatibilité des timelines ni la clôture d'un ancien
+primaire. La révision de la
+topologie, l'articulation des
+deux gestionnaires de la liste synchrone, la clôture des anciens primaires et
+les pannes du hub ou des répliques exigent encore une étude et une décision
+avant toute adoption réelle.
+
+### Conditions d'un plan compatible avec la veille
+
+Ce qui suit décrit les preuves à obtenir, pas une procédure autorisée sur la
+grappe réelle. L'adoption doit se faire hors veille, avec les deux agents
+allumés et le déclencheur de veille suspendu jusqu'à validation du cycle
+complet. Le hub doit rester primaire : sa qualification comme leader Patroni
+et les conséquences d'un changement de topologie restent à décider et tester.
+Les contrôles d'adoption devront vérifier cette topologie approuvée, l'identité
+de la grappe, le quorum et l'absence d'un autre primaire avant tout geste.
+
+Avant l'arrêt des agents, il faut une transition coordonnée entre Patroni et
+le mode veille qui rende les écritures disponibles, précise la durabilité
+acceptée pendant la veille et refuse l'arrêt si elle échoue. La pause seule ne
+satisfait pas cette condition sur ce banc ; l'engagement local de l'essai ne
+constitue pas une politique de durabilité approuvée. Il faut également une
+sauvegarde et une procédure de retour à EP8.3 compatibles avec l'état atteint.
+
+La piste à qualifier est la suivante : hors veille et avec quorum, désactiver
+le mode synchrone dynamique de Patroni, faire exécuter l'entrée en veille
+EP8.3 et vérifier que la liste synchrone est vide ; mettre ensuite Patroni
+en pause avant l'arrêt des agents. Si une étape échoue, ne pas arrêter les
+agents et remettre les deux gestionnaires dans un état synchrone cohérent.
+Le banc confirme seulement le chemin nominal et le refus d'une sortie sans
+réplique : il ne prouve pas la sûreté de toutes les interruptions de cette
+transition. Une panne pendant la veille laisse les écritures sans copie
+synchrone ; la perte admissible doit être décidée avant toute application.
+
+Au réveil, rétablir d'abord le quorum, vérifier l'identité et la timeline des
+nœuds et s'assurer qu'aucun ancien primaire ne peut écrire. Rejoindre ensuite
+les répliques, vérifier leur flux et leur rattrapage, puis reprendre la gestion
+Patroni et rétablir la contrainte synchrone avant de réactiver la veille
+automatique. Chaque étape doit refuser toute ambiguïté et être éprouvée en
+cas de panne ou d'interruption ; le seul `standby.signal` ne suffit pas.
+En particulier, une sortie sans réplique doit conserver la veille et ne pas
+activer une liste synchrone bloquante, comme observé sur le banc. Les
+vérificateurs opérationnels et les reprises après interruption restent à
+construire avant de lever le hold du geste réel #6959.
+
 ## Topologie du banc
 
 | Nœud | Adresse du banc | Rôle | Priorité Patroni | Tags |
