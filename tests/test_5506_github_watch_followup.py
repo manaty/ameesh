@@ -161,6 +161,29 @@ class FollowUpTest(PgTestCase):
         self.assertEqual(row["proof"],
                          "mesh reply https://github.com/acme/app/issues/1#issuecomment-99")
 
+    def test_ordinary_then_closure_reply_waits_for_ticket_closure(self):
+        # #11608: all relevant replies are examined together; an earlier
+        # ordinary answer must not hide a later duplicate/fixed reply on an
+        # open ticket.
+        api = RepliesApi([issue()], replies=[
+            dict(body="Answered: here is the workaround " + watch.REPLY_MARKER,
+                 created_at=watch.iso(NOW + 300),
+                 html_url="https://github.com/acme/app/issues/1#issuecomment-98"),
+            dict(body="Duplicate of #6474, fixed in 1.74.0 " + watch.REPLY_MARKER,
+                 created_at=watch.iso(NOW + 600),
+                 html_url="https://github.com/acme/app/issues/1#issuecomment-99")])
+        self.tick(api, NOW)
+        self.tick(api, NOW + H + 1)
+        row = self.pending()[("issue", 1)]
+        self.assertIsNone(row["resolved_at"])
+        self.assertEqual(len(self.follow_ups("watcher", "reminder")), 1)
+        api.issue_states[1] = "closed"
+        self.tick(api, NOW + H + 1 + watch.FOLLOW_UP_EVERY)
+        row = self.pending()[("issue", 1)]
+        self.assertIsNotNone(row["resolved_at"])
+        self.assertEqual(row["proof"],
+                         "mesh reply https://github.com/acme/app/issues/1#issuecomment-98")
+
     def test_closure_reply_is_settled_by_a_lot_with_issue_ref(self):
         api = RepliesApi([issue()], replies=[
             dict(body="Doublon de #6474, corrigé en 1.74.0 " + watch.REPLY_MARKER,

@@ -576,11 +576,12 @@ CLOSURE_RULE = (
     "stays open); if the fix is not delivered yet, create or link a lot with "
     "issue_ref so the mirror closes the ticket on delivery")
 
-#: #11608 : une réponse qui annonce un doublon ou un correctif livré ne prouve
-#: le traitement que si le ticket est effectivement fermé (ou rattaché à un lot
-#: portant son issue_ref) ; sinon le suivi continue, relance et escalade
-#: comprises. Les réponses ordinaires (informations, questions) restent une
-#: preuve sans lecture supplémentaire de l'état du ticket.
+#: #11608 : parmi les réponses marquées postérieures à la remise, si l'une
+#: annonce un doublon ou un correctif livré, elle ne prouve le traitement que si
+#: le ticket est effectivement fermé (ou rattaché à un lot portant son
+#: issue_ref) ; sinon le suivi continue, relance et escalade comprises, même
+#: après une réponse ordinaire antérieure. Les réponses ordinaires seules
+#: restent une preuve sans lecture supplémentaire de l'état du ticket.
 CLOSURE_CLAIM = re.compile(
     r"(?i)(?:"
     r"\b(?:duplicate|duplicated|doublon|doublonne)\b"
@@ -967,7 +968,7 @@ PROOF_RULE = (
     "Proof read by ameesh on every pass: a lot carrying the issue_ref (for a comment, "
     "a lot created after its delivery), a lot note citing the input's URL, or a mesh "
     "reply on the ticket (" + REPLY_MARKER + ", or a `gh` comment from a turn) posted "
-    "after the delivery; a reply announcing a duplicate or a delivered fix is proof "
+    "after the delivery; any reply announcing a duplicate or a delivered fix is proof "
     "only once the ticket is actually closed (or a lot carries its issue_ref).")
 
 
@@ -1009,11 +1010,14 @@ def _ticket_state(api, entry, cache):
 def _mesh_reply(api, entry, cache):
     """A ticket comment carrying the reply marker, posted after the delivery.
 
-    A closure reply (duplicate, delivered fix) only proves the input processed
-    once the ticket is actually closed; while it stays open the follow-up keeps
-    going until closure or a lot carrying its issue_ref (#11608). Ordinary
-    replies remain proof. One read per issue and pass (``cache``); None when the
-    read failed, so the caller neither resolves nor counts the input as proven.
+    All relevant replies are examined together: if any announces a duplicate
+    or a delivered fix, it only proves the input processed once the ticket is
+    actually closed; while it stays open the follow-up keeps going until
+    closure or a lot carrying its issue_ref (#11608), even when an earlier
+    marked reply was an ordinary answer. Without any closure reply, ordinary
+    replies remain proof. One read per issue and pass (``cache``); None when
+    the read failed, so the caller neither resolves nor counts the input as
+    proven.
     """
     repo, _, number = entry["issue_ref"].rpartition("#")
     key = (repo, number)
@@ -1028,18 +1032,25 @@ def _mesh_reply(api, entry, cache):
     if rows is None:
         return None
     since = iso(float(entry["delivered_at"]))
+    marked, closure = [], False
     for row in rows:
-        body = (row.get("body") or "") if isinstance(row, dict) else ""
+        if not isinstance(row, dict):
+            continue
+        body = row.get("body") or ""
         if ((REPLY_MARKER in body or MANUAL_MARKER.search(body))
                 and str(row.get("created_at") or "") >= since):
-            if CLOSURE_CLAIM.search(body):
-                state = _ticket_state(api, entry, cache)
-                if state is None:
-                    return None
-                if state != "closed":
-                    continue
-            return "mesh reply %s" % (row.get("html_url") or entry["issue_ref"])
-    return ""
+            marked.append(row)
+            closure = closure or bool(CLOSURE_CLAIM.search(body))
+    if not marked:
+        return ""
+    if closure:
+        state = _ticket_state(api, entry, cache)
+        if state is None:
+            return None
+        if state != "closed":
+            return ""
+    first = marked[0]
+    return "mesh reply %s" % (first.get("html_url") or entry["issue_ref"])
 
 
 def follow_up(db, cfg, declared, now, *, api=None, log=None, blocked=()):
