@@ -218,6 +218,88 @@ class ReconciliationMailTest(unittest.TestCase):
         third.assert_not_called()
 
 
+    def test_echec_total_de_la_mise_a_jour_reprend_apres_rechargement(self):
+        """Relecture #60752 : si tous les envois échouent, l'intention de mise
+        à jour reste sur disque et le passage suivant, après rechargement du
+        fichier, reprend l'envoi au lieu de classer la réconciliation
+        inchangée."""
+        cfg = self.cfg()
+        project = self.project(cfg)
+        state = {"schema": release_cutoff.SCHEMA, "projects": {}}
+        slot = release_cutoff.project_state(state, "ameesh")
+        self.finish(
+            cfg, project, state, slot, report("released"), queued("req-1"),
+            send_effect=[{"bureau": True, "mesh-design": True}])
+        failed_send, _ = self.finish(
+            cfg, project, state, slot, report("reconciled"), queued("req-2"),
+            send_effect=[{"bureau": False, "mesh-design": False}])
+        self.assertEqual(failed_send.call_count, 1)
+        # The reconciliation memory moved to req-2, and the pending update
+        # intent was persisted before the failed send.
+        reloaded = release_cutoff.load_state(cfg)
+        rslot = release_cutoff.project_state(reloaded, "ameesh")
+        self.assertEqual(
+            rslot["reconciliations"]["2.60.11"]["staging_request"], "req-2")
+        pending = rslot["reconciliation_notices"]["2.60.11"]
+        self.assertEqual(pending["changes"],
+                         ["staging repris (demande req-2)"])
+        self.assertEqual(pending["recipients"], [])
+        # Fresh process: finish reads the reloaded state and resumes.
+        retry_send, retry = self.finish(
+            cfg, project, reloaded, rslot, report("reconciled"),
+            queued("req-2"),
+            send_effect=[{"bureau": True, "mesh-design": True}])
+        self.assertEqual(retry_send.call_count, 1)
+        self.assertNotIn("only", retry_send.call_args.kwargs)
+        self.assertIn("Mise à jour", retry_send.call_args.args[3])
+        saved = self.stored(retry)
+        self.assertEqual(saved["reconciliation"]["state"], "update")
+        self.assertEqual(
+            sorted(rslot["reconciliation_notices"]["2.60.11"]["recipients"]),
+            sorted(RECIPIENTS))
+        quiet_send, _ = self.finish(
+            cfg, project, reloaded, rslot, report("reconciled"),
+            queued("req-2"))
+        quiet_send.assert_not_called()
+
+    def test_interruption_entre_envoi_et_temoin_reprend_la_mise_a_jour(self):
+        """Relecture #60752 : une chute entre l'envoi et l'écriture du témoin
+        laisse l'intention sur disque ; la reprise renvoie la mise à jour une
+        fois (au moins une fois, borné à la fenêtre de panne), puis silence."""
+        cfg = self.cfg()
+        project = self.project(cfg)
+        state = {"schema": release_cutoff.SCHEMA, "projects": {}}
+        slot = release_cutoff.project_state(state, "ameesh")
+        self.finish(
+            cfg, project, state, slot, report("released"), queued("req-1"),
+            send_effect=[{"bureau": True, "mesh-design": True}])
+        crash = RuntimeError("chute entre envoi et témoin")
+        with mock.patch.object(release_cutoff, "record_release_notice",
+                               side_effect=crash):
+            with self.assertRaises(RuntimeError):
+                self.finish(
+                    cfg, project, state, slot, report("reconciled"),
+                    queued("req-2"),
+                    send_effect=[{"bureau": True, "mesh-design": True}])
+        # On disk, the intent is still pending with no recipient witnessed.
+        reloaded = release_cutoff.load_state(cfg)
+        rslot = release_cutoff.project_state(reloaded, "ameesh")
+        pending = rslot["reconciliation_notices"]["2.60.11"]
+        self.assertEqual(pending["recipients"], [])
+        self.assertEqual(pending["changes"],
+                         ["staging repris (demande req-2)"])
+        retry_send, _ = self.finish(
+            cfg, project, reloaded, rslot, report("reconciled"),
+            queued("req-2"),
+            send_effect=[{"bureau": True, "mesh-design": True}])
+        self.assertEqual(retry_send.call_count, 1)
+        self.assertIn("Mise à jour", retry_send.call_args.args[3])
+        quiet_send, _ = self.finish(
+            cfg, project, reloaded, rslot, report("reconciled"),
+            queued("req-2"))
+        quiet_send.assert_not_called()
+
+
 class CutoffThenReconcileTest(ReleaseFixtureMixin, unittest.TestCase):
     """Une coupure réelle suivie d'une réconciliation du même tag ne produit
     qu'un courrier, et l'écart de réconciliation est dans le rapport JSON."""

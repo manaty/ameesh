@@ -4928,7 +4928,8 @@ def _remember_reconciliation(slot: dict, version: str, meta: dict) -> None:
             entry[key] = meta[key]
     entries[version] = entry
     while len(entries) > RECONCILIATION_KEEP:
-        del entries[next(iter(entries))]
+        victim = next(key for key in entries if key != version)
+        del entries[victim]
 
 
 def _legacy_announced(slot: dict, version: str, report: dict, at: float) -> bool:
@@ -4972,6 +4973,29 @@ def _update_prefix(report: dict, changes: list[str]) -> str:
                "; ".join(changes)))
 
 
+def _remember_update_intent(slot: dict, version: str, report: dict,
+                            changes: list[str]) -> dict:
+    """#11589: persist the update intent before any delivery.
+
+    A new change set (signature) resets the served recipients; retrying the
+    same signature keeps them so only the missing recipients are mailed.
+    """
+    version = str(version or "").strip()
+    signature = "%s|%s" % (report.get("tag") or "", ";".join(changes))
+    entries = slot.get(RECONCILIATION_NOTICES_KEY)
+    if not isinstance(entries, dict):
+        entries = {}
+        slot[RECONCILIATION_NOTICES_KEY] = entries
+    entry = entries.get(version)
+    if not isinstance(entry, dict) or entry.get("signature") != signature:
+        entry = {"signature": signature, "changes": list(changes), "recipients": []}
+        entries[version] = entry
+    while len(entries) > RECONCILIATION_KEEP:
+        victim = next(key for key in entries if key != version)
+        del entries[victim]
+    return entry
+
+
 def send_reconciliation_update(cfg, db, project: ProjectRelease, state: dict,
                                slot: dict, report: dict, body: str,
                                changes: list[str]) -> dict:
@@ -4982,24 +5006,28 @@ def send_reconciliation_update(cfg, db, project: ProjectRelease, state: dict,
     changed something (staging relaunched or resumed, notes regenerated)
     says so as an update. A partial delivery retries only the missing
     recipients for the same change set.
+
+    Delivery strategy (relecture #60752): the pending update is written to
+    disk before the first send, so a total delivery failure or a crash before
+    the witness leaves the intent readable on the next pass after reload and
+    the update resumes. The witness is written only after a successful send;
+    an interruption between the send and that write repeats the update on
+    recovery (at-least-once, bounded to the crash window) rather than losing
+    it, and the body marks it as an update, never as a second release notice.
     """
     version = str(report.get("version") or "").strip()
     if version in ("", "?"):
         return send_report(cfg, db, project, body, report, urgent=False, info=True)
-    signature = "%s|%s" % (report.get("tag") or "", ";".join(changes))
-    entries = slot.get(RECONCILIATION_NOTICES_KEY)
-    if not isinstance(entries, dict):
-        entries = {}
-        slot[RECONCILIATION_NOTICES_KEY] = entries
-    entry = entries.get(version)
-    if not isinstance(entry, dict) or entry.get("signature") != signature:
-        entry = {"signature": signature, "changes": list(changes), "recipients": []}
-        entries[version] = entry
+    if not changes:
+        return {}
+    entry = _remember_update_intent(slot, version, report, changes)
     served = [str(name) for name in (entry.get("recipients") or []) if name]
     targets = report_recipients(cfg, db, project)
     missing = [name for name in targets if name not in set(served)]
     if not missing:
         return {}
+    # Persist the pending intent (with its change set) before any send.
+    save_state(cfg, state)
     kwargs = {"only": missing} if served else {}
     result = send_report(cfg, db, project, body, report, urgent=False, info=True,
                          **kwargs)
@@ -5014,8 +5042,6 @@ def send_reconciliation_update(cfg, db, project: ProjectRelease, state: dict,
         # for a recipient the first one never reached.
         record_release_notice(slot, version, delivered, "info")
         save_state(cfg, state)
-    while len(entries) > RECONCILIATION_KEEP:
-        del entries[next(iter(entries))]
     return result
 
 
@@ -5081,15 +5107,19 @@ def prepare_reconciliation(cfg, db, project: ProjectRelease, report: dict,
             changes.append(change)
     if db is not None:
         pending = _notice_update_entry(state_slot, version)
-        if pending and pending.get("changes"):
+        pending_changes = [str(change) for change in (pending.get("changes") or [])
+                           if change]
+        if pending_changes:
             served = {str(name) for name in (pending.get("recipients") or [])
                       if name}
             targets = report_recipients(cfg, db, project)
             if any(name not in served for name in targets):
-                if not changes:
-                    changes = [str(change) for change in pending["changes"]
-                               if change]
+                # Resume a pending update (total failure, or crash before its
+                # witness was written): keep its change set ahead of any new
+                # change detected in this pass.
                 prior_announced = True
+                changes = pending_changes + [change for change in changes
+                                             if change not in pending_changes]
     meta.update({
         "tag": tag, "release_sha": sha,
         "version": version,
@@ -5113,12 +5143,16 @@ def prepare_reconciliation(cfg, db, project: ProjectRelease, report: dict,
         line = ("mise à jour : %s" % change) if prior_announced else change
         if line not in deviations:
             deviations.append(line)
+    _remember_reconciliation(state_slot, version, meta)
+    if prior_announced and changes:
+        # The pending intent lands in the same state write as the
+        # reconciliation memory, before finish() mails anything.
+        _remember_update_intent(state_slot, version, report, changes)
     if db is not None and _legacy_announced(state_slot, version, report, at):
         recipients = report_recipients(cfg, db, project)
         if recipients:
             record_release_notice(state_slot, version, recipients, "info")
             save_state(cfg, state)
-    _remember_reconciliation(state_slot, version, meta)
     return meta
 
 
