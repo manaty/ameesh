@@ -52,6 +52,8 @@ import datetime
 import hashlib
 import os
 import re
+from itertools import compress
+from operator import add, and_
 import subprocess
 import sys
 
@@ -112,12 +114,16 @@ def words_of(text: str) -> list[str]:
 _ESCAPE = re.compile(r"\\[A-Za-z]")
 
 
-def candidates(text: str) -> set[str]:
-    out: set[str] = set()
+def candidates(text: str, lengths: set[int] | None = None) -> set[str]:
+    """Mots et suites de deux ou trois mots ; avec ``lengths``, seulement ceux
+    de ces longueurs (#11558 : le filtre est posé avant la jointure)."""
     streams = [words_of(text)]
     if "\\" in text:
         # « \nnom » dans une chaîne : l'échappement colle sa lettre au mot
         streams.append(words_of(_ESCAPE.sub(" ", text)))
+    if lengths is not None:
+        return _candidates_of_lengths(streams, lengths)
+    out: set[str] = set()
     for words in streams:
         out.update(words)
         for size in (2, 3):
@@ -128,6 +134,35 @@ def candidates(text: str) -> set[str]:
     return out
 
 
+def _candidates_of_lengths(streams: list[list[str]], lengths: set[int]) -> set[str]:
+    """``{c for c in candidates(text) if len(c) in lengths}``, sans construire
+    les autres : longueurs et masques se calculent mot à mot en C (``map``,
+    ``compress``), une seule chaîne est jointe par candidat retenu. #11558 :
+    la garde de ``src/ameesh`` passait 75 % de son temps à joindre des suites
+    aussitôt écartées, bien plus encore sous la mesure de couverture."""
+    keep = lengths.__contains__
+    dash2 = {n - 1 for n in lengths}.__contains__
+    dash3 = {n - 2 for n in lengths}.__contains__
+    glued = {n for n in lengths if n >= 6}.__contains__
+    out: set[str] = set()
+    for words in streams:
+        sizes = list(map(len, words))
+        wide = list(map((1).__lt__, sizes))  # mot d'au moins deux lettres
+        out.update(compress(words, map(keep, sizes)))
+        pairs = list(map(add, sizes, sizes[1:]))
+        wide2 = list(map(and_, wide, wide[1:]))
+        out.update(map("-".join, compress(zip(words, words[1:]), map(dash2, pairs))))
+        out.update(map("".join, compress(zip(words, words[1:]),
+                                         map(and_, wide2, map(glued, pairs)))))
+        triples = list(map(add, pairs, sizes[2:]))
+        wide3 = map(and_, wide2, wide[2:])
+        out.update(map("-".join, compress(zip(words, words[1:], words[2:]),
+                                          map(dash3, triples))))
+        out.update(map("".join, compress(zip(words, words[1:], words[2:]),
+                                         map(and_, wide3, map(glued, triples)))))
+    return out
+
+
 class Scanner:
     def __init__(self, prints: Fingerprints):
         self.prints = prints
@@ -135,10 +170,7 @@ class Scanner:
         self._found: set[str] = set()
 
     def hits(self, text: str) -> bool:
-        found = candidates(text)
-        if self.prints.lengths is not None:
-            lengths = self.prints.lengths
-            found = {c for c in found if len(c) in lengths}
+        found = candidates(text, self.prints.lengths)
         new = found - self._checked
         self._found.update(c for c in new if fingerprint(c) in self.prints.hashes)
         self._checked |= new

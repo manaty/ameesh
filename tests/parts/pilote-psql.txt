@@ -140,6 +140,8 @@ test_l160e2_land  # stockage : bail de fusion par cible (upsert conditionnel, in
 test_l160e_merge_queue  # stockage : file de fusion (upsert, rang NULL à l'éjection, booléen lié, jointure work_items) (L160e)
 test_l160g_migration_reservations  # L160g: atomic legacy imports and repository-scoped radar
 test_l161c_failures_realtime  # stockage : ci_runs/ci_test_failures, migration 0433, verdicts multi-workflows (#1110) ; relevé CI (ci_runner_state, ci_queue_state, 0426) sous les deux pilotes (#845)
+test_l161c_failures_realtime_2  # #11558 : deuxième part des cas du veilleur de test_l161c_failures_realtime
+test_l161c_failures_realtime_3  # #11558 : troisième part des cas du veilleur de test_l161c_failures_realtime
 test_l162_tmpfs  # stockage : signalements de /tmp filtrés par `kind` (housekeeping.recent, L162)
 test_4173_empreinte  # stockage : empreintes de lot, garde de chevauchement sous le verrou du graphe (prise, attribution, création attribuée), concurrence (#4173)
 test_4186_footprints_creation  # stockage : empreinte écrite par tous les chemins de création (work.add, panier, courrier), union des lignes, manuel prioritaire (#4186)

@@ -94,6 +94,19 @@ class ClientFingerprintsMechanism(unittest.TestCase):
         self.assertEqual(scanner.scan_text(
             "fakeclientele\nunfakeclient\nfake clients\nzq widget\n"), [])
 
+    def test_filtre_des_longueurs_ne_perd_aucun_candidat(self):
+        """#11558 : le chemin filtré rend exactement les candidats de ces
+        longueurs, échappements, mots d'une lettre et sigles compris."""
+        with open(SCRIPT, encoding="utf-8") as handle:
+            source = handle.read()
+        for text in (source, 'a\\nfakeclient b-c_DE fg "x\\tZqWidgetHub"\n',
+                     "i'm a fake client zq widget hub\n", "", "a b"):
+            for lengths in ({3, 5, 10, 13}, set(range(1, 25)), {6}):
+                with self.subTest(text=text[:20], lengths=sorted(lengths)):
+                    self.assertEqual(
+                        garde.candidates(text, lengths),
+                        {c for c in garde.candidates(text) if len(c) in lengths})
+
     def test_ligne_signalee_sans_le_mot(self):
         scanner = garde.Scanner(fake_prints())
         self.assertEqual(scanner.scan_text("a\nb fakeclient\nc\n"), [2])

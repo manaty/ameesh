@@ -11,7 +11,7 @@ import os
 import shutil
 import tempfile
 
-from ameesh import work
+from ameesh import registry, work
 
 from .support import PgTestCase
 
@@ -25,8 +25,15 @@ def _write(path: str, text: str) -> None:
 class MoveLotOfAnotherTest(PgTestCase):
     def setUp(self):
         super().setUp()
+        # #11558 : fiches posées en processus, comme `register` (support) les
+        # laisse ; six sous-processus par cas coûtaient 80 % du module. Seul
+        # `work move` passe par la CLI : c'est l'autorité qu'on y témoigne.
         for name in ("porteur", "tiers", "relecteur", "pilote", "auditeur", "bureau"):
-            self.assertEqual(self.register(name, "codex").returncode, 0)
+            self.assertTrue(registry.upsert(self.db, name, harness="codex",
+                                            host=self.cfg.host))
+        self.db.execute("UPDATE agent_registry SET capabilities ="
+                        " ARRAY['read','report-drift','propose'],"
+                        " roles = ARRAY['implementation']")
         # #7661 : le titre `auditeur` ne suffit pas, la fiche déclare le rôle.
         self.db.execute("UPDATE agent_registry SET roles = ARRAY['auditeur']"
                         " WHERE name = 'auditeur'")

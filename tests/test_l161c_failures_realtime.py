@@ -29,6 +29,7 @@ import tempfile
 import time
 import types
 import unittest
+import zlib
 from datetime import datetime, timezone
 from unittest import mock
 from urllib.parse import unquote
@@ -584,7 +585,35 @@ class RunnerStuckEvidenceTest(unittest.TestCase):
         self.assertIn("15 min", alerts[0]["detail"])
 
 
-class WatcherTest(PgTestCase):
+#: #11558 : les cas du veilleur, ~1 s chacun (troncature du banc, deux lots,
+#: un relevé), faisaient de ce module un contrat plus long que la passe
+#: locale entière (301 s mesurées, capacité 284 s). Ils se jouent en trois
+#: modules : celui-ci et ses deux suites, chacun avec sa classe `WatcherTest`.
+#: La part d'un cas suit le CRC32 de son nom : stable à l'ajout d'un cas, et
+#: tenue par la classe elle-même, que le lanceur charge le module ou nomme la
+#: classe (plan L161f).
+WATCHER_MODULES = ("test_l161c_failures_realtime", "test_l161c_failures_realtime_2",
+                   "test_l161c_failures_realtime_3")
+
+
+def watcher_part(name: str) -> int:
+    """Le module (indice de `WATCHER_MODULES`) qui joue le cas `name`."""
+    return zlib.crc32(name.encode("utf-8")) % len(WATCHER_MODULES)
+
+
+class Veille:
+    """Les cas du veilleur ; une classe concrète en joue une part (#11558)."""
+
+    #: indice de la part jouée par la sous-classe concrète
+    part: int = 0
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        # un attribut non appelable n'est pas un cas pour `unittest`
+        for name in vars(Veille):
+            if name.startswith("test") and watcher_part(name) != cls.part:
+                setattr(cls, name, None)
+
     def setUp(self):
         super().setUp()
         for table in ("ci_test_failures", "ci_runs", "ci_runner_state", "ci_queue_state",
@@ -4160,6 +4189,39 @@ class WatcherTest(PgTestCase):
         self.assertEqual(report["runs"][0]["attribution"]["manifest"]["units"], 1)
         texte = "\n".join(ci.render_status(report))
         self.assertIn("unités probables : #101", texte)
+
+
+class WatcherTest(Veille, PgTestCase):
+    part = 0
+
+
+class WatcherPartsTest(unittest.TestCase):
+    def test_chaque_cas_du_veilleur_joue_une_fois(self):
+        """#11558 : les trois modules jouent ensemble tous les cas, chacun une
+        seule fois, qu'on charge le module ou qu'on nomme la classe."""
+        loader = unittest.TestLoader()
+        cases = {name for name in vars(Veille) if name.startswith("test")}
+        seen = []
+        for module in WATCHER_MODULES:
+            for suite in (loader.loadTestsFromName("tests." + module),
+                          loader.loadTestsFromName("tests.%s.WatcherTest" % module)):
+                names = [t.id().rsplit(".", 1)[1] for t in _flatten(suite)
+                         if ".WatcherTest." in t.id()]
+                seen.append((module, sorted(names)))
+        by_module = dict(seen[0::2])
+        self.assertEqual(dict(seen[1::2]), by_module)
+        played = [n for names in by_module.values() for n in names]
+        self.assertEqual(sorted(played), sorted(cases))
+        self.assertEqual(len(played), len(set(played)))
+        self.assertTrue(all(by_module.values()), by_module)
+
+
+def _flatten(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from _flatten(item)
+        else:
+            yield item
 
 
 if __name__ == "__main__":
