@@ -118,8 +118,12 @@ def document_errors(path: pathlib.PurePosixPath, text: str) -> list[str]:
 
 class RepositoryGuardTest(unittest.TestCase):
     def test_repository_documents(self):
+        # #11633 (comme #8017) : dans l'invité de prévalidation, l'arbre
+        # appartient à un autre UID que le job ; Git refuse le dépôt
+        # (« dubious ownership »). Ce dépôt seul (jamais `*`) est déclaré sûr.
         files = subprocess.check_output(
-            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=REPO,
+            ["git", "-c", f"safe.directory={REPO}", "ls-files", "-z", "--cached",
+             "--others", "--exclude-standard"], cwd=REPO,
         ).decode().split("\0")
         errors = []
         self.assertTrue((REPO / EXPLORATIONS / "index.md").is_file(), "exploration index missing")
