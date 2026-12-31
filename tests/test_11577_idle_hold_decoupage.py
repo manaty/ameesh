@@ -163,11 +163,12 @@ class HoldReviewTest(_Base):
         got = [g for g in out if g["kind"] == "hold_review"]
         self.assertEqual(len(got), 1)
         self.assertEqual(got[0]["lot"], split)
+        # #11595 : #a, déjà pris au hold, décrit la file ; seul #b est attendu
+        self.assertEqual(got[0]["cited"], [b])
         bodies = [row["body"] for row in self.mails()]
         self.assertEqual(len(bodies), 1, bodies)
         self.assertIn("pilote : servir ou relever le hold de #%d" % split,
                       bodies[0])
-        self.assertIn("#%d" % a, bodies[0])
         self.assertIn("#%d" % b, bodies[0])
         events = [r["note"] for r in self.db.query(
             "SELECT note FROM work_item_events WHERE work_item_id = %s ORDER BY id",
@@ -181,23 +182,70 @@ class HoldReviewTest(_Base):
 
     def test_delivered_and_validated_cited_lots_release_the_hold_review(self):
         a = int(work.add(self.db, title="lot livré", app="ameesh",
-                         assignee="dev0", actor="human:alice",
-                         cfg=self.cfg)["id"])
+                         actor="human:alice", cfg=self.cfg)["id"])
         b = int(work.add(self.db, title="lot validé", app="ameesh",
-                         assignee="dev1", actor="human:alice",
-                         cfg=self.cfg)["id"])
+                         actor="human:alice", cfg=self.cfg)["id"])
+        split = self.make_split(
+            "hold: découpage en attente — réexamen quand #%d et #%d sont livrés"
+            % (a, b))
+        self.assertEqual([g for g in self.run_pass(1900)
+                          if g["kind"] == "hold_review"], [])
         self.db.execute(
             "UPDATE work_items SET state = 'merged' WHERE id = %s", (a,))
         self.db.execute(
             "UPDATE work_items SET state = 'validated' WHERE id = %s", (b,))
-        split = self.make_split(
-            "hold: découpage en attente — réexamen quand #%d et #%d sont livrés"
-            % (a, b))
         out = self.run_pass(2000)
         got = [g for g in out if g["kind"] == "hold_review"]
         self.assertEqual(len(got), 1)
         self.assertEqual(got[0]["lot"], split)
         self.assertEqual(sorted(got[0]["cited"]), sorted([a, b]))
+
+    def test_cited_lots_already_resolved_at_hold_do_not_wake(self):
+        """#11595 : tous les cités déjà pris ou livrés au hold : contexte,
+        aucun courrier, à aucune passe ni après perte de l'instantané."""
+        a = int(work.add(self.db, title="lot pris", app="ameesh",
+                         assignee="dev0", actor="human:alice",
+                         cfg=self.cfg)["id"])
+        b = int(work.add(self.db, title="lot livré", app="ameesh",
+                         assignee="dev1", actor="human:alice",
+                         cfg=self.cfg)["id"])
+        self.db.execute(
+            "UPDATE work_items SET state = 'merged' WHERE id = %s", (b,))
+        split = self.make_split(
+            "hold: découpage en attente de la prochaine tâche de sous-usage"
+            " (file : #%d pris, #%d livré)" % (a, b))
+        for offset in (1900, 2000, 2500):
+            out = self.run_pass(offset)
+            self.assertEqual([g for g in out if g["kind"] == "hold_review"],
+                             [])
+        self.state.pop(fd.HOLD_REVIEW_STATE_KEY, None)
+        self.assertEqual([g for g in self.run_pass(3000)
+                          if g["kind"] == "hold_review"], [])
+        self.assertEqual(self.mails(), [])
+        # levée : l'instantané part avec le hold
+        work.note(self.db, split, "unhold: reprise", actor="human:alice")
+        self.run_pass(3500)
+        self.assertNotIn(str(split),
+                         self.state.get(fd.HOLD_REVIEW_STATE_KEY) or {})
+
+    def test_one_cited_pending_at_hold_then_taken_wakes_once(self):
+        """#11595 : un cité en attente au hold, pris ensuite : un courrier."""
+        context = int(work.add(self.db, title="lot pris", app="ameesh",
+                               assignee="dev0", actor="human:alice",
+                               cfg=self.cfg)["id"])
+        waited = int(work.add(self.db, title="lot attendu", app="ameesh",
+                              actor="human:alice", cfg=self.cfg)["id"])
+        split = self.make_split(
+            "hold: découpage en attente — #%d pris, réexamen quand #%d est pris"
+            % (context, waited))
+        self.assertEqual([g for g in self.run_pass(1900)
+                          if g["kind"] == "hold_review"], [])
+        work.assign(self.db, waited, "dev1", actor="human:alice", cfg=self.cfg)
+        got = [g for g in self.run_pass(2000) if g["kind"] == "hold_review"]
+        self.assertEqual([(g["lot"], g["cited"]) for g in got],
+                         [(split, [waited])])
+        self.run_pass(2500)
+        self.assertEqual(len(self.mails()), 1)
 
     def test_hold_without_known_cited_lot_does_not_wake(self):
         self.make_split("hold: attente du message #999999")

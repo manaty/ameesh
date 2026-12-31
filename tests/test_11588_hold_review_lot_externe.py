@@ -58,8 +58,7 @@ class HoldReviewExternalExecutorTest(_Base):
 
     def test_hold_citing_taken_and_bureau_lots_triggers_review(self):
         taken = int(work.add(self.db, title="lot pris", app="ameesh",
-                             assignee="dev0", actor="human:alice",
-                             cfg=self.cfg)["id"])
+                             actor="human:alice", cfg=self.cfg)["id"])
         bureau = int(work.add(
             self.db, title="geste bureau", app="ameesh",
             external_executor="bureau", actor="human:alice",
@@ -67,6 +66,10 @@ class HoldReviewExternalExecutorTest(_Base):
         split = self.make_split(
             "hold: réexamen quand #%d et le geste bureau #%d sont servis"
             % (taken, bureau))
+        # #11595 : le lot attendu est pris après la première lecture du hold
+        self.assertEqual([g for g in self.run_pass(1900)
+                          if g["kind"] == "hold_review"], [])
+        work.assign(self.db, taken, "dev0", actor="human:alice", cfg=self.cfg)
         out = self.run_pass()
         got = [g for g in out if g["kind"] == "hold_review"]
         self.assertEqual(len(got), 1, out)
