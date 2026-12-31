@@ -1045,6 +1045,8 @@ class MapTest(unittest.TestCase):
             'test_l102_cli_vocab',
             'test_l107_executor_contract',
             'test_l161c_failures_realtime',
+            'test_l161c_failures_realtime_2',
+            'test_l161c_failures_realtime_3',
             'test_l31_orphans',
             'test_l50_group_orphan_work_items',
             'test_l72_panne_de_base',
