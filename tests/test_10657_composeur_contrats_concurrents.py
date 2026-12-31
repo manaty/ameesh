@@ -115,11 +115,12 @@ sys.exit(1)
 class ScriptDuGuestTest(unittest.TestCase):
     """Le chemin réel : le script envoyé au guest, joué par bash sous borne."""
 
-    def script(self, wait, margin):
-        captured = {}
+    def script(self, wait, margin, captured=None):
+        captured = captured if captured is not None else {}
 
-        def call(_worktree, _host, script, *, timeout, wall, snapshot):
+        def call(_worktree, _host, script, **kwargs):
             captured["script"] = script
+            captured.update(kwargs)
             return None, "run-incomplete"
 
         with mock.patch.object(auto, "_offload_snapshot", return_value="f" * 40), \
@@ -148,12 +149,24 @@ class ScriptDuGuestTest(unittest.TestCase):
 
     def test_la_part_rend_son_flux_avant_la_borne_du_job(self):
         script = self.script(wait=5, margin=3)
-        self.assertRegex(script, r"--echeance \$\(\( debut\+\d+ < \d+ \? debut\+\d+ : \d+ \)\) --flow ")
+        self.assertRegex(script, r"--echeance \$\(\( debut\+\d+ \)\) --flow ")
         proc = self.play(script, cap=5)
         self.assertNotEqual(proc.returncode, 124, proc.stderr)
         runs = split(proc.stdout, returncode=proc.returncode)
         self.assertTrue(runs["tests.test_a"].green, runs["tests.test_a"].motive())
         self.assertTrue(runs["tests.test_b"].inconclusive)
+
+    def test_l_echeance_et_l_attente_sortent_de_la_borne_de_la_serie(self):
+        """#11599 : l'attente du créneau et la préparation du guest sont
+        exclues de la série (ready_file/prepare_file/deadline, #11540/#11555)."""
+        captured = {}
+        self.script(wait=30, margin=3, captured=captured)
+        self.assertTrue(captured["ready_file"].endswith("creneau-pret"))
+        self.assertTrue(captured["prepare_file"].endswith("preparation-commencee"))
+        self.assertIsNotNone(captured["deadline"])
+        self.assertEqual(captured["timeout"], captured["wall"])
+        self.assertRegex(captured["script"],
+                         r"--echeance \$\(\( debut\+\d+ \)\) --flow ")
 
     def test_sans_echeance_le_job_coupe_ne_rend_rien(self):
         # le constat du 16/12 : la ligne d'avant #10657, coupée par la borne
@@ -343,7 +356,10 @@ class PartSerieSousEcheanceTest(unittest.TestCase):
 class FileEtTransfertTest(unittest.TestCase):
     """B/P1 mty-amh-impl-11 : file d'attente et transfert avant le départ du
     script sur le guest. L'échéance, évaluée par bash comme sur le guest, doit
-    laisser la grâce d'arrêt et le `cat` avant l'annulation du client."""
+    laisser la grâce d'arrêt et le `cat` avant l'annulation du client.
+    #11599 : l'attente et la préparation sortent de la borne de la série
+    (ready_file/prepare_file) : l'échéance suit le `debut` du script, pas
+    l'instant absolu du client."""
 
     WAIT = 340
     CLIENT = 1_800_000_000.0
@@ -356,20 +372,24 @@ class FileEtTransfertTest(unittest.TestCase):
         return int(proc.stdout)
 
     def test_l_echeance_tient_avant_l_annulation_du_client(self):
-        annulation = int(self.CLIENT) + self.WAIT - auto.OFFLOAD_WALL_GRACE_S
         grace = 20  # scripts/test-parts.py GRACE_ECHEANCE_S
         for file_s in (0, 25, 45, 120):
             with self.subTest(file_s=file_s):
                 echeance = self.echeance(file_s)
+                # avec ready_file, le client annule à partir du start du guest
+                annulation = (int(self.CLIENT) + file_s + self.WAIT
+                              - auto.OFFLOAD_WALL_GRACE_S)
                 self.assertLessEqual(echeance + grace + 5, annulation)
                 # ni plus tard que la borne du job depuis le départ du script
                 self.assertLessEqual(echeance, int(self.CLIENT) + file_s + self.WAIT)
 
-    def test_sans_file_la_part_garde_son_temps(self):
+    def test_le_temps_de_serie_ne_depend_pas_de_l_attente(self):
         self.assertEqual(self.echeance(0),
                          int(self.CLIENT) + self.WAIT - auto.OFFLOAD_FLOW_MARGIN_S)
-        self.assertEqual(self.echeance(25), self.echeance(0))
-        self.assertEqual(self.echeance(45), self.echeance(0))
+        for file_s in (25, 45, 120):
+            self.assertEqual(self.echeance(file_s),
+                             int(self.CLIENT) + file_s + self.WAIT
+                             - auto.OFFLOAD_FLOW_MARGIN_S)
 
 if __name__ == "__main__":
     unittest.main()

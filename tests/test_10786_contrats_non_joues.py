@@ -108,6 +108,72 @@ class ProjectionTest(unittest.TestCase):
         self.assertEqual(proof.cause(run), "coupe-part")
 
 
+class RestantsEtRapportTest(unittest.TestCase):
+    """#11599 : restants = modules vraiment non joués ; le rapport ne compte
+    comme joués jusqu'au bout que les modules sortis de l'interruption."""
+
+    def test_restants_et_inacheves_sont_lus_ensemble(self):
+        fin = {"statut": "interrompu", "raison": "echeance", "duree_s": 38.4,
+               "restants": ["test_c"], "inacheves": ["test_b"]}
+        runs = split(flow(("test_a", "test_a.T.test_1", "succes"),
+                          ("test_b", "test_b.T.test_1", "succes"), fin=fin))
+        self.assertTrue(runs["tests.test_a"].green)
+        self.assertTrue(runs["tests.test_b"].finished is False)
+        self.assertTrue(runs["tests.test_b"].inconclusive)
+        self.assertEqual(runs["tests.test_b"].cause(), "part-arretee-pendant")
+        self.assertTrue(runs["tests.test_c"].inconclusive)
+        self.assertEqual(runs["tests.test_c"].cause(), "part-arretee-avant")
+
+    def test_le_rapport_compte_les_modules_finis_sans_la_serie_coupee(self):
+        runs = split(flow(("test_a", "test_a.T.test_1", "succes"),
+                          ("test_b", "test_b.T.test_1", "succes"), fin=STOPPED))
+        merged = auto.merge_contract_runs(sorted(runs), list(runs.values()),
+                                          executor="ameesh-agents-3")
+        self.assertFalse(merged.finished)
+        self.assertEqual(sorted(merged.finished_modules), ["tests.test_a"])
+        summary = auto._tests_summary([merged])
+        self.assertIn("3 modules dont 1 joués jusqu'au bout", summary)
+        self.assertIn("1 non concluant(s)", summary)
+
+    def test_flux_reel_h10_coherent_avec_la_fin(self):
+        fixture = pathlib.Path(__file__).with_name("fixtures") / "11599_h10_flow.jsonl"
+        lines = fixture.read_text(encoding="utf-8").splitlines()
+        meta = json.loads(lines[0])
+        events = "\n".join(lines[1:])
+        names = {module.removeprefix("tests."): module
+                 for module in meta["modules"]}
+        with mock.patch.object(auto, "save_test_log", side_effect=lambda run: run):
+            runs = auto.split_flow(events, names, host="ameesh-agents-3",
+                                   seconds=62.621, returncode=1, timed_out=False,
+                                   output="")
+        by_module = {run.modules[0]: run for run in runs}
+        self.assertEqual(len(runs), 46)
+        restants = {"tests." + module for module in meta["restants"]}
+        self.assertEqual(len(restants), 34)
+        finished = {module for module, run in by_module.items() if run.finished}
+        self.assertEqual(finished, set(meta["modules"]) - restants)
+        self.assertEqual(len(finished), 12)
+        # module entamé du flux réel : non concluant, jamais vert ni « non joué »
+        partiel = by_module["tests.test_6085_avatar_connectors"]
+        self.assertFalse(partiel.finished)
+        self.assertTrue(partiel.inconclusive)
+        self.assertEqual(partiel.cause(), "part-arretee-pendant")
+        self.assertIn("inachevé", partiel.motive())
+        self.assertIn("21 test(s)", partiel.motive())
+        # module jamais commencé
+        jamais = by_module["tests.test_10831_credential_probe_scope"]
+        self.assertEqual(jamais.cause(), "part-arretee-avant")
+        self.assertTrue(jamais.motive().startswith("non joué :"))
+        merged = auto.merge_contract_runs(meta["modules"], list(runs))
+        self.assertEqual(merged.output.count('"type": "fin"'), 1)
+        summary = auto._tests_summary([merged])
+        self.assertIn("46 modules dont 12 joués jusqu'au bout", summary)
+        self.assertNotIn("46 joués jusqu'au bout", summary)
+        self.assertIn("part arrêtée (echeance) après 38.4 s", merged.motive())
+        self.assertIn("30 module(s) non joué(s)", merged.motive())
+        self.assertIn("4 module(s) inachevé(s)", merged.motive())
+
+
 class CapaciteTest(unittest.TestCase):
     """La cause : une part chargée au-delà de sa borne (sélection, ordre)."""
 

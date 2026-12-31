@@ -1177,6 +1177,14 @@ class TestRun:
         """#4814/#4887 : la série est allée au bout de ses modules."""
         return not self.timed_out and self.returncode in (0, 1)
 
+    @property
+    def finished_modules(self) -> list[str]:
+        """#11599 : les modules réellement allés jusqu'au bout dans ce run.
+
+        Une série arrêtée n'en credite aucun (#4814) ; un run fusionné de
+        contrats surclasse ceci pour compter ses enfants module par module."""
+        return list(self.modules) if self.finished else []
+
     def _summary(self) -> dict[str, int]:
         found = FAILED_SUMMARY_RE.search(self.output)
         if not found:
@@ -5511,6 +5519,32 @@ class ContractTestRun(TestRun):
     def finished(self) -> bool:
         return bool(self.children) and all(child.finished for child in self.children)
 
+    @property
+    def finished_modules(self) -> list[str]:
+        return [module for child in self.children
+                for module in child.finished_modules]
+
+    def motive(self) -> str:
+        """#11599 : dire l'arrêt de la part et ses modules non terminés,
+        comme l'événement `fin`, au lieu d'un « code de retour None »."""
+        stopped = [child for child in self.children
+                   if isinstance(child, FlowTestRun) and child._interrupted()]
+        if stopped:
+            reason = stopped[0].flow.get("interrupted") or "interrompue"
+            part_s = stopped[0].flow.get("part_s") or 0.0
+            non_joues = sum(1 for child in stopped if not child.tests)
+            inacheves = len(stopped) - non_joues
+            parts = []
+            if non_joues:
+                parts.append("%d module(s) non joué(s)" % non_joues)
+            if inacheves:
+                parts.append("%d module(s) inachevé(s)" % inacheves)
+            return "part arrêtée (%s)%s : %s" % (
+                reason,
+                " après %g s" % part_s if part_s else "",
+                ", ".join(parts) or "aucun module non terminé")
+        return super().motive()
+
 
 def contract_durations(worktree: Path) -> dict:
     """Measured module durations of the tree's test driver (`durees.json`)."""
@@ -5604,8 +5638,11 @@ class FlowTestRun(TestRun):
 
     @property
     def finished(self) -> bool:
+        fins = self.flow.get("fins") or ()
         return (not self.timed_out and self.returncode is not None
-                and bool(self.flow.get("fins")))
+                and bool(fins)
+                and not self.flow.get("interrupted")
+                and all(fin in ("succes", "echec") for fin in fins))
 
     @property
     def green(self) -> bool:
@@ -5768,6 +5805,15 @@ def _flow_interruption(text: str) -> tuple[str, set[str] | None, float]:
             listed = False
             continue
         left = (left or set()) | {str(item) for item in restants}
+        # #11599 : les modules entamés dont des tests manquent sont nommés à
+        # part (`inacheves`) ; absents des fins antérieures, ils restaient
+        # alors dans `restants`, que l'on garde lu tel quel.
+        if "inacheves" in event:
+            partiels = event.get("inacheves")
+            if not isinstance(partiels, list):
+                listed = False
+                continue
+            left = (left or set()) | {str(item) for item in partiels}
     return reason, (left if listed else None), seconds
 
 
@@ -5986,13 +6032,34 @@ def _local_contract_modules(worktree: Path, modules: list[str], *,
     return merge_contract_runs(modules, children)
 
 
+def _is_fin_line(line: str) -> bool:
+    if not line.lstrip().startswith("{"):
+        return False
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return False
+    return isinstance(event, dict) and event.get("type") == "fin"
+
+
 def merge_contract_runs(modules: list[str], children: list[TestRun],
                         executor: str = "") -> ContractTestRun:
     negative = any(run.real_failure for run in children)
     incomplete = any(run.inconclusive for run in children)
     rc = 1 if negative else (None if incomplete else 0)
-    output = "\n".join("=== %s (%.3f s, rc=%s) ===\n%s" % (
-        ", ".join(run.modules), run.seconds, run.returncode, run.output) for run in children)
+    blocks = []
+    fin_seen = False
+    for run in children:
+        kept = []
+        for line in run.output.splitlines():
+            if _is_fin_line(line):
+                if fin_seen:
+                    continue
+                fin_seen = True
+            kept.append(line)
+        blocks.append("=== %s (%.3f s, rc=%s) ===\n%s" % (
+            ", ".join(run.modules), run.seconds, run.returncode, "\n".join(kept)))
+    output = "\n".join(blocks)
     return ContractTestRun("contrats", list(modules), rc, output, 0.0,
                            timed_out=not negative and any(r.timed_out for r in children),
                            children=children, executor=executor)
@@ -6002,14 +6069,15 @@ def offload_flow_deadline(wait: int, *, now: float | None = None) -> str:
     """#10657 : l'échéance de la part déportée, une expression du script du guest.
 
     Le flux n'est rendu (`cat`) qu'à la fin de la part : elle doit finir
-    avant que le client n'annule le job. La fin du client est un instant
-    absolu (`now` + `wait`, file d'attente et transfert compris) ; la borne
-    du job (`--timeout`) court depuis le départ du script (`debut`). La part
-    s'arrête `OFFLOAD_FLOW_MARGIN_S` avant la plus proche des deux."""
-    now = time.time() if now is None else now
-    end = int(now) + int(wait) - OFFLOAD_FLOW_MARGIN_S
+    avant que le client n'annule le job. #11599 : l'attente du créneau et la
+    préparation du guest sont exclues de la borne de la série (`ready_file`,
+    `prepare_file`, #11540/#11555) ; la part s'arrête donc
+    `OFFLOAD_FLOW_MARGIN_S` avant la fin de son propre temps, compté depuis
+    le départ du script (`debut`), jamais sur un instant absolu client qui
+    l'amaigrirait de l'attente. `now` reste accepté sans effet."""
+    del now
     here = max(1, int(wait) - OFFLOAD_FLOW_MARGIN_S)
-    return "$(( debut+%d < %d ? debut+%d : %d ))" % (here, end, here, end)
+    return "$(( debut+%d ))" % here
 
 
 def offload_contract_flow(worktree: Path, modules: list[str], *, end: float,
@@ -6046,34 +6114,82 @@ def offload_contract_flow(worktree: Path, modules: list[str], *, end: float,
     # (#3754 : la charge mesurée du guest peut en ouvrir plus) ; #8533 : chaque
     # module y reçoit sa part de la borne, comme en local, au lieu de pouvoir
     # tenir son processus jusqu'à la borne du job
-    bound = ""
-    if len(modules) > 1:
-        bound = " --module-timeout %d" % contract_module_cap(remaining)
     # #10330 : le plan et l'instantané partagent la borne ; le job déporté ne
     # reçoit que le temps qui reste, il ne peut pas la dépasser.
     wait = int(end - time.monotonic())
     if wait <= 0:
         return [budget_spent("contrats", [module]) for module in modules]
+    bound = ""
+    if len(modules) > 1:
+        bound = " --module-timeout %d" % contract_module_cap(wait)
     script = script.replace(" --flow ", " --parallel %d%s --echeance %s --flow "
                             % (max(1, parallel), bound, offload_flow_deadline(wait)), 1)
     print("contrats : %d module(s) déportés sur %s, borne %d s (#8437)"
           % (len(modules), host, wait), flush=True)
-    proc, outcome = _offload_call(worktree, host, script, timeout=wait,
-                                  wall=wait, snapshot=snapshot)
+    # #11599 : comme les séries d'unité (#11540/#11555), l'attente du créneau
+    # et la préparation du guest sortent de la borne de la série ; l'échéance
+    # absolue de la passe ne borne que l'attente jusqu'au `start`.
+    ready_dir = tempfile.TemporaryDirectory(
+        prefix="contrats-", dir=str(temporary_parent()))
+    ready_file = str(Path(ready_dir.name) / "creneau-pret")
+    prepare_file = str(Path(ready_dir.name) / "preparation-commencee")
+    prepare_seconds = 0.0
+    try:
+        proc, outcome = _offload_call(
+            worktree, host, script, timeout=wait, wall=wait, snapshot=snapshot,
+            ready_file=ready_file, prepare_file=prepare_file, deadline=end)
+    finally:
+        started = Path(ready_file).exists()
+        if Path(prepare_file).exists():
+            try:
+                prepared_at = Path(prepare_file).stat().st_mtime
+                ended_at = (Path(ready_file).stat().st_mtime
+                            if started else time.time())
+                prepare_seconds = max(0.0, ended_at - prepared_at)
+            except OSError:
+                prepare_seconds = 0.0
+        ready_dir.cleanup()
     seconds = time.monotonic() - start
+    prep_line = (" — préparation %.1f s hors borne" % prepare_seconds
+                 if prepare_seconds else "")
     if proc is None:
+        if not started:
+            reason = ("créneau/start du guest non obtenu avant l'échéance, "
+                      "contrats non lancés (#11540, #11599)%s" % prep_line)
+            return [save_test_log(FlowTestRun(
+                "contrats " + module, [module], None, reason, seconds,
+                timed_out=True,
+                not_started="créneau/start du guest non obtenu avant "
+                            "l'échéance globale",
+                prepare_seconds=prepare_seconds)) for module in modules]
         return [save_test_log(FlowTestRun(
             "contrats " + module, [module], None,
-            "borne des contrats atteinte après %d s (déport sur %s)" % (wait, host),
-            seconds, timed_out=True, deadline_cut=wait)) for module in modules]
+            "borne des contrats atteinte après %d s (déport sur %s)%s"
+            % (wait, host, prep_line),
+            seconds, timed_out=True, deadline_cut=wait,
+            prepare_seconds=prepare_seconds)) for module in modules]
     if outcome in OFFLOAD_FALLBACK:
         offload_down(host, _tail(_output(proc), 2))
         return None
+    if not started and proc.returncode == 124:
+        reason = ("déport sur %s : start du guest non tenu avant l'échéance "
+                  "(attente exclue de la borne murale), contrats non lancés "
+                  "(#11540, #11599)%s\n%s"
+                  % (host, prep_line, _tail(_output(proc), 40)))
+        return [save_test_log(FlowTestRun(
+            "contrats " + module, [module], None, reason, seconds,
+            timed_out=True,
+            not_started="créneau/start du guest non obtenu avant "
+                        "l'échéance globale",
+            prepare_seconds=prepare_seconds)) for module in modules]
     lost = outcome == "transport-lost" or proc.returncode in (70, 75, 130)
-    return split_flow(_decode(proc.stdout), names, host=host, seconds=seconds,
+    runs = split_flow(_decode(proc.stdout), names, host=host, seconds=seconds,
                       returncode=None if lost else proc.returncode,
                       timed_out=lost or proc.returncode == HEAVY_CAPPED_EXIT,
                       output=_tail(_output(proc), 40))
+    for run in runs:
+        run.prepare_seconds = prepare_seconds
+    return runs
 
 
 def split_flow(events: str, names: dict, *, host: str, seconds: float,
@@ -6100,13 +6216,26 @@ def split_flow(events: str, names: dict, *, host: str, seconds: float,
             return str(event.get("module") or "")
         return None
 
+    def event_type(line: str) -> str:
+        if not line.lstrip().startswith("{"):
+            return ""
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return ""
+        return str(event.get("type") or "") if isinstance(event, dict) else ""
+
     tagged = [(module_of(line), line) for line in lines]
     # #10657 : une part arrêtée à son échéance (#8291) nomme ses `restants` ;
     # un module absent de cette liste a rendu chacun de ses tests, sa fin
     # n'est pas l'interruption commune. Sans liste, rien n'est crédité.
     # #10786 : un module des restants porte la raison d'arrêt de la part :
-    # non joué, pas « sans test attribué ».
+    # non joué, pas « sans test attribué ». #11599 : les modules entamés dont
+    # des tests manquent (`inacheves`) portent la même raison ; ils ne sont
+    # pas comptés comme joués jusqu'au bout.
     stopped, left, part_s = _flow_interruption(events)
+    notes = [line for line in (output or "").splitlines()
+             if line.strip() and not line.lstrip().startswith("{")]
     runs = []
     for name, module in names.items():
         mine = "\n".join(line for owner, line in tagged if owner in (None, name))
@@ -6116,18 +6245,53 @@ def split_flow(events: str, names: dict, *, host: str, seconds: float,
         parsed.update(played)
         red = [test for test in parsed["failed"] if test not in parsed["environment"]]
         done = left is not None and name not in left
+        interrupted = bool(stopped) and not done
 
         def own_fin(fin: str) -> str:
             if fin == "echec" or (fin == "interrompu" and done):
                 return "echec" if parsed["failed"] else "succes"
             return fin
         parsed["fins"] = [own_fin(fin) for fin in parsed.get("fins") or ()]
-        parsed["interrupted"] = "" if done else stopped
+        parsed["interrupted"] = stopped if interrupted else ""
         parsed["part_s"] = part_s
         rc = returncode
         if rc is not None:
-            rc = 1 if red else (0 if parsed["fins"] else rc)
-        text = "déport sur %s (#8437)\n%s" % (host, output)
+            if red:
+                rc = 1
+            elif interrupted:
+                # #11599 : un module coupé sans rouge n'a pas rendu de code
+                # de module ; le code de la part (1) n'est pas le sien.
+                rc = None
+            elif parsed["fins"]:
+                rc = 0
+        # #11599 : chaque journal de module ne garde que ses événements et
+        # les lignes communes de la part, une seule fois ; le `fin` n'est
+        # plus recopié en queue tronquée dans chaque module puis 45 fois
+        # dans le journal fusionné.
+        one_fin = False
+        ordered = []
+        for owner, line in tagged:
+            if owner not in (None, name):
+                continue
+            kind = event_type(line)
+            if kind == "fin":
+                if one_fin:
+                    continue
+                one_fin = True
+            if line.lstrip().startswith("{"):
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    event = None
+                if isinstance(event, dict) and "extrait" in event:
+                    # #11462 : l'extrait reste au journal (`log_detail`), pas
+                    # dans `output` que les classements relisent.
+                    event.pop("extrait", None)
+                    line = json.dumps(event, ensure_ascii=False)
+            ordered.append(line)
+        lines_out = ["déport sur %s (#8437)" % host]
+        lines_out.extend(dict.fromkeys(notes + ordered))
+        text = "\n".join(lines_out)
         if parsed["failed"]:
             text = "échecs (flux) : %s\n%s" % (", ".join(parsed["failed"]), text)
         runs.append(save_test_log(FlowTestRun(
@@ -9145,8 +9309,9 @@ def _tests_summary(tests: list[TestRun]) -> str:
     inconclusive = sum(1 for run in tests if run.inconclusive)
     reused = sum(1 for run in tests if getattr(run, "reused", ""))
     # #4814 : une série arrêtée par sa borne n'a joué aucun de ses modules
-    # jusqu'au bout ; le rapport ne les compte plus comme joués
-    finished = {module for run in tests if run.finished for module in run.modules}
+    # jusqu'au bout ; le rapport ne les compte plus comme joués.
+    # #11599 : un run fusionné de contrats compte ses modules un par un.
+    finished = {module for run in tests for module in run.finished_modules}
     # #6042 : le compte des sautés est un compte de tests ; la liste qui le
     # suivait est celle des modules des séries, pas celle des modules sautés
     # (unittest -q ne nomme pas les tests sautés). Elle est donc nommée.
