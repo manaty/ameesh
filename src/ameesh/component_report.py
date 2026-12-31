@@ -234,7 +234,7 @@ class Report:
     #: relire le canon. Hors du schéma JSON : c'est la provenance de la lecture.
     hosts: tuple[HostEntry, ...] = ()
     action_warnings: tuple[dict, ...] = ()
-    bureau_catchup: dict | None = None
+    automatic_catchup: dict | None = None
 
     def counts(self, *, required_only: bool = True) -> dict:
         out = {state: 0 for state in dc.STATES}
@@ -1392,10 +1392,10 @@ def report_from_db(db, cfg, *, now: float | None = None, registry=None,
             newest[host] = tick
     for host, tick in newest.items():
         if 0 <= now - float(tick.get("ts") or 0) <= staging_watch.EXECUTOR_TICK_MAX_S:
-            value = (tick.get("data") or {}).get("bureau_catchup")
+            value = (tick.get("data") or {}).get("automatic_catchup")
             if isinstance(value, dict):
                 proof[host] = value
-    return replace(report, bureau_catchup=proof, action_warnings=tuple(
+    return replace(report, automatic_catchup=proof, action_warnings=tuple(
         dict(w, host=name) for name, items in sorted(warnings_by_host.items()) for w in items))
 
 

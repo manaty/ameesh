@@ -140,23 +140,25 @@ def catchup_posed(path=CATCHUP_HELPER):
             and stat.S_IMODE(info.st_mode) == 0o755)
 
 
-def bureau_catchup_probe(path=Path('/opt/ameesh-bureau-goal-catchup/catchup.json')):
+def automatic_catchup_probe(path=None):
     """Publish only timer state and the receipt's non-sensitive metadata."""
     try:
+        settings = json.loads(Path(__file__).with_name('automatic_catchup.json').read_text(encoding='utf-8'))
+        path = path if path is not None else Path(settings['receipt'])
         result = subprocess.run(
-            ['systemctl', 'is-active', 'ameesh-bureau-goal-catchup.timer'],
+            ['systemctl', 'is-active', settings['timer']],
             capture_output=True, text=True, timeout=5, check=False)
         state = result.stdout.strip()
         active = True if result.returncode == 0 and state == 'active' else (
             False if state in ('inactive', 'failed', 'activating', 'deactivating') else None)
-    except (OSError, subprocess.SubprocessError):
-        active = None
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        return {'active': None, 'receipt': None}
     receipt = None
     try:
         with open(path, encoding='utf-8') as stream:
             data = json.load(stream)
         if (isinstance(data, dict) and
-                data.get('schema') == 'ameesh-bureau-goal-catchup/1'):
+                data.get('schema') == settings['schema']):
             verdict, sha, at = data.get('verdict'), data.get('sha'), data.get('at')
             if (verdict in ('ok', 'a-jour', 'sante-ko', 'refus',
                             'sante-non-concluante', 'reporte')
@@ -198,7 +200,7 @@ def publish_worker_tick(cfg, db, results, *, failure=None):
                 'running_venv': RUNNING_VENV,
                 'canon_ref': staging_executor.canon_commit(cfg), 'results': results,
                 'failure': failure, 'catchup_helper': catchup_posed(),
-                'bureau_catchup': bureau_catchup_probe()}
+                'automatic_catchup': automatic_catchup_probe()}
         storage.of(db).events.record(WORKER_TICK_EVENT, 'vm-adapter:worker', None, data)
     except Exception as exc:
         print('VM adapter tick publication unavailable: ' + type(exc).__name__)

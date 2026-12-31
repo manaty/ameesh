@@ -198,7 +198,7 @@ def _beyond(report: cr.Report, pair: cr.Pair,
         return False, "poste éteint ou non attesté en ligne"
     if not _liable(pair):
         return False, "hôte reportable §14, aucun lot de pose"
-    proof = (report.bureau_catchup or {}).get(pair.host) or {}
+    proof = (report.automatic_catchup or {}).get(pair.host) or {}
     if (pair.placement == "staging" and pair.component in
             ("runtime-controleur", "vm-adapter") and proof.get("active") is True):
         receipt = proof.get("receipt") or {}
