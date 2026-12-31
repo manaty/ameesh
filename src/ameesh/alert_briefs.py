@@ -125,7 +125,10 @@ BRIEFED_TYPES = ("host_disk_soon_full", "host_unsampled", "staging_interrupted",
                  "notify_undeliverable",
                  # #3733 : un agent bridé une bonne part de l'heure — le
                  # pilote confie ses relectures dues à une autre famille
-                 "rate_limited_chronic")
+                 "rate_limited_chronic",
+                 # #11618 : constat de plus de 7 jours → lot déterministe
+                 # pour un agent vivant sur l'hôte du chemin (repli bureau)
+                 "tmp_unowned")
 #: #3007 : types qu'un notificateur ne briefe jamais lui-même — leur brief
 #: dépend de sa propre liveness, il est porté par `notify_gap.brief_once`
 #: (ménage du runner) pour survivre à la chute du poste.
@@ -2180,7 +2183,8 @@ def _mail_undeliverable_briefs(alert: dict, by_name: dict, auditor_names,
 def briefs(alert: dict, listing: list, lot_titles: dict | None = None,
            auditor_names=(), *, orchestrator_names=(),
            observation_names=(), closed_hosts=(), dead_out: dict | None = None,
-           covered=(), avatar_names=(), desk_names=()) -> dict:
+           covered=(), avatar_names=(), desk_names=(),
+           now: float | None = None) -> dict:
     """`{agent: texte}` pour une alerte de `BRIEFED_TYPES` (vide sinon).
 
     Orchestrateurs : `idle_capacity`, ceux de L118 ; `stale_lot`, ceux de
@@ -2226,6 +2230,34 @@ def briefs(alert: dict, listing: list, lot_titles: dict | None = None,
     orchestras = list(alert.get("orchestrators") or ())
     closed = set(closed_hosts or ())
     desks = _desk_names(alert, by_name, avatar_names, desk_names)
+    if kind == "tmp_unowned":
+        # #11618 : avant 7 jours, rien de nouveau (l'auditeur lit le constat à
+        # sa passe) ; au-delà, un agent vivant de l'hôte du chemin est briefé
+        # (le lot déterministe est lié par le notificateur). Sans agent vivant
+        # sur cet hôte, le bureau prend le relais ; jamais l'owner directement.
+        from . import tmp_unowned_lots
+        if not tmp_unowned_lots.is_due(alert, now):
+            return {}
+        text = tmp_unowned_lots.brief_text(alert)
+        name = tmp_unowned_lots.pick_agent(
+            listing, alert.get("host") or "", closed=closed,
+            preferred=alert.get("agent"))
+        if name and name in by_name:
+            live, dead = _split_live({name: text}, by_name, closed)
+            if dead_out is not None:
+                dead_out.update(dead)
+            if live:
+                return {n: _dead_note(dead) + body for n, body in live.items()}
+        out = _fallback_avatar(by_name, text, desks)
+        live, dead = _split_live(out, by_name, closed)
+        if dead_out is not None:
+            dead_out.update(dead)
+        if live:
+            return {n: _dead_note(dead) + body for n, body in live.items()}
+        for desk in desks:
+            if desk in by_name:
+                return {"thread:%s" % desk: _dead_note(dead) + text}
+        return {}
     if kind in ("host_disk_soon_full", "host_unsampled"):
         # #5563 : opérateurs du mesh, sans diffusion aux pilotes produit.
         # Le bureau externe lit le fil, pas sa boîte. #7661 : l'opérateur est

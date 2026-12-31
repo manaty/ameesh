@@ -2381,6 +2381,10 @@ def empty_state() -> dict:
             #: n'a pas encore abouti (clé → alerte, lot, résolu), pour
             #: reprendre même après disparition de l'alerte courante
             "auth_blocked_pending": {},
+            #: #11618 : intentions durables de clôture des lots `tmp_unowned`
+            #: (source ou lot → alerte), reprises après échec ou interruption
+            #: même si l'épisode résolu n'a pas de lot lié.
+            "tmp_unowned_closures": {},
             #: #7572 B1 : remises à zéro déjà re-briefées après leur passage
             #: (clé de brief → échéance), pour ne pas rouvrir l'épisode à
             #: chaque passe tant que la pause dure.
@@ -3127,10 +3131,12 @@ def leave_shared_state(db, notifier, lease, *, log=None,
 def key_of(alert: dict) -> str:
     """Clé de dédoublonnage : celle d'`ameesh alerts --follow`, en texte.
 
-    #10847 : le `lot` de suivi rattaché à un `auth_blocked` est une trace,
-    jamais une part de l'identité de l'épisode ; sans cela un rattachement
-    changerait la clé de l'alerte (et celle de son acquittement)."""
-    if alert.get("type") == "auth_blocked" and alert.get("lot") is not None:
+    #10847/#11618 : le `lot` de suivi rattaché à un `auth_blocked` ou à un
+    `tmp_unowned` est une trace, jamais une part de l'identité de l'épisode ;
+    sans cela un rattachement changerait la clé de l'alerte (et celle de son
+    acquittement)."""
+    if alert.get("type") in ("auth_blocked", "tmp_unowned") \
+            and alert.get("lot") is not None:
         alert = {name: value for name, value in alert.items() if name != "lot"}
     key = list(exploitation.alert_key(alert))
     if alert.get("type") == "orphan_lot" and alert.get("grouped"):
@@ -3316,6 +3322,9 @@ def group_orphan_lots(alerts: list, resolve) -> list:
 #: champs d'une alerte gardés dans l'état (de quoi écrire la résolution)
 _KEPT = ("module", "rule", "project", "declaration_id", "subject", "action",
          "type", "agent", "lot", "title", "host", "since", "detail", "reason", "value",
+         # #11618 : le chemin d'un `tmp_unowned` est nécessaire à la clôture
+         # durable de son lot même quand l'alerte n'a pas de `lot` lié.
+         "path",
          "responsible", "stop_reason", "assignee", "harness", "account", "gauge",
          "provider", "currency", "urgent", "severity", "level",
          # L96 : `engagement_overdue` (la clé de dédoublonnage les lit)
@@ -3715,12 +3724,18 @@ class Notifier:
             # pas réutiliser un lot dont la clôture est encore due).
             self._flush_auth_blocked_lot_closures(db, now)
             self._resume_auth_blocked_pending(db, router, now, current=current)
+            # #11618 : reprendre les clôtures de lots tmp_unowned en attente
+            # avant de rattacher les épisodes courants (même sans lot lié).
+            self._flush_tmp_unowned_lot_closures(db, now)
             # #10847 : chaque épisode auth_blocked est rattaché à son lot de
             # suivi avant les événements et le calcul de wanted ; un épisode
             # sans lot (échec passager, humain introuvable) garde son
             # intention durable et sa notification humaine.
             deferred_auth_blocked = self._link_auth_blocked_lots(
                 db, current, router, now)
+            # #11618 : constat tmp_unowned de plus de 7 jours → lot durable
+            # pour un agent vivant de l'hôte du chemin, avant les briefs.
+            self._link_tmp_unowned_lots(db, current, now)
         acknowledgements = []
         if db is not None:
             # #1473 : un accusé se juge dans le périmètre qui l'a pris ; cette
@@ -3834,6 +3849,8 @@ class Notifier:
                 self._close_auth_blocked_lot(
                     db, alert, active, now,
                     journal=self.state.get("alert_journal"))
+            elif alert.get("type") == "tmp_unowned":
+                self._close_tmp_unowned_lot(db, alert, now=now)
         for key, alert in wanted.items():
             # #9994 : un gel apparu pendant la passe arrête la boucle avant
             # la prochaine levée ou le prochain envoi ; l'état de cette passe
@@ -4922,6 +4939,189 @@ class Notifier:
                     pending.pop(key, None)
         return deferred
 
+    def _link_tmp_unowned_lots(self, db, current, now) -> None:
+        """#11618 : lie chaque `tmp_unowned` de plus de 7 jours à son lot.
+
+        Le lot est déterministe par `(hôte, chemin)` et assigné à un agent
+        vivant de l'hôte du chemin ; sans agent vivant, `ensure_lot` ne crée
+        rien et le brief retombe sur le bureau (`alert_briefs`). Un échec
+        passager est simplement retenté à la passe suivante ; l'alerte reste
+        inchangée et son identité (`key_of`) ignore le `lot` rattaché.
+        """
+        if self.dry_run or db is None or not self._effects_open():
+            return
+        from . import tmp_unowned_lots
+        due = [alert for alert in (current or ())
+               if isinstance(alert, dict)
+               and alert.get("type") == "tmp_unowned"
+               and tmp_unowned_lots.is_due(alert, now)]
+        if not due:
+            return
+        try:
+            listing = storage.of(db).operations.listing()
+            closed = tmp_unowned_lots._closed_hosts(db)
+        except Exception as exc:  # noqa: BLE001 — pas de lot sans registre lisible
+            self.log("[tmp_unowned] registry unreadable, no lot linked (%s)"
+                     % type(exc).__name__)
+            return
+        active = self.state.get("active")
+        active = active if isinstance(active, dict) else {}
+        journal = self.state.get("alert_journal")
+        journal = journal if isinstance(journal, dict) else {}
+        for alert in due:
+            key = key_of(alert)
+            entry = active.get(key)
+            saved = journal.get(key)
+            existing = None
+            if isinstance(entry, dict):
+                existing = (entry.get("alert") or {}).get("lot")
+            if existing is None and isinstance(saved, dict):
+                existing = saved.get("lot")
+            lot_id = None
+            if existing is not None:
+                try:
+                    lot_id = int(existing)
+                except (TypeError, ValueError):
+                    lot_id = None
+            if lot_id is None:
+                try:
+                    linked = tmp_unowned_lots.ensure_lot(
+                        db, alert, listing=listing, closed_hosts=closed,
+                        cfg=self.cfg, now=now, actor=work.SYSTEM_SENDER,
+                        log=self.log)
+                except Exception as exc:  # noqa: BLE001 — la passe continue
+                    self.log("[tmp_unowned] lot not linked: %s"
+                             % _clean(_scrub(exc, ()), 160))
+                    linked = None
+                if not linked:
+                    continue
+                lot_id = int(linked["lot"])
+            alert["lot"] = lot_id
+            if isinstance(entry, dict):
+                stored_alert = entry.setdefault("alert", {})
+                stored_alert["lot"] = lot_id
+                for field in ("host", "path", "since"):
+                    if alert.get(field) is not None:
+                        stored_alert.setdefault(field, alert[field])
+            if isinstance(saved, dict):
+                saved["lot"] = lot_id
+                for field in ("host", "path", "since"):
+                    if alert.get(field) is not None:
+                        saved.setdefault(field, alert[field])
+
+    def _tmp_unowned_closure_state(self) -> dict:
+        closures = self.state.get("tmp_unowned_closures")
+        if not isinstance(closures, dict):
+            closures = self.state["tmp_unowned_closures"] = {}
+        return closures
+
+    @staticmethod
+    def _tmp_unowned_closure_key(alert: dict, source: str, lot_id) -> str:
+        if source:
+            return source
+        if lot_id:
+            return "tmp_unowned:lot:%d" % int(lot_id)
+        return ""
+
+    @staticmethod
+    def _tmp_unowned_closure_alert(alert: dict) -> dict:
+        stored = {"type": "tmp_unowned"}
+        for field in ("host", "path", "lot", "since", "agent"):
+            if alert.get(field) is not None:
+                stored[field] = alert.get(field)
+        return stored
+
+    def _close_tmp_unowned_lot(self, db, alert, now=None) -> None:
+        """#11618 : met en attente durable la clôture d'un `tmp_unowned`.
+
+        L'intention est écrite dans l'état avant la tentative (source
+        `hôte+chemin` si connue, sinon lot), puis reprise à chaque passe
+        jusqu'à un résultat terminal — y compris quand l'épisode résolu
+        n'avait pas de `lot` lié. Une panne transitoire ne perd donc jamais
+        la clôture.
+        """
+        if self.dry_run or db is None or not self._effects_open():
+            return
+        if not isinstance(alert, dict) or alert.get("type") != "tmp_unowned":
+            return
+        from . import tmp_unowned_lots
+        source = tmp_unowned_lots.source_for(alert)
+        lot_id = None
+        if alert.get("lot") is not None:
+            try:
+                lot_id = int(alert.get("lot"))
+            except (TypeError, ValueError):
+                lot_id = None
+            if lot_id is not None and lot_id <= 0:
+                lot_id = None
+        key = self._tmp_unowned_closure_key(alert, source, lot_id)
+        if not key:
+            return
+        closures = self._tmp_unowned_closure_state()
+        if key not in closures:
+            if now is None:
+                clock = getattr(self, "clock", None)
+                now = clock() if callable(clock) else time.time()
+            closures[key] = {
+                "alert": self._tmp_unowned_closure_alert(alert),
+                "source": source,
+                "lot": lot_id,
+                "queued_ts": float(now),
+            }
+            self.delivery_dirty = True
+        self._flush_tmp_unowned_lot_closures(db, now)
+
+    def _flush_tmp_unowned_lot_closures(self, db, now=None) -> None:
+        """#11618 : reprend les clôtures de lots tmp_unowned en attente.
+
+        Idempotent : un lot déjà terminal (ou absent) est retiré sans
+        nouvelle note ; une erreur de lecture ou de clôture (`retry`)
+        conserve l'intention pour la passe suivante.
+        """
+        if self.dry_run or db is None or not self._effects_open():
+            return
+        closures = self.state.get("tmp_unowned_closures")
+        if not isinstance(closures, dict) or not closures:
+            return
+        from . import tmp_unowned_lots
+        changed = False
+        for key in list(closures):
+            record = closures.get(key)
+            if not isinstance(record, dict):
+                closures.pop(key, None)
+                changed = True
+                continue
+            alert = record.get("alert")
+            alert = dict(alert) if isinstance(alert, dict) else {}
+            alert["type"] = "tmp_unowned"
+            if alert.get("host") is None and record.get("host") is not None:
+                alert["host"] = record.get("host")
+            if alert.get("path") is None and record.get("path") is not None:
+                alert["path"] = record.get("path")
+            if alert.get("lot") is None and record.get("lot") is not None:
+                alert["lot"] = record.get("lot")
+            if not alert.get("host") and not alert.get("path") \
+                    and alert.get("lot") is None:
+                closures.pop(key, None)
+                changed = True
+                continue
+            try:
+                status = tmp_unowned_lots.resolve_lot(
+                    db, alert, now=now, log=self.log)
+            except Exception as exc:  # noqa: BLE001 — la passe continue
+                self.log("[tmp_unowned] lot not closed: %s"
+                         % _clean(_scrub(exc, ()), 160))
+                continue
+            if status in ("closed", "terminal"):
+                closures.pop(key, None)
+                changed = True
+                if status == "closed":
+                    self.log("[tmp_unowned] lot closed for %s"
+                             % _clean(str(alert.get("path")
+                                           or alert.get("lot") or ""), 120))
+        if changed:
+            self.delivery_dirty = True
+
     def _close_auth_blocked_lot(self, db, alert, active=None, now=None,
                                 journal=None) -> None:
         """#10847 : met en attente durable la clôture d'un lot auth_blocked.
@@ -5114,10 +5314,20 @@ class Notifier:
                         close = getattr(self, "_close_auth_blocked_lot", None)
                         if close is not None:
                             close(db, entry, active, journal=journal)
+                    elif (isinstance(entry, dict)
+                          and entry.get("type") == "tmp_unowned"):
+                        close = getattr(self, "_close_tmp_unowned_lot", None)
+                        if close is not None:
+                            close(db, entry)
         event_fields = ("type", "project", "agent", "lot", "host",
                         "cause_key", "observed_version", "emitter_host")
         for key, alert in seen.items():
-            stored = {k: alert.get(k) for k in event_fields
+            fields = event_fields
+            if alert.get("type") == "tmp_unowned":
+                # #11618 : garder le chemin pour clore le lot par sa source
+                # même si l'épisode journalisé n'a pas de `lot` lié.
+                fields = event_fields + ("path",)
+            stored = {k: alert.get(k) for k in fields
                       if alert.get(k) is not None}
             if key in journal:
                 if journal[key] != stored:
@@ -6138,7 +6348,8 @@ class Notifier:
                     orchestrator_names=module_orchestrators,
                     observation_names=observers,
                     closed_hosts=closed, dead_out=dead, covered=covered,
-                    avatar_names=(avatar,) if avatar else (), desk_names=route_names)
+                    avatar_names=(avatar,) if avatar else (), desk_names=route_names,
+                    now=now)
             except Exception as exc:  # noqa: BLE001 - l'alerte part quand même
                 self.log("[%s] mail to agents not prepared (%s)" % (kind, exc))
                 unevaluated.add(key)
