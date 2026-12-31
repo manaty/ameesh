@@ -57,9 +57,10 @@ class NeverLaunchedTest(unittest.TestCase):
                 "non lancé : arrêt après le contrat négatif tests.test_a")
             self.assertFalse(child.finished)
             self.assertNotIn("code de retour None", child.motive())
-        # #4814 : un module non lancé ne compte pas comme joué jusqu'au bout.
+        # #4814 : un module non lancé ne compte pas comme joué jusqu'au bout ;
+        # #11599 : le contrat rouge test_a, lancé et terminé, compte, lui.
         summary = auto._tests_summary([run])
-        self.assertIn("3 modules dont 0 joués jusqu'au bout", summary)
+        self.assertIn("3 modules dont 1 joués jusqu'au bout", summary)
 
     def test_the_projection_says_not_started_for_the_leaf(self):
         def execute(*args, **kwargs):
