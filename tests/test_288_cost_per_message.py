@@ -92,6 +92,11 @@ class ResidentInputsBoundaryTest(unittest.TestCase):
     capture ne le voit pas ; `_resident_turn_end` attend, puis
     `_resident_usage_final` l'inclut dans l'événement écrit."""
 
+    def tearDown(self):
+        from ameesh import runner
+        self.assertTrue(runner._journal.flush(5.0),
+                        "journal asynchrone non vidé avant le test suivant")
+
     def _worker(self, tmp):
         from ameesh.runner import AgentWorker
         worker = AgentWorker.__new__(AgentWorker)
@@ -165,9 +170,13 @@ class ResidentInputsBoundaryTest(unittest.TestCase):
         worker = self._worker(tmp)
         fin = SimpleNamespace(status=resident.COMPLETED, session="s1")
         with mock.patch("ameesh.resident_runner.write_usage_event",
-                        return_value=False):
+                        return_value=False), \
+                mock.patch("ameesh.runner.log_async") as journal:
             self.assertEqual(worker._resident_usage_final(
                 self._rp(), fin, [7]), (True, None))
+        journal.assert_called_once_with(
+            "[w] resident inputs event not written: message attribution "
+            "lost for this turn")
 
 
 class InputsAttributionTest(unittest.TestCase):
