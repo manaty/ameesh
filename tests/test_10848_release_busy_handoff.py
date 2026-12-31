@@ -117,11 +117,12 @@ class HandoffReportTest(base.ReportTest):
         urgent.assert_called_once()
         self.assertIs(urgent.call_args.kwargs.get("urgent"), True)
 
-    def test_new_holder_after_the_deadline_opens_a_new_episode(self):
+    def test_new_holder_after_the_deadline_sends_no_second_notice(self):
         cfg = self.cfg()
         self.assert_transient(self.report(cfg=cfg, now=NOW, holders=[holder()]))
         later = holder(execution="exec-3", expires_at=iso(NOW + 330.0))
-        self.assert_transient(self.report(cfg=cfg, now=NOW + 300.0, holders=[later]))
+        # #11584: one notice per version and recipient, whatever the holder.
+        self.report(cfg=cfg, now=NOW + 300.0, holders=[later]).assert_not_called()
 
     def test_same_tag_candidate_sequence_is_cutoff_information(self):
         send = self.report(holders=[holder(host=AG2, sha=SHA)],
