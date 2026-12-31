@@ -423,12 +423,14 @@ class Selection:
             joues = ("contrats et tests du lot"
                      if self.fallback.get("transverse")
                      or self.fallback.get("changed_tests")
+                     or self.fallback.get("own_impacted")
                      or self.fallback.get("importers") else "contrats seuls")
             line = ("sélection incertaine (%s) : %s (%d module(s))"
                     % (cause, joues, len(self.modules)))
             #: #7823 : la part du lot se lit à part — ses tests, et les
             #: importateurs statiques de ses fichiers retenus dans le budget.
             own = len(self.fallback.get("changed_tests") or ())
+            own_impacted = len(self.fallback.get("own_impacted") or ())
             importers = len(self.fallback.get("importers") or ())
             dropped = int(self.fallback.get("importers_dropped") or 0)
             #: #10084 : les témoins directs (tests qui nomment une fonction
@@ -437,10 +439,10 @@ class Selection:
             witnesses = len(self.fallback.get("witnesses") or ())
             left = [item for item in (self.fallback.get("witnesses_skipped") or ())
                     if isinstance(item, dict)]
-            if own or importers or dropped or witnesses or left:
-                line += ("; lot : %d test(s) changé(s), %d témoin(s), "
-                         "%d importateur(s)%s"
-                         % (own, witnesses, importers,
+            if own or own_impacted or importers or dropped or witnesses or left:
+                line += ("; lot : %d test(s) changé(s), %d lecteur(s) du diff "
+                         "propre, %d témoin(s), %d importateur(s)%s"
+                         % (own, own_impacted, witnesses, importers,
                             " (%d au-delà du budget)" % dropped if dropped else ""))
             if left:
                 line += ("; témoins non joués (budget), à jouer avant le "
@@ -648,7 +650,7 @@ def _verdict_parts(selection: Selection) -> dict[str, list[dict]]:
     n'ayant qu'un lot et des contrats."""
     fallback = selection.fallback or {}
     own: set[str] = set()
-    for key in ("changed_tests", "witnesses", "importers"):
+    for key in ("changed_tests", "own_impacted", "witnesses", "importers"):
         own |= {str(name) for name in (fallback.get(key) or ())}
     groups: dict[str, list[dict]] = {kind: [] for kind in VERDICT_KINDS}
     for part in selection.parts:
@@ -928,7 +930,8 @@ def filter_guest_plan(plan: dict, excluded: Sequence[dict]
         new["contract"] = kept(raw_contract)
     if fallback:
         folio = dict(fallback)
-        for key in ("modules", "contracts", "transverse", "changed_tests"):
+        for key in ("modules", "contracts", "transverse", "changed_tests",
+                    "own_impacted"):
             if isinstance(fallback.get(key), (list, tuple)):
                 folio[key] = kept(fallback.get(key))
         folio["excluded"] = [dict(item) for item in applied]

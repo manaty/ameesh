@@ -1714,6 +1714,20 @@ def contract_fallback(prepared: Prepared, params, *, head: str, base: str,
     changed_tests = [str(name) for name, entry in (plan.get("classes") or {}).items()
                      if isinstance(entry, (list, tuple)) and entry
                      and str(entry[0]) == "P0"]
+    #: #11572 : les modules que le plan relie à son **diff propre** (lecteurs
+    #: des données changées, blocs des fichiers changés) sont dus par le diff,
+    #: même classés P1. Sans eux, le repli sautait test_8549_ci_hosts sur un
+    #: changement de tests/parts/toujours.txt (#11557) : rouge en CI de paquet.
+    own_impact = plan.get("own_impact") if isinstance(plan.get("own_impact"), dict) else {}
+    own_diff: list[str] = []
+    for key, entry in own_impact.items():
+        name = str(key)
+        if name in changed_tests or name in own_diff or name not in tree_modules:
+            continue
+        if isinstance(entry, (list, tuple)) and entry \
+                and str(entry[0]) in ("P0", "P1"):
+            own_diff.append(name)
+    own_diff.sort()
     #: #7823 : diff lu, seuls les tests que le lot change lui-même comptent.
     #: Les P0 d'un plan jugé depuis le commit de la carte portent toute la
     #: dérive de `main` (247 modules le 18/11 pour #7813) : le repli jouait
@@ -1736,7 +1750,7 @@ def contract_fallback(prepared: Prepared, params, *, head: str, base: str,
                    if name in stems or any(stem.endswith("/" + name)
                                            for stem in stems))
         changed_tests = sorted(own)
-        taken = set(changed_tests) | set(required) | set(transverse)
+        taken = set(changed_tests) | set(own_diff) | set(required) | set(transverse)
         queues, durations = _importer_queues(prepared, head, changes,
                                              tree_modules, deadline=deadline)
         #: #10084 : les témoins directs d'abord, sous leur propre budget ; les
@@ -1745,8 +1759,8 @@ def contract_fallback(prepared: Prepared, params, *, head: str, base: str,
         #: laissé dans la dernière part, il pouvait ne pas être joué avant
         #: l'échéance sans figurer dans `witnesses_skipped`.
         witnesses, witnesses_skipped = _witnesses(
-            prepared, head, base, queues, durations, set(changed_tests),
-            deadline=deadline)
+            prepared, head, base, queues, durations,
+            set(changed_tests) | set(own_diff), deadline=deadline)
         if queues:
             importers, importers_skipped = _budget_importers(
                 queues, durations, taken | set(witnesses),
@@ -1767,7 +1781,7 @@ def contract_fallback(prepared: Prepared, params, *, head: str, base: str,
     #: Chaque part rend son flux en finissant : un budget épuisé plus loin
     #: garde la preuve du lot, et un rouge du lot est vu avant l'échéance.
     own_part: list[str] = []
-    for name in (*sorted(changed_tests), *witnesses):
+    for name in (*sorted(changed_tests), *own_diff, *witnesses):
         if name not in own_part:
             own_part.append(name)
     importer_part = [name for name in dict.fromkeys(importers)
@@ -1782,7 +1796,7 @@ def contract_fallback(prepared: Prepared, params, *, head: str, base: str,
         return None
     classes = tuple(getattr(block, "classes", ()) or ())
     rank = classes[0] if classes else "P1"
-    extra = bool(transverse or changed_tests or importers or witnesses)
+    extra = bool(transverse or changed_tests or own_diff or importers or witnesses)
     fallback = {
         "cause": chosen.causes[0],
         "causes": list(chosen.causes),
@@ -1790,6 +1804,7 @@ def contract_fallback(prepared: Prepared, params, *, head: str, base: str,
         "contracts": list(required),
         "transverse": sorted(transverse),
         "changed_tests": sorted(changed_tests),
+        "own_impacted": list(own_diff),
         "importers": list(importers),
         "importers_dropped": len(importers_skipped),
         "importers_skipped": list(importers_skipped),
