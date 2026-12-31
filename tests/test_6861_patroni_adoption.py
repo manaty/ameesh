@@ -160,12 +160,29 @@ class AdoptionPyTest(unittest.TestCase):
     def test_topologie_et_inventaire_ep83_ecart_primaire_volontaire(self):
         noeuds = self.mod.lire_noeuds_conf(REPLICATION / "noeuds.conf")
         # #8027 : le primaire permanent est le hub, seul hôte allumé en veille ;
-        # topologie.json (primaire préféré ameesh-agents-1) est périmée et le
-        # plan Patroni suspendu jusqu'à révision (#6959). L'écart est volontaire
-        # et doit rester unique : toute autre divergence échoue ici.
+        # Le hub est nofailover dans Patroni : le contrôle doit refuser son
+        # adoption même si le primaire préféré n'est qu'une préférence.
         self.assertEqual(
             self.mod.comparer_topologie(self.topologie, noeuds),
-            ["primaire d'EP8.3 manaty-mesh-1, primaire préféré de Patroni ameesh-agents-1"])
+            ["primaire d'EP8.3 manaty-mesh-1 : nofailover interdit son adoption comme leader Patroni"])
+
+    def test_primaire_eligible_non_prefere_accepte(self):
+        noeuds = self.mod.lire_noeuds_conf(REPLICATION / "noeuds.conf")
+        hub = next(n for n in self.topologie["noeuds"] if n["nom"] == "manaty-mesh-1")
+        inventaire = next(n for n in noeuds if n["nom"] == hub["nom"])
+        hub.update(nofailover=False, nosync=False, priorite=80)
+        inventaire.update(nofailover=False, synchrone=True, priorite=80)
+        self.assertEqual(self.mod.comparer_topologie(self.topologie, noeuds), [])
+
+    def test_aucun_ou_plusieurs_primaires_refuses(self):
+        noeuds = self.mod.lire_noeuds_conf(REPLICATION / "noeuds.conf")
+        for n in noeuds:
+            n["role"] = "standby"
+        self.assertTrue(any("un seul attendu" in e for e in
+                            self.mod.comparer_topologie(self.topologie, noeuds)))
+        noeuds[0]["role"] = noeuds[1]["role"] = "primaire"
+        self.assertTrue(any("un seul attendu" in e for e in
+                            self.mod.comparer_topologie(self.topologie, noeuds)))
 
     def test_topologie_ecarts_detectes(self):
         noeuds = self.mod.lire_noeuds_conf(REPLICATION / "noeuds.conf")
@@ -256,7 +273,7 @@ class AdoptionPyTest(unittest.TestCase):
                       ("manaty-mesh-1", "replica", "streaming", 0))
         ecarts, notes = self.mod.verifier_cible(self._grappe(doc), self.topologie, 1048576)
         self.assertEqual(ecarts, [])
-        self.assertTrue(notes and "switchover" in notes[0])
+        self.assertTrue(notes and "plan de veille" in notes[0])
 
     def test_etat_membre(self):
         grappe = self._grappe(CIBLE)

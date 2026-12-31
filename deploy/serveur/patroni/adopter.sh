@@ -220,7 +220,7 @@ phase_primaire() {
   [[ -z $(cle_dcs initialize) ]] || die "le DCS porte déjà une clé initialize sans leader : grappe à examiner (patronictl list), pas de réamorçage aveugle"
   aucun_autre_primaire
   [[ $NOM_LOCAL == "$(topologie_valeur primaire_prefere)" ]] \
-    || info "ATTENTION : $NOM_LOCAL n'est pas le primaire préféré ; patronictl switchover après l'adoption"
+    || info "ATTENTION : $NOM_LOCAL n'est pas le primaire préféré ; vérifier la topologie et le plan de veille avant toute bascule"
   log "adoption de $NOM_LOCAL par Patroni (redémarrage bref de la base : les clients se reconnectent par le DSN)"
   passer_sous_patroni
   if (( REEL )); then

@@ -17,8 +17,8 @@ l'application est EP8.4. Il ne touche ni `installer-serveur.sh`, ni
 > allumé au repos. La topologie de ce répertoire (primaire préféré
 > `ameesh-agents-1`, promotion préalable du hub vers AG1) est donc **périmée** :
 > `adoption.py topologie` la refuse désormais contre
-> `replication/noeuds.conf` (écart « primaire d'EP8.3 manaty-mesh-1, primaire
-> préféré de Patroni ameesh-agents-1 »), et `adopter.sh` ne doit pas être joué
+> `replication/noeuds.conf` car le primaire EP8.3 est marqué `nofailover`,
+> et `adopter.sh` ne doit pas être joué
 > avant une révision de `topologie.json` et une décision owner. #6959 est en
 > attente. Ne pas promouvoir un agent pour contourner cet écart.
 
@@ -308,8 +308,9 @@ Ce que les phases contrôlent, et refusent :
 - slots : Patroni supprime un slot physique qu'il ne connaît pas. Ceux
   d'EP8.3 portent déjà le nom des membres (`ameesh_agents_2`, `manaty_mesh_1`) ;
 - `primaire` : jamais sur le hub `nofailover` (Patroni ne le garderait pas
-  leader ; si l'aller-retour de #6947 l'a laissé primaire, `promouvoir.sh`
-  ramène d'abord le primaire sur ameesh-agents-1), quorum etcd, aucune clé `leader` ni `initialize` dans le DCS,
+  leader). Le primaire étant aujourd'hui sur le hub pour #8027, cette
+  incompatibilité bloque l'adoption ; ne pas le promouvoir sur un agent pour
+  contourner ce contrôle. Il faut aussi un quorum etcd, aucune clé `leader` ni `initialize` dans le DCS,
   aucun autre primaire joignable ;
 - `standby` : un leader dans le DCS, `running` dans son API, avec le même
   identifiant système que le `data_dir` local. Sinon, Patroni réinitialiserait
