@@ -41,7 +41,7 @@ A12, B12, C12 = A[:12], B[:12], C[:12]
 NOW = 2_000_000_000.0
 BOUNDS = mechanics.DeployedBounds(staging_missed_releases=1,
                                   root_age_seconds=86400,
-                                  poste_missed_releases=1, staging_catchup_age_seconds=9600)
+                                  poste_missed_releases=1)
 
 
 def make_venv(base, sha12, version):
