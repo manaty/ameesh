@@ -208,6 +208,71 @@ Voie pour le commit d'une session externe destiné à un lot ameesh, au choix :
 Une session de bureau-goal n'atteste jamais un commit qu'elle n'a pas fait,
 même signé « bureau » : elle le refuse et le note sur le lot (#7859, #10793).
 
+## Rattrapage automatique du runtime staging (#11573)
+
+Depuis #11573, le runtime staging du contrôleur (`runtime-controleur`, le
+venv du bureau) et le worker `vm-adapter` ne demandent plus un geste manuel
+par release (#10438). Une minuterie **système** locale, installée une fois
+par le bureau en root sur bureau-goal, lit la dernière attestation
+`staging.attested` du journal partagé et applique la même procédure que le
+rattrapage manuel :
+
+- elle vérifie l'ancre de la cible contre la forge protégée (étiquette de
+  release unique sur le commit attesté, ou tête verte ancêtre de `main`),
+  comme `adapter-catchup.py` ;
+- elle ne redescend jamais sous la version ou le commit en place (version
+  numérique, ascendance Git) ; un composant déjà en avance reste intact ;
+- elle installe le runtime du bureau avec l'`installer-bureau-goal.sh` extrait
+  du **commit vérifié**, exécuté sous le compte `bureau` (jamais root), puis
+  contrôle que l'unité `ameesh-runner-agent@bureau.service` est active et que
+  son MainPID porte le `venv-<sha12>` cible ;
+- elle lance le helper root existant
+  `/usr/local/sbin/ameesh-vm-adapter-catchup` (forme `vX.Y.Z <sha>` quand
+  l'attestation porte l'étiquette, sinon `--staging <sha>`) ;
+- sur santé rouge, elle revient à la version précédente : `retour` de
+  l'installateur pour le runtime, lien `venv-previous` et copies root
+  précédentes pour l'adaptateur. Un reçu de santé non concluant est consigné
+  sans bloquer (§3) ;
+- elle écrit son reçu borné dans `/opt/ameesh-bureau-goal-catchup/catchup.json`
+  (verdict `ok`, `sante-ko`, `sante-non-concluante` ou `refus`, détail des
+  deux composants). Un même commit en échec n'est retenté qu'après 15 min.
+
+Le lot `#10438` (`empreinte:ameesh:deploiement:…`) ne s'ouvre plus que si
+l'automatisme échoue au-delà de sa borne : la minuterie passe chaque minute
+et une release est rattrapée bien avant la release suivante.
+
+### Pose unique (bureau, root sur bureau-goal)
+
+Aucune commande de cette étape n'a été exécutée par l'auteur du lot (#11573,
+classe sensible) : le bureau la joue en root sur bureau-goal, depuis un clone
+d'ameesh à la version qui contient le lot.
+
+```sh
+S=deploy/bureau/rattrapage-bureau-goal.py
+U=/etc/systemd/system
+install -m 0755 -o root -g root "$S" /usr/local/sbin/ameesh-bureau-goal-catchup
+install -m 0644 deploy/systemd/ameesh-bureau-goal-catchup.service \
+                deploy/systemd/ameesh-bureau-goal-catchup.timer "$U"/
+install -d -m 0755 -o root -g root /opt/ameesh-bureau-goal-catchup
+systemctl daemon-reload
+systemctl enable --now ameesh-bureau-goal-catchup.timer
+```
+
+Vérification : `systemctl status ameesh-bureau-goal-catchup.timer`,
+`systemctl start ameesh-bureau-goal-catchup.service`,
+`journalctl -u ameesh-bureau-goal-catchup -n 20 --no-pager`. Un passage
+réussi rend une ligne JSON avec `"verdict":"ok"` (ou `"a-jour"` quand la
+même release est déjà rattrapée) et `catchup.json` porte les deux composants.
+Le helper utilise `/etc/ameesh-vm-adapter/database.env` (même connexion
+opérateur que le worker) et `/opt/ameesh-vm-adapter/venv` pour la lecture en
+base ; il n'ajoute aucun droit SQL ni sudo.
+
+Retour arrière : `systemctl disable --now ameesh-bureau-goal-catchup.timer`,
+retirer les deux unités de `/etc/systemd/system/` et
+`/usr/local/sbin/ameesh-bureau-goal-catchup`, puis `systemctl daemon-reload`.
+Le reçu et l'état restent sous `/opt/ameesh-bureau-goal-catchup`. Les deux
+composants reviennent alors au geste manuel du bureau par release.
+
 ## Retrait
 
 1. `REVOKE ALL` puis `DROP OWNED BY bureau_goal; DROP ROLE bureau_goal` (la

@@ -1,0 +1,512 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""#11573: automatisation du rattrapage staging de bureau-goal.
+
+La minuterie locale lit la release active attestée, vérifie son ancre contre
+la forge, ne redescend jamais sous la version en place, rattrape
+``runtime-controleur`` et ``vm-adapter``, revient à la version précédente sur
+santé rouge, et ne laisse ouvrir un lot #10438 que si l'automatisme échoue
+au-delà de sa borne.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from ameesh import component_drift as cd
+from ameesh import component_report as cr
+from ameesh import deployed_components as dc
+from ameesh import mechanics
+
+ROOT = Path(__file__).resolve().parents[1]
+HELPER = ROOT / "deploy/bureau/rattrapage-bureau-goal.py"
+SPEC = importlib.util.spec_from_file_location(
+    "rattrapage_bureau_goal", HELPER)
+h = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = h
+SPEC.loader.exec_module(h)
+REAL = dc.load_registry(ROOT / "deploy" / "components.json")
+
+A, B, C = "a" * 40, "b" * 40, "c" * 40
+A12, B12, C12 = A[:12], B[:12], C[:12]
+NOW = 2_000_000_000.0
+BOUNDS = mechanics.DeployedBounds(staging_missed_releases=1,
+                                  root_age_seconds=86400,
+                                  poste_missed_releases=1)
+
+
+def make_venv(base, sha12, version):
+    target = Path(base) / ("venv-" + sha12)
+    meta = (target / "lib/python3.12/site-packages"
+            / ("ameesh-%s.dist-info" % version) / "METADATA")
+    meta.parent.mkdir(parents=True, exist_ok=True)
+    meta.write_text("Metadata-Version: 2.1\nName: ameesh\nVersion: %s\n"
+                    % version)
+    return target
+
+
+def point_link(base, target_name):
+    link = Path(base) / "venv"
+    link.unlink(missing_ok=True)
+    os.symlink(target_name, link)
+
+
+class ActiveReleaseTest(unittest.TestCase):
+    def test_reads_the_newest_valid_attestation_and_its_tag(self):
+        rows = [
+            {"id": 1, "ts": 10, "data": {"sha": A, "vm_adapter": {"tag": "v2.60.4"}}},
+            {"id": 2, "ts": 20, "data": {"sha": "not-a-sha"}},
+            {"id": 3, "ts": 30, "data": {"sha": B, "vm_adapter": {"tag": "v2.60.5"}}},
+        ]
+        active = h.select_release(rows)
+        self.assertEqual((active.event_id, active.sha, active.tag),
+                         (3, B, "v2.60.5"))
+        # JSON text from the SQL driver and an absent/invalid tag still work.
+        active = h.select_release([
+            {"id": 4, "ts": 40, "data": json.dumps({"sha": C})}])
+        self.assertEqual((active.sha, active.tag), (C, ""))
+        self.assertIsNone(h.select_release([{"id": 5, "data": {}}]))
+        self.assertIsNone(h.select_release([]))
+
+    def test_attestation_rows_are_normalized(self):
+        self.assertEqual(h.parse_attestations([{"id": "2", "ts": "3.5",
+                                                 "data": '{"sha":"%s"}' % A}]),
+                         [{"id": 2, "ts": 3.5, "data": {"sha": A}}])
+
+    def test_database_env_parser_reads_only_the_config_path(self):
+        cfg = h.parse_database_env(
+            "# comment\nexport AMEESH_CONFIG='/etc/ameesh/config.json'\n")
+        self.assertEqual(cfg, Path('/etc/ameesh/config.json'))
+        for text in ("", "OTHER=1\n", "AMEESH_CONFIG=relative\n",
+                     "AMEESH_CONFIG=/a\nAMEESH_CONFIG=/b\n"):
+            with self.subTest(text=text), self.assertRaises(h.Refused):
+                h.parse_database_env(text)
+
+
+class AnchorTest(unittest.TestCase):
+    """L'ancre est vérifiée contre la forge comme adapter-catchup.py."""
+
+    def git(self, repo, *args):
+        return subprocess.check_output(
+            ["/usr/bin/git", "-C", str(repo), "-c", "user.name=Test",
+             "-c", "user.email=test@invalid", *args],
+            stderr=subprocess.DEVNULL).decode().strip()
+
+    def make_forge(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        repo = Path(temp.name) / "forge"
+        repo.mkdir()
+        (repo / "pyproject.toml").write_text(
+            '[project]\nname = "ameesh"\nversion = "2.60.5"\n')
+        notes = repo / "docs/versions/2.60.5.md"
+        notes.parent.mkdir(parents=True)
+        notes.write_text("Release notes\n")
+        self.git(repo, "init", "-q", "-b", "main")
+        self.git(repo, "add", ".")
+        self.git(repo, "commit", "-qm",
+                 "release: 2.60.5\n\nameesh-release: 2.60.5")
+        self.git(repo, "tag", "v2.60.5")
+        return repo
+
+    def test_release_tag_is_verified_against_main_marker_version_and_notes(self):
+        forge = self.make_forge()
+        sha = self.git(forge, "rev-parse", "HEAD")
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            with mock.patch.object(h, "ORIGIN", str(forge)):
+                fetched = h.verify_target(sha, "v2.60.5", work)
+            self.assertEqual((fetched.sha, fetched.version, fetched.tag),
+                             (sha, "2.60.5", "v2.60.5"))
+            # Tag moved to another commit: refused.
+            other = Path(temp) / "other"
+            other.mkdir()
+            with mock.patch.object(h, "ORIGIN", str(forge)), \
+                    self.assertRaisesRegex(h.Refused, "another commit"):
+                h.verify_target("f" * 40, "v2.60.5", other)
+
+    def test_untagged_green_head_is_accepted_only_on_main(self):
+        forge = self.make_forge()
+        (forge / "marker").write_text("green head\n")
+        self.git(forge, "add", ".")
+        self.git(forge, "commit", "-qm", "#9999: green head")
+        head = self.git(forge, "rev-parse", "HEAD")
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            with mock.patch.object(h, "ORIGIN", str(forge)):
+                fetched = h.verify_target(head, "", work)
+            self.assertEqual((fetched.sha, fetched.version, fetched.tag),
+                             (head, "2.60.5", None))
+            # Commit outside main is refused, including its own bare tag.
+            self.git(forge, "checkout", "-q", "-b", "outside")
+            (forge / "marker").write_text("outside\n")
+            self.git(forge, "add", ".")
+            self.git(forge, "commit", "-qm", "outside main")
+            outside = self.git(forge, "rev-parse", "HEAD")
+            other = Path(temp) / "outside"
+            other.mkdir()
+            with mock.patch.object(h, "ORIGIN", str(forge)), \
+                    self.assertRaises(h.Refused):
+                h.verify_target(outside, "", other)
+
+
+class NoDowngradeTest(unittest.TestCase):
+    def test_never_downgrades_below_installed_version_or_commit(self):
+        class Git:
+            def resolve(self, prefix):
+                hits = [sha for sha in (A, B, C) if sha.startswith(prefix)]
+                return hits[0] if len(hits) == 1 else None
+
+            def descends(self, ancestor, descendant):
+                parents = {A: None, B: A, C: B}
+                cursor = descendant
+                while cursor:
+                    if cursor == ancestor:
+                        return True
+                    cursor = parents.get(cursor)
+                return False
+
+        git = Git()
+        installed_a = {"venv": "venv-" + A12, "prefix": A12,
+                       "version": "2.60.4"}
+        installed_b = {"venv": "venv-" + B12, "prefix": B12,
+                       "version": "2.60.5"}
+        decide = lambda sha, ver, inst: h.update_decision(
+            sha, ver, inst, resolve=git.resolve, descends=git.descends)
+        self.assertEqual(decide(B, "2.60.5", installed_a)[0], "install")
+        self.assertEqual(decide(A, "2.60.4", installed_a)[0], "already")
+        self.assertEqual(decide(B, "2.60.5", installed_b)[0], "already")
+        # Installed ahead by version: no downgrade.
+        self.assertEqual(decide(A, "2.60.4", installed_b)[0], "refuse")
+        # Same version, older ancestor: conserved, never switched.
+        self.assertEqual(decide(A, "2.60.5", installed_b)[0], "conserve")
+        # Same version with an unknown installed commit: fail closed.
+        self.assertEqual(decide(C, "2.60.5", {"prefix": "ddd",
+                                              "version": "2.60.5"})[0],
+                         "refuse")
+        # Higher version with an unknown installed commit: upgrade.
+        self.assertEqual(decide(C, "2.60.6", {"prefix": "ddd",
+                                              "version": "2.60.5"})[0],
+                         "install")
+
+    def test_installed_commit_is_not_switched_when_target_is_older(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bureau = root / "bureau"
+            adapter = root / "adapter"
+            state = root / "state"
+            for path in (bureau, adapter, state):
+                path.mkdir()
+            make_venv(bureau, B12, "2.60.5")
+            point_link(bureau, "venv-" + B12)
+            make_venv(adapter, B12, "2.60.5")
+            point_link(adapter, "venv-" + B12)
+
+            class Fetched:
+                sha = A
+                version = "2.60.4"
+                tag = "v2.60.4"
+
+                def resolve(self, prefix):
+                    hits = [sha for sha in (A, B) if sha.startswith(prefix)]
+                    return hits[0] if len(hits) == 1 else None
+
+                def descends(self, ancestor, descendant):
+                    return (ancestor, descendant) in ((A, A), (B, B),
+                                                       (A, B))
+
+            with mock.patch.object(h, "BASE", state), \
+                    mock.patch.object(h, "verify_target",
+                                      return_value=Fetched()), \
+                    mock.patch.object(h, "run_installer") as installer, \
+                    mock.patch.object(h, "adapter_catchup") as adapter_call:
+                receipt, code = h.execute(
+                    h.ActiveRelease(9, A, "v2.60.4"),
+                    now=NOW, bureau_base_path=bureau,
+                    adapter_base_path=adapter)
+            self.assertEqual(code, 1)
+            self.assertEqual(receipt["verdict"], "refus")
+            self.assertEqual(receipt["runtime"]["state"], "refuse")
+            self.assertEqual((bureau / "venv").resolve().name,
+                             "venv-" + B12)
+            self.assertEqual((adapter / "venv").resolve().name,
+                             "venv-" + B12)
+            installer.assert_not_called()
+            adapter_call.assert_not_called()
+
+
+class CatchupFlowTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.bureau = self.root / "bureau"
+        self.adapter = self.root / "adapter"
+        self.state = self.root / "state"
+        for path in (self.bureau, self.adapter, self.state):
+            path.mkdir()
+        make_venv(self.bureau, A12, "2.60.4")
+        point_link(self.bureau, "venv-" + A12)
+        make_venv(self.adapter, A12, "2.60.4")
+        point_link(self.adapter, "venv-" + A12)
+        (self.adapter / "checks").mkdir()
+        (self.adapter / "remote").mkdir()
+        self.old_health = self.adapter / "checks/health.py"
+        self.old_health.write_text("old health\n")
+        self.old_process = self.adapter / "checks/venv-processus.py"
+        self.old_process.write_text("old process\n")
+        self.old_remote = self.adapter / "remote/vm-remote.py"
+        self.old_remote.write_text("old remote\n")
+        self.installer_calls = []
+        self.adapter_calls = []
+        self.runtime_red = False
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def fake_fetched(self, sha=B, version="2.60.5", tag="v2.60.5"):
+        parent = self.root
+
+        class Fetched:
+            pass
+
+        fetched = Fetched()
+        fetched.sha = sha
+        fetched.version = version
+        fetched.tag = tag or None
+        fetched.git = ("git",)
+        fetched.work = parent
+
+        def resolve(prefix):
+            hits = [sha for sha in (A, B) if sha.startswith(prefix)]
+            return hits[0] if len(hits) == 1 else None
+
+        def descends(ancestor, descendant):
+            return (ancestor, descendant) in ((A, A), (B, B), (A, B))
+
+        fetched.resolve = resolve
+        fetched.descends = descends
+        return fetched
+
+    def fake_installer(self, script, step, arg=None, home=None):
+        self.installer_calls.append((step, arg))
+        if step == "installer":
+            make_venv(self.bureau, B12, "2.60.5")
+            previous = (self.bureau / "venv").resolve().name
+            point = self.bureau / "venv.precedent"
+            point.unlink(missing_ok=True)
+            os.symlink(previous, point)
+            point_link(self.bureau, "venv-" + B12)
+            return 0
+        if step == "retour":
+            name = (self.bureau / "venv.precedent").resolve().name
+            point_link(self.bureau, name)
+            return 0
+        if step == "relancer":
+            return 0
+        return 1
+
+    def fake_health(self, base, expect, **kwargs):
+        info = h.installed_venv(base)
+        if info and (info["prefix"].startswith(expect)
+                     or expect.startswith(info["prefix"])):
+            if self.runtime_red and expect == B12:
+                return {"verdict": "rouge", "reason": "unit crashed"}
+            return {"verdict": "sain", "venv": info["venv"]}
+        return {"verdict": "rouge", "reason": "old process"}
+
+    def fake_adapter(self, verdict):
+        def call(tag, sha):
+            self.adapter_calls.append((tag, sha))
+            make_venv(self.adapter, B12, "2.60.5")
+            point_link(self.adapter, "venv-" + B12)
+            self.old_health.write_text("new health\n")
+            return {"verdict": verdict, "health": {"verdict": "sans-objet"}}
+        return call
+
+    def run_execute(self, adapter_call, *, active=None):
+        active = active or h.ActiveRelease(10, B, "v2.60.5")
+        with mock.patch.object(h, "BASE", self.state), \
+                mock.patch.object(h, "verify_target",
+                                  return_value=self.fake_fetched()), \
+                mock.patch.object(h, "extract_installer",
+                                  return_value=self.root / "installer.sh"), \
+                mock.patch.object(h, "run_installer", side_effect=self.fake_installer), \
+                mock.patch.object(h, "runtime_health", side_effect=self.fake_health), \
+                mock.patch.object(h, "adapter_catchup", side_effect=adapter_call):
+            return h.execute(active, now=NOW, bureau_base_path=self.bureau,
+                             adapter_base_path=self.adapter)
+
+    def test_success_updates_both_components_and_reports_ok(self):
+        receipt, code = self.run_execute(
+            self.fake_adapter("ok"))
+        self.assertEqual((receipt["verdict"], code), ("ok", 0))
+        self.assertEqual(receipt["sha"], B)
+        self.assertEqual(receipt["anchor"], "release")
+        self.assertEqual(receipt["runtime"]["state"], "installe")
+        self.assertEqual(receipt["adapter"]["state"], "installe")
+        self.assertEqual((self.bureau / "venv").resolve().name,
+                         "venv-" + B12)
+        self.assertEqual((self.adapter / "venv").resolve().name,
+                         "venv-" + B12)
+        self.assertEqual(self.old_health.read_text(), "new health\n")
+        self.assertEqual(self.adapter_calls, [("v2.60.5", B)])
+        self.assertFalse(receipt["rollback"])
+
+    def test_red_runtime_health_rolls_back_and_stops_before_adapter(self):
+        self.runtime_red = True
+        receipt, code = self.run_execute(self.fake_adapter("ok"))
+        self.assertEqual((receipt["verdict"], code), ("sante-ko", 1))
+        self.assertTrue(receipt["rollback"])
+        self.assertEqual(receipt["runtime"]["state"], "retour")
+        self.assertEqual((self.bureau / "venv").resolve().name,
+                         "venv-" + A12)
+        self.assertEqual([step for step, _ in self.installer_calls],
+                         ["installer", "retour"])
+        self.assertEqual(receipt["adapter"]["state"], "non-tente")
+        self.assertEqual(self.adapter_calls, [])
+        self.assertEqual((self.adapter / "venv").resolve().name,
+                         "venv-" + A12)
+
+    def test_red_adapter_health_rolls_back_link_and_fixed_files(self):
+        receipt, code = self.run_execute(self.fake_adapter("sante-ko"))
+        self.assertEqual((receipt["verdict"], code), ("sante-ko", 1))
+        self.assertTrue(receipt["rollback"])
+        self.assertEqual(receipt["runtime"]["state"], "installe")
+        self.assertEqual(receipt["adapter"]["state"], "retour")
+        self.assertEqual((self.adapter / "venv").resolve().name,
+                         "venv-" + A12)
+        self.assertEqual(self.old_health.read_text(), "old health\n")
+        self.assertEqual(self.old_process.read_text(), "old process\n")
+        self.assertEqual(self.old_remote.read_text(), "old remote\n")
+
+    def test_non_conclusive_adapter_health_does_not_rollback(self):
+        receipt, code = self.run_execute(
+            self.fake_adapter("sante-non-concluante"))
+        self.assertEqual((receipt["verdict"], code),
+                         ("sante-non-concluante", 3))
+        self.assertFalse(receipt["rollback"])
+        self.assertEqual(receipt["adapter"]["state"], "installe")
+        self.assertEqual((self.adapter / "venv").resolve().name,
+                         "venv-" + B12)
+
+    def test_fast_path_needs_same_release_links_and_healthy_runner(self):
+        make_venv(self.bureau, B12, "2.60.5")
+        point_link(self.bureau, "venv-" + B12)
+        make_venv(self.adapter, B12, "2.60.5")
+        point_link(self.adapter, "venv-" + B12)
+        receipt = {
+            "schema": h.SCHEMA, "verdict": "ok", "sha": B,
+            "runtime": {"venv": "venv-" + B12},
+            "adapter": {"venv": "venv-" + B12},
+        }
+        active = h.ActiveRelease(10, B, "v2.60.5")
+        with mock.patch.object(h, "runtime_health",
+                               return_value={"verdict": "sain"}):
+            self.assertTrue(h.fast_path(
+                receipt, active, bureau_base_path=self.bureau,
+                adapter_base_path=self.adapter))
+            receipt["sha"] = C
+            self.assertFalse(h.fast_path(
+                receipt, active, bureau_base_path=self.bureau,
+                adapter_base_path=self.adapter))
+            receipt["sha"] = B
+            self.old_health.write_text("changed\n")
+            point_link(self.adapter, "venv-" + A12)
+            self.assertFalse(h.fast_path(
+                receipt, active, bureau_base_path=self.bureau,
+                adapter_base_path=self.adapter))
+
+
+class NoDriftLotTest(unittest.TestCase):
+    """Aucun lot #10438 quand l'automatisme réussit ; ouverture au-delà."""
+
+    class History(cr.History):
+        parents = {B: A, C: B}
+
+        def resolve(self, prefix):
+            hits = [sha for sha in (A, B, C) if sha.startswith(prefix)]
+            return hits[0] if len(hits) == 1 else None
+
+        def descends(self, ancestor, descendant):
+            cursor = descendant
+            while cursor:
+                if cursor == ancestor:
+                    return True
+                cursor = self.parents.get(cursor)
+            return False
+
+        def blob_fingerprint(self, sha, path):
+            return "f" * 64
+
+    def report(self, *, release, previous, observations):
+        hosts = [cr.HostEntry("ctrl", "controleur", "controleur", None)]
+        return cr.build(REAL, hosts, observations, release, self.History(),
+                        now=NOW, releases=previous)
+
+    def plans(self, report):
+        return cd.assess(report, BOUNDS, open_lots={}, pilot="pilote",
+                         agents={"bureau": "execute"})
+
+    def test_controller_runtime_and_adapter_up_to_date_open_no_lot(self):
+        release = cr.Release(B, NOW - 3600, 10, "2.60.5")
+        previous = (cr.Release(A, NOW - 7200, 9, "2.60.4"),)
+        observations = {
+            ("ctrl", "runtime-controleur"): cr.Observation(
+                B12, "runner-tick", NOW, version="2.60.5"),
+            ("ctrl", "vm-adapter"): cr.Observation(
+                B12, "probe", NOW, version="2.60.5"),
+        }
+        plans = self.plans(self.report(
+            release=release, previous=previous,
+            observations=observations))
+        self.assertFalse([p for p in plans if p.host == "ctrl"
+                          and p.action == "create"])
+        for component in ("runtime-controleur", "vm-adapter"):
+            pair = next(p for p in self.report(
+                release=release, previous=previous,
+                observations=observations).pairs
+                if p.host == "ctrl" and p.component == component)
+            self.assertEqual(pair.state, dc.UP_TO_DATE, component)
+
+    def test_failure_beyond_the_bound_opens_the_drift_lot(self):
+        release = cr.Release(C, NOW - 3600, 11, "2.60.6")
+        previous = (cr.Release(B, NOW - 2 * 86400, 10, "2.60.5"),
+                    cr.Release(A, NOW - 3 * 86400, 9, "2.60.4"))
+        observations = {
+            ("ctrl", "runtime-controleur"): cr.Observation(
+                A12, "runner-tick", NOW, version="2.60.4"),
+            ("ctrl", "vm-adapter"): cr.Observation(
+                A12, "probe", NOW, version="2.60.4"),
+        }
+        plans = self.plans(self.report(
+            release=release, previous=previous,
+            observations=observations))
+        created = {(p.host, p.component) for p in plans if p.action == "create"}
+        self.assertIn(("ctrl", "runtime-controleur"), created)
+        self.assertIn(("ctrl", "vm-adapter"), created)
+
+
+class InstallationFilesTest(unittest.TestCase):
+    def test_units_install_once_and_run_the_helper(self):
+        service = (ROOT / "deploy/systemd/ameesh-bureau-goal-catchup.service"
+                   ).read_text()
+        timer = (ROOT / "deploy/systemd/ameesh-bureau-goal-catchup.timer"
+                 ).read_text()
+        self.assertIn("ExecStart=/usr/local/sbin/ameesh-bureau-goal-catchup",
+                      service)
+        self.assertIn("EnvironmentFile=/etc/ameesh-vm-adapter/database.env",
+                      service)
+        self.assertIn("OnUnitInactiveSec=60s", timer)
+        self.assertIn("Unit=ameesh-bureau-goal-catchup.service", timer)
+        self.assertEqual(
+            h.SELF, Path("/usr/local/sbin/ameesh-bureau-goal-catchup"))
+
+
+if __name__ == "__main__":
+    unittest.main()

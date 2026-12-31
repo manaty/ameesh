@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# #11573 — rattrapage automatique du runtime staging de bureau-goal.
+# Unité SYSTÈME installée une fois par le bureau, en root, sur bureau-goal,
+# avec sa minuterie : elle lit la release active attestée dans le journal
+# partagé et applique la même procédure que le rattrapage manuel du bureau
+# (installateur du bureau pour runtime-controleur, helper root existant pour
+# le vm-adapter, santé, retour arrière sur santé rouge). Remplace le geste
+# manuel par release (#10438).
+#
+# Installation (root, sur bureau-goal) :
+#   install -m 0755 -o root -g root deploy/bureau/rattrapage-bureau-goal.py \
+#     /usr/local/sbin/ameesh-bureau-goal-catchup
+#   install -m 0644 deploy/systemd/ameesh-bureau-goal-catchup.service \
+#     deploy/systemd/ameesh-bureau-goal-catchup.timer /etc/systemd/system/
+#   install -d -m 0755 -o root -g root /opt/ameesh-bureau-goal-catchup
+#   systemctl daemon-reload
+#   systemctl enable --now ameesh-bureau-goal-catchup.timer
+#
+# Retour arrière : systemctl disable --now ameesh-bureau-goal-catchup.timer,
+# retirer les deux unités et /usr/local/sbin/ameesh-bureau-goal-catchup,
+# systemctl daemon-reload. Le reçu et l'état restent sous
+# /opt/ameesh-bureau-goal-catchup.
+[Unit]
+Description=ameesh bureau-goal runtime catch-up after staging activation (#11573)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0022
+# Même fichier que le worker de l'adaptateur : aucune connexion ni droit
+# nouveau. Le helper relit lui-même AMEESH_CONFIG dans ce fichier privé.
+EnvironmentFile=/etc/ameesh-vm-adapter/database.env
+ExecStart=/usr/local/sbin/ameesh-bureau-goal-catchup
+TimeoutStartSec=30min
+Nice=10
