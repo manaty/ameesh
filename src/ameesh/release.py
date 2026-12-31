@@ -901,8 +901,14 @@ def _report_error(cfg, db, project, exc, now: float) -> bool:
                     if cutoff_at is not None:
                         report["report_path"] = release_cutoff.write_report(
                             cfg, project, dict(report, version=tag["version"]))
-                    release_cutoff.send_report(cfg, db, project, body, report,
-                                               urgent=False, info=True)
+                    _sent, pending = release_cutoff.send_release_notice(
+                        cfg, db, project, state, slot, tag["version"],
+                        body, report, urgent=False, info=True)
+                    if pending:
+                        # Partial delivery retries the missing recipients alone.
+                        slot.pop("staging_info_key", None)
+                        slot.pop("staging_info_cutoff", None)
+                        release_cutoff.save_state(cfg, state)
                 return False
             if busy and lock_until is not None and now <= grace_until:
                 # #10848: one notice per episode, whatever the holder's
@@ -954,8 +960,17 @@ def _report_error(cfg, db, project, exc, now: float) -> bool:
                             cfg, project, dict(
                                 report,
                                 version=tag["version"] if tag else "transient"))
-                    release_cutoff.send_report(cfg, db, project, body, report,
-                                               urgent=False, info=True)
+                    if tag:
+                        _sent, pending = release_cutoff.send_release_notice(
+                            cfg, db, project, state, slot, tag["version"],
+                            body, report, urgent=False, info=True)
+                        if pending:
+                            slot.pop("staging_transient_info_key", None)
+                            slot.pop("staging_transient_info_cutoff", None)
+                            release_cutoff.save_state(cfg, state)
+                    else:
+                        release_cutoff.send_report(cfg, db, project, body, report,
+                                                   urgent=False, info=True)
                 return False
             if (slot.get("last_error_key") == alarm_key
                     and slot.get("last_error_cutoff") == cutoff_at):
@@ -995,7 +1010,16 @@ def _report_error(cfg, db, project, exc, now: float) -> bool:
                     report["report_path"] = release_cutoff.write_report(
                         cfg, project, dict(report,
                                            version=tag["version"] if tag else "refused"))
-                release_cutoff.send_report(cfg, db, project, body, report, urgent=True)
+                if tag:
+                    _sent, pending = release_cutoff.send_release_notice(
+                        cfg, db, project, state, slot, tag["version"],
+                        body, report, urgent=True, kind="refused")
+                    if pending:
+                        slot.pop("last_error_key", None)
+                        release_cutoff.save_state(cfg, state)
+                else:
+                    release_cutoff.send_report(cfg, db, project, body, report,
+                                               urgent=True)
             return False
         if (slot.get("last_error") == text
                 and slot.get("last_error_cutoff") == cutoff_at):

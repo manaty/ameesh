@@ -4725,6 +4725,135 @@ def send_report(cfg, db, project: ProjectRelease, body: str, payload: dict,
     return delivered
 
 
+#: #11584: witness of Release notices already delivered, per version, kind
+#: and recipient. Kinds:
+#: - `info`: informative notice (cutoff done, staging in progress/transient);
+#: - `refused`: urgent refusal alert from `release._report_error`;
+#: - `failure`: final urgent staging failure alert from `finish()`.
+#: Each kind has its own witness: an informative notice or an earlier refusal
+#: never masks the final staging failure, which is due to every recipient.
+RELEASE_NOTICES_KEY = "release_notices"
+RELEASE_NOTICES_KEEP = 16
+RELEASE_NOTICE_KINDS = ("info", "refused", "failure")
+
+
+def _notice_kind(kind: str | None) -> str:
+    name = str(kind or "").strip().lower()
+    if name in RELEASE_NOTICE_KINDS:
+        return name
+    if name == "urgent":
+        return "refused"
+    return "info"
+
+
+def notice_recipients_done(slot: dict, version: str,
+                           kind: str = "info") -> list[str]:
+    """#11584: recipients already served a notice of `kind` for `version`."""
+    entries = slot.get(RELEASE_NOTICES_KEY)
+    if not isinstance(entries, dict):
+        return []
+    entry = entries.get(str(version or ""))
+    if not isinstance(entry, dict):
+        return []
+    names = entry.get(_notice_kind(kind))
+    if not isinstance(names, list):
+        return []
+    return [str(name) for name in names if name]
+
+
+def release_notice_missing(cfg, db, project: ProjectRelease, slot: dict,
+                           version: str, kind: str = "info"
+                           ) -> list[str] | None:
+    """#11584: recipients not yet served this version's notice of `kind`.
+
+    `None` when the version is unknown (empty or `?`): deduplication is then
+    impossible, and the caller must fall back to a direct, unrecorded send.
+    """
+    version = str(version or "").strip()
+    if version in ("", "?"):
+        return None
+    served = set(notice_recipients_done(slot, version, kind))
+    return [name for name in report_recipients(cfg, db, project)
+            if name not in served]
+
+
+def record_release_notice(slot: dict, version: str, recipients,
+                          kind: str = "info") -> None:
+    """#11584: keep the delivery witness, capped to the latest versions."""
+    version = str(version or "").strip()
+    names = [str(name) for name in recipients if name]
+    if version in ("", "?") or not names:
+        return
+    entries = slot.setdefault(RELEASE_NOTICES_KEY, {})
+    if not isinstance(entries, dict):
+        entries = {}
+        slot[RELEASE_NOTICES_KEY] = entries
+    entry = entries.setdefault(version, {})
+    if not isinstance(entry, dict):
+        entry = {}
+        entries[version] = entry
+    field = _notice_kind(kind)
+    known = entry.get(field)
+    if not isinstance(known, list):
+        known = []
+    for name in names:
+        if name not in known:
+            known.append(name)
+    entry[field] = known
+    while len(entries) > RELEASE_NOTICES_KEEP:
+        del entries[next(iter(entries))]
+
+
+def send_release_notice(cfg, db, project: ProjectRelease, state: dict,
+                        slot: dict, version: str, body: str, report: dict,
+                        *, urgent: bool = False, info: bool = False,
+                        kind: str | None = None
+                        ) -> tuple[object, list[str]]:
+    """#11584: one Release notice per version, kind and recipient.
+
+    The witness lives in the project's slot (`release_notices`) and records
+    the recipients actually served, only after `send_report` reports them
+    delivered. Each kind (`info`, `refused`, `failure`) has its own witness:
+    an informative notice or an earlier refusal never masks the final staging
+    failure alert, which is sent to every recipient who has not received that
+    kind yet. A later notice of the same kind and version only retries the
+    missing recipients through `only`; it never repeats a delivered notice,
+    including after a partial delivery. `kind` defaults to `refused` for an
+    urgent notice and `info` otherwise.
+    """
+    version = str(version or "").strip()
+    kind = _notice_kind(kind if kind is not None
+                        else ("refused" if urgent else "info"))
+    if version in ("", "?"):
+        return send_report(cfg, db, project, body, report,
+                           urgent=urgent, info=info), []
+    targets = report_recipients(cfg, db, project)
+    if not targets:
+        return send_report(cfg, db, project, body, report,
+                           urgent=urgent, info=info), []
+    served = set(notice_recipients_done(slot, version, kind))
+    missing = [name for name in targets if name not in served]
+    if not missing:
+        return {}, []
+    kwargs = {}
+    if served:
+        kwargs["only"] = missing
+    result = send_report(cfg, db, project, body, report,
+                         urgent=urgent, info=info, **kwargs)
+    if isinstance(result, dict):
+        delivered = [name for name in missing if result.get(name)]
+    else:
+        # A test double or an older sender without a per-recipient result:
+        # the attempted recipients are considered served.
+        delivered = list(missing)
+    if delivered:
+        record_release_notice(slot, version, delivered, kind)
+        save_state(cfg, state)
+    pending = [name for name in targets
+               if name not in set(notice_recipients_done(slot, version, kind))]
+    return result, pending
+
+
 def write_report(cfg, project: ProjectRelease, report: dict) -> str:
     folder = os.path.join(cfg.state_dir, "release", "reports")
     os.makedirs(folder, mode=0o700, exist_ok=True)
@@ -5738,26 +5867,34 @@ def finish(cfg, db, project: ProjectRelease, report: dict, state: dict,
                                       ("exit", "duration_s", "log", "skipped")}
         state_slot["last_staging"].update(queued=True, request=request)
         save_state(cfg, state)
-        if db is not None and not informed:
-            body = _report_body(project, plan, result=result,
-                                version=report.get("version", "?"),
-                                tag=report.get("tag", "?"),
-                                release_sha=report.get("release_sha", "?"),
-                                staging=staging, deviations=report.get("deviations") or [],
-                                previous=previous, cutoff_at=at, cutoff_label=label,
-                                rules=rules, landing_sha=report.get("landing_sha", ""))
-            body += ("\n\nCoupure %s faite : tag %s sur %s ; staging en cours, "
-                     "rien à corriger et aucun second tag ne sera posé."
-                     % (report.get("version", "?"), report.get("tag", "?"),
-                        str(report.get("release_sha") or "?")[:12]))
-            body += "\n\nRapport JSON: %s" % path
-            send_report(cfg, db, project, body, report, urgent=False, info=True)
+        if db is not None:
+            # #11584: one notice per version and recipient; a partial delivery
+            # retries only the missing recipients even after `informed`.
+            missing = release_notice_missing(cfg, db, project, state_slot,
+                                             report.get("version", ""), "info")
+            if not informed or missing:
+                body = _report_body(project, plan, result=result,
+                                    version=report.get("version", "?"),
+                                    tag=report.get("tag", "?"),
+                                    release_sha=report.get("release_sha", "?"),
+                                    staging=staging,
+                                    deviations=report.get("deviations") or [],
+                                    previous=previous, cutoff_at=at,
+                                    cutoff_label=label, rules=rules,
+                                    landing_sha=report.get("landing_sha", ""))
+                body += ("\n\nCoupure %s faite : tag %s sur %s ; staging en cours, "
+                         "rien à corriger et aucun second tag ne sera posé."
+                         % (report.get("version", "?"), report.get("tag", "?"),
+                            str(report.get("release_sha") or "?")[:12]))
+                body += "\n\nRapport JSON: %s" % path
+                send_release_notice(cfg, db, project, state, state_slot,
+                                    report.get("version", ""), body, report,
+                                    urgent=False, info=True)
         return report
     # #11487 : la coupure de ce créneau a déjà été annoncée (« staging en
     # cours ») ; l'avis final n'en est que la répétition (le courrier « Staging
     # actif » du même commit porte les hôtes et le geste de rattrapage, #10017).
-    announced = bool(state_slot.get("staging_queued_request")) \
-        and state_slot.get("staging_queued_cutoff") == at
+    # #11584: the per-version witness below decides what is still due.
     state_slot["last_cutoff"] = at
     state_slot["last_label"] = label
     state_slot["last_result"] = result
@@ -5789,12 +5926,21 @@ def finish(cfg, db, project: ProjectRelease, report: dict, state: dict,
             path, (staging or {}).get("log", "—"))
         # #10453: a release tagged and active in staging asks no gesture.
         urgent = not report["staging_ok"] or result == "refused-red"
-        if announced and not urgent:
-            # #11487 : un seul avis par version ; seul un échec se redit.
-            print("release: %s already announced at its cutoff, final notice "
-                  "not mailed (report %s)" % (report.get("version", "?"), path),
+        version = report.get("version", "")
+        kind = "failure" if urgent else "info"
+        missing = release_notice_missing(cfg, db, project, state_slot,
+                                         version, kind)
+        if missing is not None and not missing:
+            # #11487 / #11584 : un seul avis par version, par type et par
+            # destinataire ; l'échec final garde son propre témoin.
+            print("release: %s final notice not mailed, already served (%s) "
+                  "(report %s)" % (report.get("version", "?"), kind, path),
                   file=sys.stderr)
         else:
-            send_report(cfg, db, project, body, report, urgent=urgent,
-                        info=not urgent)
+            # #11584: the final staging failure has its own witness, distinct
+            # from earlier refusals and informative notices; an unknown
+            # version (missing or `?`) falls back to an unrecorded send.
+            send_release_notice(cfg, db, project, state, state_slot,
+                                version, body, report, urgent=urgent,
+                                info=not urgent, kind=kind)
     return report

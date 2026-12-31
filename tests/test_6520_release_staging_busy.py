@@ -595,10 +595,12 @@ class FinishTest(unittest.TestCase):
         cfg, project, state, slot, report = self._announced()
         attested = {"exit": 0, "duration_s": 1.0, "log": "/tmp/log",
                     "summary": [], "attestation": {"sha": SHA}}
+        # #11584: the witness is per version; another version at another
+        # cutoff was not announced and still gets its single notice.
+        later = dict(report, version="1.47.0", tag="v1.47.0")
         with mock.patch.object(release_cutoff, "send_report") as send:
-            # another cutoff slot: nothing was announced for it
             release_cutoff.finish(
-                cfg, object(), project, dict(report), state, slot, 200.0, "12:00",
+                cfg, object(), project, later, state, slot, 200.0, "12:00",
                 FakeRules(), None, None, attested, False)
         send.assert_called_once()
         self.assertIs(send.call_args.kwargs.get("urgent"), False)
