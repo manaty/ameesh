@@ -1224,6 +1224,30 @@ class CollectionTest(unittest.TestCase):
         self.assertIn("information → lot note and wake its author", instruction)
         self.assertNotIn("wake its assignee", instruction)
 
+    def test_duplicate_or_fixed_answer_must_close_the_ticket_not_just_comment(self):
+        # #11608: a watch reply "duplicate of a delivered fix" / "fixed in
+        # version X" left the ticket open because only a comment was asked for.
+        event = watch.collect(Api(comments=[comment()]), SUB, NOW)[0]
+        entry = dict(issue_ref="acme/app#1", kind="issue",
+                     url="https://github.com/acme/app/issues/1",
+                     delivered_at=NOW - 3700, agent="watcher")
+        texts = {
+            "digest": watch.digest(SUB, [event]),
+            "instruction": watch.instruction(SUB, event, []),
+            "reminder": watch.reminder([entry], NOW),
+            "escalation": watch.escalation("app", [entry], NOW),
+        }
+        for name, text in texts.items():
+            with self.subTest(message=name):
+                self.assertIn("duplicate of an already fixed/delivered ticket", text)
+                self.assertIn("close the ticket", text)
+                self.assertIn("state_reason not_planned for a duplicate", text)
+                self.assertIn("completed for a delivered fix", text)
+                self.assertIn("never a comment alone", text)
+                self.assertIn("lot with issue_ref", text)
+        self.assertIn("information → lot note and wake its author", texts["digest"])
+        self.assertIn("question → answer on the ticket", texts["instruction"])
+
     def test_digest_is_bounded_and_every_entry_keeps_its_link(self):
         events = watch.collect(Api([issue(n) for n in range(1, 4)]), SUB, NOW)
         text = watch.digest(SUB, events)
