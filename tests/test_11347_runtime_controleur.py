@@ -264,7 +264,7 @@ RELEASES = (cr.Release(D40, NOW - HOUR, 30, "2.53.0"),
              cr.Release(A40, NOW - 9 * HOUR, 10, "2.51.18")))
 BOUNDS = mechanics.DeployedBounds(staging_missed_releases=1,
                                   root_age_seconds=24 * HOUR,
-                                  poste_missed_releases=1)
+                                  poste_missed_releases=1, staging_catchup_age_seconds=9600)
 VM = cr.HostEntry("vm-1", "agents", "agents", True)
 
 

@@ -168,6 +168,19 @@ class WorkerDriftTest(unittest.TestCase):
         self.assertLess(detail.index('ameesh-vm-adapter-catchup'),
                         detail.index('ameesh-vm-adapter-reinstall v2.5.1'))
 
+    def test_automatic_timer_changes_release_guidance_only_when_proven(self):
+        evidence = tick(canon_ref='old', catchup_helper=True)
+        evidence['data']['automatic_catchup'] = {'active': True, 'receipt': None}
+        alert, = self.findings(evidence, tag='v2.5.1')
+        self.assertIn('rattrapage automatique attendu (#11573)', alert['detail'])
+        self.assertLess(alert['detail'].index('automatique attendu'),
+                        alert['detail'].index('en repli seulement'))
+        evidence['data']['automatic_catchup']['active'] = None
+        alert, = self.findings(evidence, tag='v2.5.1')
+        self.assertNotIn('automatique attendu', alert['detail'])
+        self.assertIn('sudo -n /usr/local/sbin/ameesh-vm-adapter-catchup',
+                      alert['detail'])
+
     def test_unproven_catchup_keeps_r3(self):
         # Sonde absente (ancien worker), négative ou illisible : R3 seul.
         for value in (None, False, 'true'):
@@ -368,6 +381,20 @@ class WorkerDriftTest(unittest.TestCase):
         self.assertIn('sudo -n /usr/local/sbin/ameesh-vm-adapter-catchup '
                       'v2.5.1 ' + SHA, corps)
         self.assertIn('en repli seulement, R3', corps)
+
+    def test_staging_mail_announces_proven_automatic_catchup(self):
+        actif = charger_actif()
+        evidence = tick(canon_ref='old', catchup_helper=True,
+                        automatic_catchup={'active': True, 'receipt': None})
+        report = staging_watch.vm_adapter_status(
+            evidence, SHA, 'same', now=NOW, tag='v2.5.1')
+        self.assertNotEqual('rattrape', report['state'])
+        self.assertIs(True, report['automatic_catchup'])
+        attestation = dict(sha=SHA, hotes={}, reportes={}, lots=[], journal='journal',
+                           vm_adapter=report)
+        corps = actif.corps_courrier(attestation, 'proof', now=NOW)
+        self.assertIn('rattrapage automatique attendu (#11573)', corps)
+        self.assertIn('en repli seulement', corps)
 
     def test_staging_mail_after_r3_expiry_names_the_owner_fallback(self):
         # #10000 : le courrier de staging suit la même échéance que l'alerte.
