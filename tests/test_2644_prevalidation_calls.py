@@ -570,6 +570,82 @@ class ContractFallbackTest(unittest.TestCase):
         self.assertIsNone(fallback)
 
 
+class OwnDiffReaderFallbackTest(unittest.TestCase):
+    """#11572 : un lecteur du diff propre (P1) reste joué dans la part du lot."""
+
+    def setUp(self):
+        script = FULL_PLAN_SCRIPT.replace(
+            "'classes': {}",
+            "'classes': {'test_8549_ci_hosts': "
+            "['P1', '.github/workflows/tests.yml']},"
+            " 'own_impact': {'test_8549_ci_hosts': "
+            "['P1', 'tests/parts/toujours.txt']}")
+        self.repo = Repo(script=script)
+        self.addCleanup(self.repo.cleanup)
+        self.repo.write("tests/parts/toujours.txt",
+                        "test_cluster  # rôles du cluster\n"
+                        "test_migrations  # migrations\n")
+        for name in ("test_cluster", "test_l107_executor_contract",
+                     "test_l161f_contract", "test_migrations_additives",
+                     "test_7368_staging_migrations_preflight",
+                     "test_10235_carry_renumber_declaration",
+                     "test_8549_ci_hosts"):
+            self.repo.write("tests/%s.py" % name, "x = 1\n")
+        self.base = self.repo.commit("base du lot")
+        # le diff propre ne change aucun test : seul un lecteur P1 est dû.
+        self.repo.write("tests/parts/poids.json", "{}\n")
+        self.head = self.repo.commit("poids des parts")
+
+    def test_own_diff_reader_is_played_in_the_lot_part(self):
+        block = replace(params(hosts=("vm1",)),
+                        contracts=("tests/parts/toujours.txt",))
+        parameters = calls.Parameters(params=block, repo="/canon",
+                                      commit="c" * 40, project="ameesh")
+        prepared = calls.prepare(self.repo.root, self.head, self.base)
+        self.addCleanup(prepared.close)
+        fallback = calls.contract_fallback(prepared, parameters,
+                                           head=self.head, base=self.base)
+        self.assertIsNotNone(fallback)
+        plan = prepared.plan
+        self.assertEqual(fallback["changed_tests"], [])
+        self.assertEqual(fallback["own_impacted"], ["test_8549_ci_hosts"])
+        parts = plan["parts"]["psycopg"]
+        self.assertEqual(parts[0]["label"], "psycopg lot")
+        self.assertEqual(parts[0]["modules"], ["test_8549_ci_hosts"])
+        self.assertEqual(parts[0]["verdict"], pv.VERDICT_LOT)
+        chosen = pv.selection(plan, head=self.head, base=self.base)
+        self.assertTrue(chosen.ok, chosen.why)
+        self.assertIn("test_8549_ci_hosts",
+                      [name for part in chosen.parts
+                       for name in part.get("modules") or ()])
+        # la ligne du rapport nomme le lecteur du diff propre
+        proof = chosen.proof(
+            lot=11572, host="vm1",
+            run={"outcome": "run-incomplete", "exit": 124, "seconds": 300},
+            flow={"modules": ("test_8549_ci_hosts",), "tests": 1,
+                  "fins_par_part": {pv.part_label(chosen.parts[0]): "succes"}})
+        self.assertEqual(proof["verdicts"][pv.VERDICT_LOT]["state"], "green")
+
+    def test_reader_also_p0_from_target_drift_is_not_lost(self):
+        # #11572 (relecture mty-amh-impl-11, c4c12c672) : un lecteur du diff
+        # propre classé P0 par la dérive de la cible quitte `changed_tests`
+        # au filtrage du diff propre ; il reste dû dans `own_diff`.
+        block = replace(params(hosts=("vm1",)),
+                        contracts=("tests/parts/toujours.txt",))
+        parameters = calls.Parameters(params=block, repo="/canon",
+                                      commit="c" * 40, project="ameesh")
+        prepared = calls.prepare(self.repo.root, self.head, self.base)
+        self.addCleanup(prepared.close)
+        prepared.plan["classes"]["test_8549_ci_hosts"] = ["P0", "target drift"]
+        fallback = calls.contract_fallback(prepared, parameters,
+                                           head=self.head, base=self.base)
+        self.assertIsNotNone(fallback)
+        self.assertIn("test_8549_ci_hosts", fallback["own_impacted"])
+        parts = prepared.plan["parts"]["psycopg"]
+        self.assertIn("test_8549_ci_hosts", parts[0]["modules"])
+        self.assertEqual(parts[0]["modules"].count("test_8549_ci_hosts"), 1)
+
+
 class CommitProbeTest(unittest.TestCase):
     def test_the_probe_keeps_no_lazy_fetch_and_the_bound(self):
         # #1749 ne doit pas se perdre en bornant la sonde (#2665).
