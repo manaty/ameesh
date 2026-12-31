@@ -6366,6 +6366,22 @@ class Notifier:
                             if slo_delivery.merge_observed(
                                     self.cfg, db, item, overview=listing):
                                 break
+                            # #11568 : l'instantané d'alerte peut précéder la
+                            # fusion du paquet porteur ; relire son état juste
+                            # avant l'envoi. Une unité d'un paquet ouvert ou
+                            # fusionné n'est pas en retard `freeze-not-head`.
+                            candidate = ((alert.get("waiting") or {})
+                                         .get("candidate") or {})
+                            if candidate.get("code") == "freeze-not-head":
+                                from . import forge_packets
+                                try:
+                                    carried = forge_packets.carried_unit(
+                                        db, self.cfg, item, None, now=now,
+                                        read_forge=not self.dry_run)
+                                except Exception:  # noqa: BLE001 — doute : envoi
+                                    carried = None
+                                if carried:
+                                    break
                     if name.startswith("thread:"):
                         # #3036 : la route humaine — le fil lisible du lot,
                         # comme la copie de l'avatar externe (#2602/#2640).

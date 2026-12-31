@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 
 #: préfixe des branches de paquet (§11 bis/§12)
@@ -292,3 +293,215 @@ def vehicle(cfg, row: dict, milestones, *, db=None, gh=None, now: float | None =
             found["merged"] = True
         return found
     return {"unreadable": unreadable} if unreadable else {}
+
+
+#: #11568 : note posée par le tic horaire sur le porteur quand le pilote a
+#: poussé une correction en avant au-dessus d'une composition lisible.
+_FORWARD_FIX = re.compile(
+    r"^paquet-horaire: correction en avant au pilote "
+    r"([0-9a-f]{4,64}) \(composition lue sur ([0-9a-f]{4,64})\)")
+
+
+def carrier_state(slug: str, branch: str, *, gh=None, now: float | None = None,
+                  cache: dict | None = None) -> dict:
+    """#11568 : état frais de la PR porteuse d'une branche de paquet.
+
+    Relit la forge à l'instant de la passe, au-delà de la seule liste des PR
+    ouvertes : une PR fusionnée pendant la CI ne doit plus déclencher
+    d'escalade pour ses unités. Rend `{"state", "number", "head", ...}` pour
+    `OPEN`, `MERGED` ou `CLOSED`, `{"state": ""}` quand la branche n'a aucune
+    PR, ou `{"unreadable": raison}` quand la forge ne répond pas lisiblement.
+    `cache` est un cache de passe (une lecture par `(dépôt, branche)`)."""
+    key = ("carrier-state", slug, branch)
+    if cache is not None and key in cache:
+        return cache[key]
+    fields = ("number,state,headRefName,headRefOid,baseRefName,createdAt,"
+              "statusCheckRollup")
+    result: dict
+    try:
+        proc = (gh or _default_gh)(
+            ["pr", "list", "--repo", slug, "--head", branch, "--state", "all",
+             "--limit", "10", "--json", fields])
+        if proc.returncode != 0:
+            raise ValueError("gh pr list --head rc %s" % proc.returncode)
+        rows = json.loads(proc.stdout or "[]")
+        if not isinstance(rows, list):
+            raise ValueError("gh pr list --head: unexpected output")
+        rows = [row for row in rows if isinstance(row, dict)
+                and str(row.get("headRefName") or "") == branch]
+        if not rows:
+            result = {"state": "", "branch": branch}
+        else:
+            order = {"OPEN": 0, "MERGED": 1, "CLOSED": 2}
+            row = min(rows, key=lambda item: order.get(
+                str(item.get("state") or "").upper(), 3))
+            state = str(row.get("state") or "").upper()
+            if state not in order:
+                raise ValueError("unexpected PR state %r" % state)
+            result = {"number": int(row["number"]), "state": state,
+                      "branch": branch, "head": str(row.get("headRefOid") or ""),
+                      "base": str(row.get("baseRefName") or ""),
+                      "created_ts": _iso_ts(row.get("createdAt")),
+                      "ci": ci_state(row.get("statusCheckRollup"))}
+    except Exception as exc:  # noqa: BLE001 — forge illisible : l'appelant décide
+        result = {"unreadable": "carrier PR state unreadable (%s)" % str(exc)[:120]}
+    if cache is not None:
+        cache[key] = result
+    return result
+
+
+def _recorded_carriers(db, row: dict, marks) -> list[dict]:
+    """#11568 : appartenances enregistrées d'une unité, avec leurs preuves.
+
+    Lit `work_packet_members` sans forge ni Git : un porteur ouvert ou livré
+    (pas clos sans fusion) dont le gel composé est le gel effectif courant de
+    l'unité. Chaque entrée porte la tête composée enregistrée, les têtes
+    connues du porteur (gel, fusion, tête de branche observée) et les notes
+    de correction en avant lues au journal du porteur."""
+    from . import plan_git, storage, work_lifecycle as lifecycle
+
+    try:
+        st = storage.of(db)
+        if marks is None:
+            marks = st.work.milestones(int(row["id"]), None)
+        freeze = plan_git.latest_freeze(list(marks or ())) or {}
+        frozen = plan_git.commit_id(freeze.get("sha"))
+        if not frozen:
+            return []
+        members = st.work.packet_members(item_ids=[int(row["id"])])
+    except Exception:  # noqa: BLE001 — lecture illisible : aucune preuve
+        return []
+    out: list[dict] = []
+    for member in members or ():
+        try:
+            package_id = int(member["package_id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        state = str(member.get("package_state") or "").strip()
+        if not state or state == lifecycle.CLOSED:
+            continue
+        if state in lifecycle.COMPLETED and state not in lifecycle.DELIVERED:
+            continue
+        source = (plan_git.commit_id(member.get("source_sha"))
+                  or plan_git.commit_id(member.get("frozen_sha")))
+        recorded = plan_git.commit_id(member.get("head_sha"))
+        if not source or not recorded or not plan_git.same_commit(source, frozen):
+            continue
+        heads: list[str] = []
+        for key in ("package_frozen_sha", "package_merged_sha"):
+            sha = plan_git.commit_id(member.get(key))
+            if sha and sha not in heads:
+                heads.append(sha)
+        try:
+            carrier = st.work.get(package_id) or {}
+        except Exception:  # noqa: BLE001 — tête observée facultative
+            carrier = {}
+        branch = str(member.get("package_branch") or member.get("carrier_branch")
+                     or carrier.get("branch") or "").strip()
+        observed = plan_git.commit_id(carrier.get("branch_head"))
+        if observed and observed not in heads:
+            heads.append(observed)
+        try:
+            events = st.progress.lot_events([package_id])
+        except Exception:  # noqa: BLE001 — journal illisible : pas de note
+            events = []
+        notes: list[tuple[str, str]] = []
+        for event in events or ():
+            match = _FORWARD_FIX.match(str(event.get("note") or ""))
+            if match:
+                notes.append((match.group(1).lower(), match.group(2).lower()))
+        out.append({
+            "package_id": package_id, "package_state": state,
+            "branch": branch, "recorded_head": recorded,
+            "carrier_heads": heads, "forward_notes": notes,
+        })
+    return out
+
+
+def _carrier_proof(carrier: dict, extra_heads=()) -> str:
+    """La preuve qui rattache la tête enregistrée à une tête connue du
+    porteur : `composition` (même tête), `forward-fix` (note de correction
+    en avant au pilote au-dessus de cette composition), ou ""."""
+    from . import plan_git
+
+    heads = list(carrier.get("carrier_heads") or ())
+    for head in extra_heads or ():
+        sha = plan_git.commit_id(head)
+        if sha and sha not in heads:
+            heads.append(sha)
+    recorded = plan_git.commit_id(carrier.get("recorded_head"))
+    if not recorded:
+        return ""
+    if not heads:
+        return "composition"
+    if any(plan_git.same_commit(recorded, head) for head in heads):
+        return "composition"
+    notes = list(carrier.get("forward_notes") or ())
+    if not notes:
+        return ""
+    frontier = [recorded]
+    seen = {recorded}
+    while frontier:
+        current = frontier.pop(0)
+        for head, base in notes:
+            if not plan_git.same_commit(base, current):
+                continue
+            if any(plan_git.same_commit(head, target) for target in heads):
+                return "forward-fix"
+            if head not in seen:
+                seen.add(head)
+                frontier.append(head)
+    return ""
+
+
+def carried_unit(db, cfg, row: dict, marks, *, gh=None, now: float | None = None,
+                 cache: dict | None = None, read_forge: bool = True) -> dict | None:
+    """#11568 : ce lot est-il l'unité d'un paquet ouvert ou fusionné ?
+
+    L'appartenance vient de l'instantané de composition enregistré
+    (`work_packet_members`) : gel effectif de l'unité égal au gel composé, et
+    preuve que la tête enregistrée est encore celle du porteur — même tête
+    gelée/fusionnée/observée, ou correction en avant au pilote notée au
+    paquet au-dessus de cette composition. L'état de la PR porteuse est relu
+    à l'instant de l'appel (sans passe à blanc) : une PR fusionnée est une
+    preuve de paquet livré, une PR close sans fusion n'en est pas une. Forge
+    illisible : l'état enregistré du porteur reste la preuve, sans silence
+    pour un porteur clos. Rend l'entrée du porteur avec `evidence` et
+    `merged`, ou None."""
+    from . import plan_git, work, work_lifecycle as lifecycle
+
+    candidates = _recorded_carriers(db, row, marks)
+    if not candidates:
+        return None
+    slug = ""
+    try:
+        slug = work.lot_repository(row, cfg) or ""
+    except Exception:  # noqa: BLE001 — dépôt illisible : lecture forge sautée
+        slug = ""
+    for carrier in candidates:
+        state = carrier["package_state"]
+        fresh = None
+        if read_forge and slug and carrier.get("branch"):
+            fresh = carrier_state(slug, carrier["branch"], gh=gh, now=now,
+                                  cache=cache)
+        if fresh:
+            pr_state = str(fresh.get("state") or "").upper()
+            if pr_state == "CLOSED":
+                continue
+            if pr_state in ("OPEN", "MERGED"):
+                how = _carrier_proof(carrier, [fresh.get("head")])
+                if how:
+                    return dict(carrier, evidence=how, pr=fresh,
+                                merged=pr_state == "MERGED")
+                continue
+            # PR absente ou état illisible : l'état enregistré tranche.
+        if state in lifecycle.DELIVERED:
+            how = _carrier_proof(carrier)
+            if how:
+                return dict(carrier, evidence=how, merged=True)
+            continue
+        if state not in lifecycle.COMPLETED:
+            how = _carrier_proof(carrier)
+            if how:
+                return dict(carrier, evidence=how, merged=False)
+    return None
