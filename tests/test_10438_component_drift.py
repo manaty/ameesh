@@ -79,7 +79,7 @@ TWO_AGENTS = [cr.HostEntry("vm-1", "agents", "agents", True),
               cr.HostEntry("poste", "workstation", "poste", None)]
 BOUNDS = mechanics.DeployedBounds(staging_missed_releases=1,
                                   root_age_seconds=24 * HOUR,
-                                  poste_missed_releases=1, bureau_goal_catchup_age_seconds=9600)
+                                  poste_missed_releases=1, staging_catchup_age_seconds=9600)
 
 
 def obs(identity, **fields):
@@ -127,7 +127,7 @@ class IdentityTest(unittest.TestCase):
             "  staging_missed_releases: 2\n"
             "  root_age_seconds: 86400\n"
             "  poste_missed_releases: 2\n"
-            "  bureau_goal_catchup_age_seconds: 9600\n")
+            "  staging_catchup_age_seconds: 9600\n")
         self.assertEqual(document.deployed, mechanics.DeployedBounds(2, 86400, 2, 9600))
         self.assertIsNone(mechanics.compile_document(MECHANICS).deployed)
         for block in ("deployed: {}\n",

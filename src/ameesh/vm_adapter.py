@@ -158,12 +158,8 @@ def bureau_catchup_probe(path=Path('/opt/ameesh-bureau-goal-catchup/catchup.json
         if (isinstance(data, dict) and
                 data.get('schema') == 'ameesh-bureau-goal-catchup/1'):
             verdict, sha, at = data.get('verdict'), data.get('sha'), data.get('at')
-            count = data.get('refus_consecutifs')
-            if (verdict == 'refus' and isinstance(count, int)
-                    and not isinstance(count, bool) and count >= 2):
-                verdict = 'refus-repete'
             if (verdict in ('ok', 'a-jour', 'sante-ko', 'refus',
-                            'refus-repete', 'sante-non-concluante', 'reporte')
+                            'sante-non-concluante', 'reporte')
                     and isinstance(sha, str)
                     and re.fullmatch(r'[0-9a-f]{40}', sha)
                     and isinstance(at, (int, float)) and not isinstance(at, bool)

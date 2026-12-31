@@ -340,7 +340,7 @@ class MapProofTest(unittest.TestCase):
                            pair("a", "adapter-reinstall", dc.BEHIND)]),
             bounds=mechanics.DeployedBounds(staging_missed_releases=1,
                                             root_age_seconds=86400,
-                                            poste_missed_releases=1, bureau_goal_catchup_age_seconds=9600),
+                                            poste_missed_releases=1, staging_catchup_age_seconds=9600),
             registry=self.registry, current={}, now=2000.0)
         self.assertEqual((), plans)
 
@@ -355,7 +355,7 @@ class UnprovenCountTest(unittest.TestCase):
     def test_reconcile_lists_the_unproven_lots(self):
         bounds = mechanics.DeployedBounds(staging_missed_releases=1,
                                           root_age_seconds=86400,
-                                          poste_missed_releases=1, bureau_goal_catchup_age_seconds=9600)
+                                          poste_missed_releases=1, staging_catchup_age_seconds=9600)
         proven = uh.Lot(10474, "prouvé", "b" * 40, 1000.0, (), (), (),
                         diff_complete=True)
         unproven = uh.Lot(10475, "non prouvé", "c" * 40, 1000.0, (), (), (),

@@ -220,9 +220,9 @@ _TRAIN_KEYS = ("run_unfindable_seconds",)
 #: de `train_stuck` pour une CI non partie)
 TRAIN_RUN_UNFINDABLE_SECONDS = 30 * 60
 #: #10438 : bornes de déploiement par chemin de pose (étude #10426 V4).
-#: Bloc absent = aucun lot de déploiement ; présent, chaque borne est requise.
+#: Bloc absent = aucun lot ; trois bornes requises, rattrapage optionnel.
 _DEPLOYED_KEYS = ("staging_missed_releases", "root_age_seconds",
-                  "poste_missed_releases", "bureau_goal_catchup_age_seconds")
+                  "poste_missed_releases", "staging_catchup_age_seconds")
 #: #5005 : routage temporaire des prises automatiques.
 _AUTO_TAKE_KEYS = ("excluded_families", "expire")
 #: #4448 : clés du bloc optionnel `session` (rotation par harnais) ; #6046 :
@@ -392,13 +392,13 @@ class DeployedBounds:
     staging_missed_releases: int
     root_age_seconds: int
     poste_missed_releases: int
-    bureau_goal_catchup_age_seconds: int
+    staging_catchup_age_seconds: int | None = None
 
     def to_dict(self) -> dict:
         return {"staging_missed_releases": self.staging_missed_releases,
                 "root_age_seconds": self.root_age_seconds,
                 "poste_missed_releases": self.poste_missed_releases,
-                "bureau_goal_catchup_age_seconds": self.bureau_goal_catchup_age_seconds}
+                "staging_catchup_age_seconds": self.staging_catchup_age_seconds}
 
 
 @dataclass(frozen=True)
@@ -1581,7 +1581,8 @@ def _train(value, where: str) -> int:
 def _deployed(value, where: str) -> DeployedBounds:
     """Le bloc `deployed` (#10438) : les trois bornes de pose, entières > 0.
 
-    Aucune n'est optionnelle : un bloc présent mais partiel refuserait de
+    Les trois bornes historiques sont requises ; la borne de rattrapage est optionnelle.
+    Un bloc présent mais partiel refuserait de
     deviner la borne manquante. Le bloc absent vaut `None` et laisse le
     rapport en observation, jamais un lot.
     """
@@ -1595,9 +1596,10 @@ def _deployed(value, where: str) -> DeployedBounds:
         poste_missed_releases=_positive_int(
             data.get("poste_missed_releases"),
             where + ".poste_missed_releases"),
-        bureau_goal_catchup_age_seconds=_positive_int(
-            data.get("bureau_goal_catchup_age_seconds"),
-            where + ".bureau_goal_catchup_age_seconds"))
+        staging_catchup_age_seconds=(_positive_int(
+            data["staging_catchup_age_seconds"],
+            where + ".staging_catchup_age_seconds")
+            if "staging_catchup_age_seconds" in data else None))
 
 
 def _auto_take(value, where: str, families: tuple[str, ...]) -> AutoTake:

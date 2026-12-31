@@ -25,11 +25,11 @@ class CatchupTest(unittest.TestCase):
                     'active': True,
                     'receipt': {'verdict': 'sante-ko', 'sha': SHA, 'at': 42}})
             path.write_text(json.dumps({'schema': 'ameesh-bureau-goal-catchup/1', 'verdict': 'refus', 'sha': SHA,
-                                        'at': 42, 'refus_consecutifs': 2}))
+                                        'at': 42}))
             with patch.object(vm_adapter.subprocess, 'run', return_value=SimpleNamespace(
                     returncode=0, stdout='active\n')):
                 self.assertEqual(vm_adapter.bureau_catchup_probe(path)['receipt']['verdict'],
-                                 'refus-repete')
+                                 'refus')
             with patch.object(vm_adapter.subprocess, 'run', side_effect=OSError):
                 self.assertIsNone(vm_adapter.bureau_catchup_probe(path)['active'])
 
@@ -54,8 +54,11 @@ class CatchupTest(unittest.TestCase):
             'receipt': {'sha': 'b' * 40, 'verdict': 'sante-ko', 'at': 100}}})
         self.assertFalse(component_drift._beyond(stale, pair, bounds)[0])
         refused = replace(failed, bureau_catchup={'controller': {'active': True,
-            'receipt': {'sha': SHA, 'verdict': 'refus-repete', 'at': 100}}})
-        self.assertTrue(component_drift._beyond(refused, pair, bounds)[0])
+            'receipt': {'sha': SHA, 'verdict': 'refus', 'at': 100}}})
+        self.assertFalse(component_drift._beyond(refused, pair, bounds)[0])
+        self.assertTrue(component_drift._beyond(refused, replace(pair, age_s=9601), bounds)[0])
+        with patch.object(component_drift, 'missed_releases', return_value=2):
+            self.assertTrue(component_drift._beyond(report, pair, replace(bounds, staging_catchup_age_seconds=None))[0])
         unproved = replace(report, bureau_catchup={'controller': {'active': None}})
         with patch.object(component_drift, 'missed_releases', return_value=2):
             self.assertTrue(component_drift._beyond(unproved, pair, bounds)[0])
@@ -69,8 +72,9 @@ class CatchupTest(unittest.TestCase):
     def test_canon_requires_typed_bound(self):
         base = MECHANICS + ('deployed:\n  staging_missed_releases: 1\n'
                             '  poste_missed_releases: 1\n  root_age_seconds: 3600\n')
-        for suffix in ('', '  bureau_goal_catchup_age_seconds: "9600"\n'):
+        self.assertIsNone(mechanics.compile_document(base).deployed.staging_catchup_age_seconds)
+        for suffix in ('  staging_catchup_age_seconds: "9600"\n', '  staging_catchup_age_seconds: null\n', '  staging_catchup_age_seconds: 0\n'):
             with self.assertRaises(mechanics.MechanicsError):
                 mechanics.compile_document(base + suffix)
         self.assertEqual(mechanics.compile_document(base +
-            '  bureau_goal_catchup_age_seconds: 9600\n').deployed.bureau_goal_catchup_age_seconds, 9600)
+            '  staging_catchup_age_seconds: 9600\n').deployed.staging_catchup_age_seconds, 9600)

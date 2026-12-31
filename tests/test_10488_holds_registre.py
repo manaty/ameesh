@@ -36,7 +36,7 @@ MAP_PATH = REPO / "deploy" / "deployed-paths.json"
 NOW = 2000.0
 BOUNDS = mechanics.DeployedBounds(staging_missed_releases=1,
                                   root_age_seconds=24 * 60 * 60,
-                                  poste_missed_releases=1, bureau_goal_catchup_age_seconds=9600)
+                                  poste_missed_releases=1, staging_catchup_age_seconds=9600)
 
 
 def component(name, *, placement="root", executor="bureau", classes=None):

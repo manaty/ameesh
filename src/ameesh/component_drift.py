@@ -203,13 +203,14 @@ def _beyond(report: cr.Report, pair: cr.Pair,
             ("runtime-controleur", "vm-adapter") and proof.get("active") is True):
         receipt = proof.get("receipt") or {}
         if (report.release and receipt.get("sha") == report.release.sha
-                and receipt.get("verdict") in ("sante-ko", "refus-repete")):
+                and receipt.get("verdict") == "sante-ko"):
             return True, "reçu de rattrapage en échec : %s" % receipt["verdict"]
-        if pair.age_s is None:
-            return False, "âge du retard inconnu"
-        limit = bounds.bureau_goal_catchup_age_seconds
-        return pair.age_s > limit, "retard de %d s, borne automatique %d s" % (
-            int(pair.age_s), limit)
+        limit = bounds.staging_catchup_age_seconds
+        if limit is not None:
+            if pair.age_s is None:
+                return False, "âge du retard inconnu"
+            return pair.age_s > limit, "retard de %d s, borne automatique %d s" % (
+                int(pair.age_s), limit)
     if pair.placement in ("staging", "poste"):
         count = missed_releases(report, pair)
         if count is None:

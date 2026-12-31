@@ -123,7 +123,7 @@ SCHEMA_KEYS = (
     "deployed.staging_missed_releases",
     "deployed.root_age_seconds",
     "deployed.poste_missed_releases",
-    "deployed.bureau_goal_catchup_age_seconds",
+    "deployed.staging_catchup_age_seconds",
     "auto_take.excluded_families",
     "auto_take.expire",
     "session.max_tokens",
@@ -215,7 +215,7 @@ BINDINGS = {
     "staging_missed_releases": "deployed.staging_missed_releases",
     "root_age_seconds": "deployed.root_age_seconds",
     "poste_missed_releases": "deployed.poste_missed_releases",
-    "bureau_goal_catchup_age_seconds": "deployed.bureau_goal_catchup_age_seconds",
+    "staging_catchup_age_seconds": "deployed.staging_catchup_age_seconds",
     "production_branch": "production.branch",
     # #11407 : l'enchaînement des sous-lots se lit au canon, par projet
     "chained_sublots": "chained_sublots",
@@ -308,7 +308,7 @@ DICT_BINDINGS = {
     "staging_missed_releases": "deployed.staging_missed_releases",
     "root_age_seconds": "deployed.root_age_seconds",
     "poste_missed_releases": "deployed.poste_missed_releases",
-    "bureau_goal_catchup_age_seconds": "deployed.bureau_goal_catchup_age_seconds",
+    "staging_catchup_age_seconds": "deployed.staging_catchup_age_seconds",
     # #4448 : une table de seuils par harnais recopiée dans un mapping
     "max_tokens_by_harness": "session.max_tokens_by_harness",
     # #6046 : une table de réglages par rôle recopiée dans un mapping
