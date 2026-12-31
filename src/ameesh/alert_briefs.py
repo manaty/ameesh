@@ -1942,13 +1942,17 @@ def _for_auditor(alert: dict) -> str:
                "wake it; name it in your report." % (v.title_plural, v.noun))
     if alert.get("startable_lots"):
         text += waiting
+    elif alert.get("split_lots"):
+        # #11577 : le geste dû est le lot de découpage tenu par le pilote.
+        text += (" No startable %s: pilot : servir ou relever le hold de %s."
+                 % (v.noun, ", ".join("#%s" % lot
+                                      for lot in alert.get("split_lots") or ())))
     elif alert.get("external_lots"):
         # #3447 : ces lots ne s'assignent pas — l'alerte nomme l'exécutant
-        # externe (bureau, owner) ; le pilote lève la réservation s'il la
-        # juge sans objet.
+        # externe (bureau, owner) ; #11577 : jamais de `--clear` proposé sur
+        # une réservation déclarée (système déclaré compris).
         text += (" No startable %s: %s — the pilot declared them; their external executor "
-                 "acts, do not assign an agent. If the reservation is without object, ask "
-                 "the pilot to clear it (ameesh work external-executor <lot> --clear)."
+                 "acts, do not assign an agent."
                  % (v.noun, ", ".join("#%s (%s)" % (row.get("lot"), row.get("executor"))
                                       for row in alert.get("external_lots") or ())))
     elif alert.get("lots") and "startable_lots" not in alert:

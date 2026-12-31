@@ -208,6 +208,128 @@ Voie pour le commit d'une session externe destiné à un lot ameesh, au choix :
 Une session de bureau-goal n'atteste jamais un commit qu'elle n'a pas fait,
 même signé « bureau » : elle le refuse et le note sur le lot (#7859, #10793).
 
+## Rattrapage automatique du runtime staging (#11573)
+
+Depuis #11573, le runtime staging du contrôleur (`runtime-controleur`, le
+venv du bureau) et le worker `vm-adapter` ne demandent plus un geste manuel
+par release (#10438). Une minuterie **système** locale, installée une fois
+par le bureau en root sur bureau-goal, lit la dernière attestation
+`staging.attested` du journal partagé et applique la même procédure que le
+rattrapage manuel :
+
+- elle vérifie l'ancre de la cible contre la forge protégée (étiquette de
+  release unique sur le commit attesté, ou tête verte ancêtre de `main`),
+  comme `adapter-catchup.py` ;
+- elle ne redescend jamais sous la version ou le commit en place (version
+  numérique, ascendance Git) ; un commit installé introuvable sans preuve de
+  filiation est refusé (aucune acceptation sur la seule version numérique) ;
+  un composant déjà en avance reste intact ;
+- elle installe le runtime du bureau avec l'`installer-bureau-goal.sh` extrait
+  du **commit vérifié**, exécuté sous le compte `bureau` (jamais root), avec
+  `RELANCE=0` : l'installateur ne relance jamais l'exécuteur lui-même
+  (`TimeoutStopSec=35min` pour drainer un tour, au-delà de l'ancienne borne) ;
+  le helper fait la relance explicitement (`relancer`) avec une borne de
+  40 min, au-dessus de ce `TimeoutStopSec` et dans le budget de passe, puis
+  contrôle que l'unité `ameesh-runner-agent@bureau.service` est active et que
+  son MainPID porte le `venv-<sha12>` cible ; une unité `inactive` (MainPID 0,
+  non démarrée) est un constat **non concluant** : le lien `venv` sur la cible
+  est conservé, sans retour arrière. Avant chaque stop (`relancer`), le helper
+  persiste atomiquement dans `/opt/ameesh-bureau-goal-catchup/restart.json`
+  l'intention et l'état actif (`sha`, `was_active`, étape, date) : la preuve
+  survit à une erreur ou à une interruption du processus après le stop, avant
+  le reçu final. L'intention de reprise (`recovery_intent_at`) est écrite
+  avant le `systemctl --user start`, mais la preuve de démarrage
+  (`recovered_at`) et la consommation (`consumed_at`) ne sont écrites qu'après
+  un start réussi ; une interruption avant ou pendant l'appel laisse donc la
+  preuve en attente pour le passage suivant (si le start a eu lieu, l'unité
+  vue active consomme la preuve sans nouveau start). Un échec prouvé du start
+  (`recovery_failures`, `recovery_failed_at`) reste retentable au passage
+  suivant jusqu'à la borne `RECOVERY_MAX_FAILURES` (3), au-delà de laquelle le
+  marqueur n'autorise plus de start : jamais de boucle d'un start par minute.
+  La preuve est aussi consommée (`consumed_at`) dès que l'unité est vue active
+  après la relance du helper (santé saine, ou start de reprise réussi), quel
+  que soit le verdict de l'adaptateur ; une unité déjà active consomme la
+  preuve sans start. Seule une unité `inactive` est reprise, jamais `failed`,
+  `deactivating` ni `maintenance` (arrêt volontaire en cours ou unité cassée
+  ne sont pas l'arrêt du helper). Si le stop coupé laisse l'unité `inactive`,
+  le helper la redémarre explicitement (`systemctl --user start`, sous
+  `bureau`) dès le début du passage suivant — avant la lecture de la release
+  active, avant les filtres de report et indépendamment du SHA attesté
+  (lecture base en échec ou nouvelle release comprise) — même sans reçu
+  précédent, tant que cette preuve est en attente. Une nouvelle preuve
+  n'écrase jamais une preuve `was_active: true` encore en attente, même pour
+  un autre commit ; une preuve `recovered_at`/`consumed_at` ou épuisée n'est
+  pas reportée sur le marqueur suivant ;
+- elle lance le helper root existant
+  `/usr/local/sbin/ameesh-vm-adapter-catchup` (forme `vX.Y.Z <sha>` quand
+  l'attestation porte l'étiquette, sinon `--staging <sha>`) ;
+- une interruption du helper adaptateur (délai `run_child`, reçu absent ou
+  incohérent) est distincte d'un refus prouvé : le helper restaure
+  l'instantané précédent (lien et copies root) avant de conclure, et ne
+  conclut jamais `ok`. Si le lien `venv` de l'adaptateur pointe déjà sur la
+  cible sans reçu `catchup.json` prouvant ce commit, ce lien et les empreintes
+  SHA-256 des trois copies root, le passage suivant relance le helper pour
+  réconcilier ; sur rouge, il revient au lien `venv-previous` et aux copies
+  de son arbre source `src-<sha12>` s'ils sont disponibles ;
+- sur santé rouge, elle revient à la version précédente : `retour` de
+  l'installateur puis relance explicite pour le runtime, lien `venv-previous`
+  et copies root précédentes pour l'adaptateur. Un reçu de santé non concluant
+  est consigné sans bloquer (§3) ;
+- chaque passage est borné globalement : 110 min de travail puis 45 min
+  réservées aux retours arrière et à une relance explicite (le helper coupe
+  ses enfants à l'échéance et tue leur groupe de processus) ; l'unité porte
+  `TimeoutStartSec=160min`, au-dessus de ces 155 min, pour ne jamais
+  interrompre un retour arrière ;
+- elle écrit son reçu borné dans `/opt/ameesh-bureau-goal-catchup/catchup.json`
+  (et sa preuve de relance en cours dans `restart.json` avant chaque stop)
+  (verdict `ok`, `sante-ko`, `sante-non-concluante` ou `refus`, détail des
+  deux composants ; une interruption de l'adaptateur donne
+  `sante-non-concluante` avec l'état `interrompu` et la restauration). Un même
+  commit en `refus` ou non concluant n'est retenté qu'après 15 min ; un même
+  commit en santé rouge (retour arrière ou relance en échec) n'est retenté
+  qu'après 6 h ou sur un nouveau commit attesté, et l'unité du bureau n'est
+  jamais relancée plus d'une fois pour un même commit. Un échec transitoire de
+  lecture de la base n'écrase pas le reçu (le report en cours est conservé),
+  le marqueur `restart.json` n'est effacé qu'après un passage conclu `ok` ou
+  `a-jour`, mais sa preuve est consommée dès que l'unité est revue active ou
+  après une reprise réussie.
+
+Le lot `#10438` (`empreinte:ameesh:deploiement:…`) ne s'ouvre plus que si
+l'automatisme échoue au-delà de sa borne : la minuterie passe chaque minute
+et une release est rattrapée bien avant la release suivante.
+
+### Pose unique (bureau, root sur bureau-goal)
+
+Aucune commande de cette étape n'a été exécutée par l'auteur du lot (#11573,
+classe sensible) : le bureau la joue en root sur bureau-goal, depuis un clone
+d'ameesh à la version qui contient le lot.
+
+```sh
+S=deploy/bureau/rattrapage-bureau-goal.py
+U=/etc/systemd/system
+install -m 0755 -o root -g root "$S" /usr/local/sbin/ameesh-bureau-goal-catchup
+install -m 0644 deploy/systemd/ameesh-bureau-goal-catchup.service \
+                deploy/systemd/ameesh-bureau-goal-catchup.timer "$U"/
+install -d -m 0755 -o root -g root /opt/ameesh-bureau-goal-catchup
+systemctl daemon-reload
+systemctl enable --now ameesh-bureau-goal-catchup.timer
+```
+
+Vérification : `systemctl status ameesh-bureau-goal-catchup.timer`,
+`systemctl start ameesh-bureau-goal-catchup.service`,
+`journalctl -u ameesh-bureau-goal-catchup -n 20 --no-pager`. Un passage
+réussi rend une ligne JSON avec `"verdict":"ok"` (ou `"a-jour"` quand la
+même release est déjà rattrapée) et `catchup.json` porte les deux composants.
+Le helper utilise `/etc/ameesh-vm-adapter/database.env` (même connexion
+opérateur que le worker) et `/opt/ameesh-vm-adapter/venv` pour la lecture en
+base ; il n'ajoute aucun droit SQL ni sudo.
+
+Retour arrière : `systemctl disable --now ameesh-bureau-goal-catchup.timer`,
+retirer les deux unités de `/etc/systemd/system/` et
+`/usr/local/sbin/ameesh-bureau-goal-catchup`, puis `systemctl daemon-reload`.
+Le reçu et l'état restent sous `/opt/ameesh-bureau-goal-catchup`. Les deux
+composants reviennent alors au geste manuel du bureau par release.
+
 ## Retrait
 
 1. `REVOKE ALL` puis `DROP OWNED BY bureau_goal; DROP ROLE bureau_goal` (la

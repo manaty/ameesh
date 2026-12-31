@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# #11573 — minuterie locale du rattrapage de bureau-goal. Un passage par
+# minute après le démarrage et après la fin du passage précédent. Le passage
+# est idempotent et sans réseau quand la release active est déjà rattrapée ;
+# il ne réessaie un refus ou un non-concluant pour le même commit qu'après
+# RETRY_S (15 min), et une santé rouge (retour arrière ou relance en échec)
+# qu'après un délai long (6 h) ou l'arrivée d'un nouveau commit attesté.
+[Unit]
+Description=ameesh bureau-goal runtime catch-up timer (#11573)
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=60s
+AccuracySec=1s
+RandomizedDelaySec=5s
+Unit=ameesh-bureau-goal-catchup.service
+
+[Install]
+WantedBy=timers.target

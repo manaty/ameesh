@@ -899,6 +899,31 @@ class MapTest(unittest.TestCase):
         self.assertEqual(out["classes"]["test_plan"], ["P0", "tests/test_plan.py"])
         self.assertEqual(out["classes"]["test_version"], ["P1", "tests/test_plan.py"])
 
+    def test_own_diff_readers_are_published_apart_from_target_drift(self):
+        # #11572 : un lecteur d'un fichier changé par le lot reste dû même
+        # quand la cible a aussi touché un fichier lu par lui depuis la carte
+        # (le premier motif gardé par setdefault masquait le diff propre).
+        # `own_impact` le nomme avec son motif propre, pour que le repli
+        # contractuel le joue dans la part du lot.
+        self.repo.write(".github/workflows/tests.yml", "name: tests\n")
+        target = self.repo.commit()
+        self.repo.write("tests/parts/toujours.txt", "test_reader\n")
+        self.repo.commit()
+        card = self.repo.card()
+        card["donnees"][".github/workflows/tests.yml"] = ["test_reader", "test_drift"]
+        card["donnees"]["tests/parts/toujours.txt"] = ["test_reader"]
+        for name in ("test_reader", "test_drift"):
+            card["modules"][name] = {"durees": {"psycopg": 1.0}, "echecs": []}
+        mods = ["test_a", "test_b", "test_c", "test_reader", "test_drift"]
+        with mock.patch.object(plan, "ALWAYS_FILE", self.repo.path / "none.txt"):
+            out = plan.classify(mods, card, NOW, base_fallback=target,
+                                head="HEAD", repo=self.repo.path)
+        self.assertEqual(out["classes"]["test_reader"],
+                         ["P1", ".github/workflows/tests.yml"])
+        self.assertEqual(out["own_impact"].get("test_reader"),
+                         ["P1", "tests/parts/toujours.txt"])
+        self.assertNotIn("test_drift", out["own_impact"])
+
     def test_test_module_added_or_removed_reaches_the_listers_of_tests(self):
         # codex, 3rd review (1): the test-module branch skipped the listers of tests/
         self.repo.write("tests/test_old.py", "x = 1\n")

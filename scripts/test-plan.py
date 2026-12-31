@@ -1047,6 +1047,11 @@ class Impact:
     def __init__(self) -> None:
         self.p0: dict[str, str] = {}
         self.p1: dict[str, str] = {}
+        #: #11572 : impacts directs (lecteurs de données, blocs changés),
+        #: sans les listers de dossier d'un fichier ajouté/retiré : ceux-ci
+        #: peuvent être des centaines (tests/ ajouté) et ne bornent pas le
+        #: repli contractuel du lot.
+        self.direct: dict[str, str] = {}
         self.untested: list[dict] = []       # branch's changed blocks no test executes
         self.unknown_blocks: list[str] = []  # blocks the map has never seen
         self.unsure: list[str] = []          # why the map cannot judge everything
@@ -1063,6 +1068,12 @@ class Impact:
         self.uncovered: list[str] = []
 
     def hit(self, modules, reason: str) -> None:
+        for m in modules:
+            self.p1.setdefault(m, reason)
+            self.direct.setdefault(m, reason)
+
+    def hit_listers(self, modules, reason: str) -> None:
+        """Impact d'un lister de dossier (#11572), hors ``direct``."""
         for m in modules:
             self.p1.setdefault(m, reason)
 
@@ -1173,7 +1184,7 @@ def _python(card: dict, impact: Impact, status: str, path: str, head: str,
     old = card.get("blocs", {}).get(path)
     if status == "D":
         listers, where = _dir_listers(card, path, card["commit"], repo)
-        impact.hit(listers, f"{path} (removed from {where})")
+        impact.hit_listers(listers, f"{path} (removed from {where})")
         if old is not None:
             impact.hit({m for b in old.values() for m in b.get("modules", ())},
                        f"{path} (removed)")
@@ -1193,7 +1204,7 @@ def _python(card: dict, impact: Impact, status: str, path: str, head: str,
             return
         impact.unknown_blocks.extend(f"{path}::{b}" for b in sorted(new))
         listers, where = _dir_listers(card, path, card["commit"], repo)
-        impact.hit(listers, f"{path} (new file in {where})")
+        impact.hit_listers(listers, f"{path} (new file in {where})")
         return
     added = set(new) - set(old)
     stripped = _without_new_functions(source, added) if added else new
@@ -1295,7 +1306,7 @@ def _migration(card: dict, impact: Impact, status: str, path: str, head: str,
         impact.doubt(f"{path}: an existing migration changed")
         return
     listers, _ = _dir_listers(card, path, card["commit"], repo)
-    impact.hit(listers, f"{path} (new migration)")
+    impact.hit_listers(listers, f"{path} (new migration)")
     impact.hit({m for f, ms in card.get("donnees", {}).items() if f.startswith("deploy/sql/")
                 for m in ms}, f"{path} (deploy/sql readers)")
     sql = show(path, head, repo) or ""
@@ -1322,7 +1333,7 @@ def _data(card: dict, impact: Impact, status: str, path: str, repo: pathlib.Path
     listers: set[str] = set()
     if status in ("A", "D"):
         listers, where = _dir_listers(card, path, card["commit"], repo)
-        impact.hit(listers, f"{path} ({'added to' if status == 'A' else 'removed from'} {where})")
+        impact.hit_listers(listers, f"{path} ({'added to' if status == 'A' else 'removed from'} {where})")
     # a removal outside documentation is already a doubt, raised by `judge`:
     # only a removed document stays quiet here (the docs lane)
     #
@@ -1383,8 +1394,8 @@ def judge(card: dict, changes: list[tuple[str, str]], modules: list[str],
                 impact.p0[stem.stem] = path
             if status in ("A", "D"):  # the listing of tests/ changed
                 listers, where = _dir_listers(card, path, card["commit"], repo)
-                impact.hit(listers, f"{path} ({'added to' if status == 'A' else 'removed from'} "
-                                    f"{where})")
+                impact.hit_listers(listers, f"{path} ({'added to' if status == 'A' else 'removed from'} "
+                                            f"{where})")
             continue
         if is_foundation(path):
             # #1314 : un fichier du socle déjà changé par la cible depuis la
@@ -1582,7 +1593,8 @@ def classify(modules: list[str], card: dict | None, now: datetime.datetime,
            "lot_safe": False, "diff_since": "map",
            "unsure": [], "contract": list(always),
            "untested": [], "unknown_blocks": [], "foundation": [], "removed": [],
-           "importers": {}, "certified": {}, "uncovered": [], "changed": 0}
+           "importers": {}, "certified": {}, "uncovered": [], "changed": 0,
+           "own_impact": {}}
     if card is not None:
         out["map"] = {"commit": card.get("commit"), "generated": card.get("genere"),
                       "age_h": None if age is None else round(age, 1),
@@ -1665,6 +1677,38 @@ def classify(modules: list[str], card: dict | None, now: datetime.datetime,
                    removed=impact.removed, importers=impact.importers,
                    certified=impact.certified, uncovered=impact.uncovered,
                    sure=not impact.unsure)
+        #: #11572 : les modules que la carte relie au **diff propre** du lot
+        #: (lecteurs de ses données, blocs de ses fichiers), à part des
+        #: impacts venus de la dérive de la cible. Le repli contractuel les
+        #: remet dans la part du lot : sans ce champ, un changement de
+        #: `tests/parts/*` (#11557) n'était joué qu'en CI du paquet.
+        own_impact: dict[str, list[str]] = {}
+        own_list = ([(status, path) for status, path in (changes or ())
+                     if path in own_paths] if own_paths is not None else [])
+        if own_list:
+            try:
+                if changes is not None and len(own_list) == len(changes):
+                    own_judged = impact
+                    own_textual = textual(modules, impact.textual)
+                else:
+                    own_judged = judge(card, own_list, modules, head, repo,
+                                       own=own_paths, own_base=base_fallback,
+                                       resolve_imports=False)
+                    own_textual = textual(modules, own_judged.textual)
+                #: listers de dossier exclus : ajouter un fichier de test
+                #: rendrait dus ~200 modules de `tests/` dans la part du lot.
+                own_p1 = {m: r for m, r in own_judged.direct.items()}
+                for m, r in own_textual.items():
+                    own_p1.setdefault(m, r)
+                for m in modules:
+                    if m in own_judged.p0:
+                        if own_judged.p0[m] != "unknown to the map":
+                            own_impact[m] = ["P0", own_judged.p0[m]]
+                    elif m in own_p1:
+                        own_impact[m] = ["P1", own_p1[m]]
+            except Exception:  # never fail a plan; the fallback keeps its contracts
+                own_impact = {}
+        out["own_impact"] = own_impact
         admissible = (out["sure"] and not impact.uncovered and not impact.foundation
                       and not impact.removed)
         out["phase2_safe"] = bool(
