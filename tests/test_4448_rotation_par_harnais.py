@@ -14,7 +14,7 @@ compilé, un canon sans bloc retombe sur la valeur commune, l'alerte et la
 rotation s'accordent sur la même session, et la garde mécanique refuse une
 valeur de harnais codée en dur (voir aussi `test_2449_garde_mecanique`).
 Depuis #10958, le cumul de session Codex ne déclenche plus la rotation (le
-contexte du dernier appel la juge) ; l'alerte garde cette mesure et ce seuil.
+contexte du dernier appel la juge) ; le cumul ne lève plus d'alerte.
 Postgres réel ; faux harnais `codex` du banc, jamais `~/.codex`.
 """
 from __future__ import annotations
@@ -192,18 +192,12 @@ class SeuilDuHarnaisTest(_RotationBase):
 
 
 class AlerteSessionTropGrosseTest(_RotationBase):
-    def test_alerte_sur_la_meme_session_et_le_meme_seuil(self):
+    def test_cumul_codex_eleve_ne_leve_pas_d_alerte(self):
         with mock.patch.object(mechanics, "configured", return_value=document(BLOC)):
             for usage in (800_000, 1_600_000, 2_400_000):
                 self.assertTrue(self.tour(usage))
-            self.assertFalse(self.worker.rotation_due(), "#10958")
-        alertes = self.alertes()
-        self.assertEqual(len(alertes), 1)
-        alerte = alertes[0]
-        self.assertEqual((alerte["agent"], alerte["session"]), ("cx-4448", FIL))
-        self.assertEqual(alerte["value"], 2_400_000)
-        self.assertEqual(alerte["threshold"], SEUIL_CODEX)
-        self.assertEqual((alerte["turns"], alerte["harness"]), (3, "codex"))
+            self.assertFalse(self.worker.rotation_due())
+        self.assertEqual(self.alertes(), [])
 
     def test_sous_le_seuil_aucune_alerte(self):
         with mock.patch.object(mechanics, "configured", return_value=document(BLOC)):
@@ -216,7 +210,7 @@ class AlerteSessionTropGrosseTest(_RotationBase):
         with mock.patch.object(mechanics, "configured", return_value=document(BLOC)):
             for usage in (800_000, 1_600_000, 2_400_000):
                 self.assertTrue(self.tour(usage))
-        self.assertEqual(len(self.alertes()), 1)
+        self.assertEqual(self.alertes(), [])
         # la rotation a ouvert une autre session : le dernier tour n'est plus
         # celui de la session courante, l'alerte se tait (« ou se tait quand la
         # rotation a déjà eu lieu »).
@@ -224,8 +218,7 @@ class AlerteSessionTropGrosseTest(_RotationBase):
         self.assertEqual(self.alertes(), [])
 
     def test_worker_relance_reprend_la_mesure_du_grand_livre(self):
-        """La session survit au worker : compteurs et alerte reprennent leur
-        mesure ; Codex ne rote plus sur le cumul (#10958)."""
+        """La session survit au worker ; Codex ne rote plus sur le cumul."""
         with mock.patch.object(mechanics, "configured", return_value=document(BLOC)):
             for usage in (800_000, 1_600_000, 2_400_000):
                 self.assertTrue(self.tour(usage))
@@ -236,7 +229,7 @@ class AlerteSessionTropGrosseTest(_RotationBase):
             self.assertFalse(suivant.rotation_due())
         self.assertEqual(suivant.session_turns, 3)
         self.assertEqual(suivant.session_tokens, 2_400_000)
-        self.assertEqual(len(self.alertes()), 1)
+        self.assertEqual(self.alertes(), [])
 
     def test_seuil_absent_du_canon_replie_sur_le_commun(self):
         with mock.patch.object(mechanics, "configured", return_value=document()):
@@ -245,16 +238,14 @@ class AlerteSessionTropGrosseTest(_RotationBase):
         with mock.patch.object(mechanics, "configured", return_value=document()):
             alertes = [a for a in exploitation.alerts(self.cfg, self.db)
                        if a["type"] == "session_too_big"]
-        self.assertEqual(len(alertes), 1)
-        self.assertEqual(alertes[0]["threshold"], SEUIL_COMMUN)
+        self.assertEqual(alertes, [])
 
 
 class ToursEchouesTest(_RotationBase):
     """#4448 B cx3 : un tour échoué est compté au grand livre, donc il compte.
 
-    L'alerte et la reprise doivent lire le même nombre de tours avant comme
-    après la recréation du worker : plus d'alerte sans geste ni de compteurs
-    perdus. Depuis #10958, le cumul Codex ne déclenche plus la rotation.
+    La reprise doit conserver les compteurs après recréation du worker.
+    Depuis #10958, le cumul Codex ne déclenche plus la rotation ni l'alerte.
     """
 
     def test_tours_echoues_alerte_et_reprise(self):
@@ -275,10 +266,7 @@ class ToursEchouesTest(_RotationBase):
             self.assertEqual((suivant.session_turns, suivant.session_tokens),
                              (3, 2_400_000))
         alertes = self.alertes()
-        self.assertEqual(len(alertes), 1)
-        self.assertEqual((alertes[0]["value"], alertes[0]["threshold"]),
-                         (2_400_000, SEUIL_CODEX))
-        self.assertEqual(alertes[0]["turns"], 3)
+        self.assertEqual(alertes, [])
 
     def test_tours_echoues_sous_le_seuil_pas_de_rotation_ni_d_alerte(self):
         with mock.patch.object(mechanics, "configured", return_value=document(BLOC)):
