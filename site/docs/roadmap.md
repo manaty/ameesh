@@ -964,6 +964,7 @@ a compatibility window on roadmap links (2.2). See
 - **v2.60.18** (2026-12-31): +1 internal lots.
 - **v2.60.19** (2026-12-31): +1 internal lots.
 - **v2.60.20** (2026-12-31): +2 internal lots.
+- **v2.60.21** (2026-12-31): +2 internal lots.
 <!-- generated releases: end -->
 
 ## In progress
