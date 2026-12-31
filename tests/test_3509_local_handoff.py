@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """H8 authority boundary on real unprivileged Unix socket pairs, no host effects."""
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import socket
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -21,6 +24,20 @@ def load(name):
 
 dispatch = load('dispatch-local-handoff')
 bridge = load('pont-handoff')
+
+
+@contextlib.contextmanager
+def dispatch_stderr():
+    """Puits privé pour `dispatch`, sans remplacer `sys.stderr` global.
+
+    `dispatch` écrit sa catégorie finale sur `sys.stderr`. Patcher cet
+    attribut du module `sys` partagé capterait aussi le journal asynchrone
+    du runner (`_journal`) qui écrirait pendant le test ; remplacer la
+    référence `dispatch.sys` confine la capture au module."""
+    sink = io.StringIO()
+    with mock.patch.object(dispatch, 'sys',
+                           SimpleNamespace(stderr=sink, argv=[])):
+        yield sink
 
 # #4294: the handoff boundary authenticates its peer with the Linux kernel's
 # SO_PEERCRED (VM agents, systemd); elsewhere (macOS) there is nothing to prove.
@@ -126,7 +143,6 @@ class LocalAuthorityTest(unittest.TestCase):
 @peercred
 class AlarmOutcomeTest(unittest.TestCase):
     def test_dispatcher_alarm_preserves_intent_then_reconciliation_quiesces(self):
-        import io
         import signal
         from .test_3470_handoff_activation import EffectTest, companion
         fixture = EffectTest()
@@ -168,7 +184,7 @@ class AlarmOutcomeTest(unittest.TestCase):
                 mock.patch.object(dispatch.signal, 'alarm'), \
                 mock.patch.object(dispatch, 'serve', side_effect=serve), \
                 mock.patch.object(fixture.system, 'start', side_effect=start), \
-                mock.patch.object(dispatch.sys, 'stderr', new_callable=io.StringIO) as log:
+                dispatch_stderr() as log:
             self.assertEqual(dispatch.main([]), 1)
         self.assertEqual(len(observed), 1, log.getvalue())
         self.assertEqual(str(observed[0]), 'deadline')
@@ -186,8 +202,7 @@ class AlarmOutcomeTest(unittest.TestCase):
 
 @peercred
 class ContractOutcomeTest(unittest.TestCase):
-    def main(self, error, *, executed):
-        import io
+    def main(self, error, *, executed, concurrent=None):
         import struct
         module = mock.Mock()
         module.Uncertain = type('Uncertain', (Exception,), {})
@@ -197,6 +212,8 @@ class ContractOutcomeTest(unittest.TestCase):
         def serve(channel, rules, effect):
             if executed:
                 effect(request())
+            if concurrent is not None:
+                concurrent()
             raise error
 
         with mock.patch.object(dispatch.os, 'geteuid', return_value=0), \
@@ -208,9 +225,22 @@ class ContractOutcomeTest(unittest.TestCase):
                 mock.patch.object(dispatch.signal, 'alarm'), \
                 mock.patch.object(dispatch.socket, 'socket', return_value=channel), \
                 mock.patch.object(dispatch, 'serve', side_effect=serve), \
-                mock.patch.object(dispatch.sys, 'stderr', new_callable=io.StringIO) as log:
+                dispatch_stderr() as log:
             self.assertEqual(dispatch.main([]), 1)
         return log.getvalue()
+
+    def test_concurrent_process_stderr_does_not_enter_capture(self):
+        import sys
+        error = dispatch.handoff_contract.ContractError('receipt')
+        with mock.patch.object(sys, 'stderr', new_callable=io.StringIO) as process:
+            value = self.main(
+                error, executed=True,
+                concurrent=lambda: print(
+                    'HH:MM:SS [w] resident inputs event not written',
+                    file=sys.stderr))
+            self.assertIn('resident inputs event not written',
+                          process.getvalue())
+        self.assertEqual(value, 'local_handoff_uncertain pid=42 uid=1001\n')
 
     def test_contract_error_after_execute_is_uncertain(self):
         error = dispatch.handoff_contract.ContractError('receipt')
@@ -465,14 +495,13 @@ class PolicyConsistencyTest(unittest.TestCase):
                 dispatch.consistent_policy(rules, enrollment)
 
     def test_contract_error_logs_fixed_refused_category(self):
-        import io
         module = mock.Mock()
         with mock.patch.object(dispatch.os, 'geteuid', return_value=0), \
                 mock.patch.object(dispatch, 'executor', return_value=module), \
                 mock.patch.object(dispatch, 'policy', side_effect=dispatch.handoff_contract.ContractError('secret')), \
                 mock.patch.object(dispatch.signal, 'signal'), \
                 mock.patch.object(dispatch.signal, 'alarm'), \
-                mock.patch.object(dispatch.sys, 'stderr', new_callable=io.StringIO) as log:
+                dispatch_stderr() as log:
             module.Uncertain = type('Uncertain', (Exception,), {})
             self.assertEqual(dispatch.main([]), 1)
         self.assertEqual(log.getvalue(), 'local_handoff_refused pid=-1 uid=-1\n')

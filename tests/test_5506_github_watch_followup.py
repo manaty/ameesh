@@ -15,12 +15,15 @@ H = 3600
 
 
 class RepliesApi(Api):
-    """Issues/comments feed, plus the per-issue comment read of the follow-up."""
-    def __init__(self, issues=(), comments=(), replies=(), replies_by_issue=None):
+    """Issues/comments feed, plus the per-issue comment and state reads."""
+    def __init__(self, issues=(), comments=(), replies=(), replies_by_issue=None,
+                 issue_states=None):
         super().__init__(issues, comments)
         self.replies = list(replies)
         self.replies_by_issue = {int(n): list(rows)
                                  for n, rows in (replies_by_issue or {}).items()}
+        self.issue_states = {int(n): state
+                             for n, state in (issue_states or {}).items()}
 
     def get(self, path, **kw):
         match = re.search(r"/issues/(\d+)/comments", path)
@@ -30,6 +33,11 @@ class RepliesApi(Api):
             if number in self.replies_by_issue:
                 return list(self.replies_by_issue[number])
             return list(self.replies) if number == 1 else []
+        match = re.search(r"/issues/(\d+)(?:\?|$)", path)
+        if match:
+            self.calls.append(path)
+            number = int(match.group(1))
+            return {"number": number, "state": self.issue_states.get(number, "open")}
         return super().get(path, **kw)
 
 
@@ -130,9 +138,69 @@ class FollowUpTest(PgTestCase):
         self.assertEqual(self.pending()[("issue", 1)]["proof"],
                          "mesh reply https://github.com/acme/app/issues/1#issuecomment-99")
 
+    def test_closure_reply_keeps_follow_up_until_ticket_closed(self):
+        # #11608: a marked reply "duplicate/fixed in version" on a still-open
+        # ticket must not settle the follow-up (case #6595, two such replies and
+        # the ticket stayed open 24 days). It resolves once the ticket is closed.
+        api = RepliesApi([issue()], replies=[
+            dict(body="Duplicate of #6474, fixed in 1.74.0 " + watch.REPLY_MARKER,
+                 created_at=watch.iso(NOW + 600),
+                 html_url="https://github.com/acme/app/issues/1#issuecomment-99")])
+        self.tick(api, NOW)
+        self.tick(api, NOW + H + 1)
+        row = self.pending()[("issue", 1)]
+        self.assertIsNone(row["resolved_at"])
+        self.assertEqual(len(self.follow_ups("watcher", "reminder")), 1)
+        self.tick(api, NOW + 2 * H + 1)
+        self.assertEqual(len(self.follow_ups("pilote", "escalation")), 1)
+        self.assertIsNone(self.pending()[("issue", 1)]["resolved_at"])
+        api.issue_states[1] = "closed"
+        self.tick(api, NOW + 2 * H + 1 + watch.FOLLOW_UP_EVERY)
+        row = self.pending()[("issue", 1)]
+        self.assertIsNotNone(row["resolved_at"])
+        self.assertEqual(row["proof"],
+                         "mesh reply https://github.com/acme/app/issues/1#issuecomment-99")
+
+    def test_ordinary_then_closure_reply_waits_for_ticket_closure(self):
+        # #11608: all relevant replies are examined together; an earlier
+        # ordinary answer must not hide a later duplicate/fixed reply on an
+        # open ticket.
+        api = RepliesApi([issue()], replies=[
+            dict(body="Answered: here is the workaround " + watch.REPLY_MARKER,
+                 created_at=watch.iso(NOW + 300),
+                 html_url="https://github.com/acme/app/issues/1#issuecomment-98"),
+            dict(body="Duplicate of #6474, fixed in 1.74.0 " + watch.REPLY_MARKER,
+                 created_at=watch.iso(NOW + 600),
+                 html_url="https://github.com/acme/app/issues/1#issuecomment-99")])
+        self.tick(api, NOW)
+        self.tick(api, NOW + H + 1)
+        row = self.pending()[("issue", 1)]
+        self.assertIsNone(row["resolved_at"])
+        self.assertEqual(len(self.follow_ups("watcher", "reminder")), 1)
+        api.issue_states[1] = "closed"
+        self.tick(api, NOW + H + 1 + watch.FOLLOW_UP_EVERY)
+        row = self.pending()[("issue", 1)]
+        self.assertIsNotNone(row["resolved_at"])
+        self.assertEqual(row["proof"],
+                         "mesh reply https://github.com/acme/app/issues/1#issuecomment-98")
+
+    def test_closure_reply_is_settled_by_a_lot_with_issue_ref(self):
+        api = RepliesApi([issue()], replies=[
+            dict(body="Doublon de #6474, corrigé en 1.74.0 " + watch.REPLY_MARKER,
+                 created_at=watch.iso(NOW + 600))])
+        self.tick(api, NOW)
+        self.tick(api, NOW + H + 1)
+        self.assertIsNone(self.pending()[("issue", 1)]["resolved_at"])
+        lot = work.add(self.db, title="export", issue_ref="acme/app#1", app="app",
+                       actor="watcher")
+        self.tick(api, NOW + H + 1 + watch.FOLLOW_UP_EVERY)
+        row = self.pending()[("issue", 1)]
+        self.assertIsNotNone(row["resolved_at"])
+        self.assertEqual(row["proof"], "lot #%s" % lot["id"])
+
     def test_gh_comment_from_a_turn_is_a_reply_but_a_stage_comment_is_not(self):
         stage = "<!-- ameesh:work-stage:v1 lot=12 event=merged -->"
-        api = RepliesApi([issue()], replies=[
+        api = RepliesApi([issue()], issue_states={1: "closed"}, replies=[
             dict(body="Merged " + stage, created_at=watch.iso(NOW + 300))])
         self.tick(api, NOW)
         self.tick(api, NOW + H + 1)
