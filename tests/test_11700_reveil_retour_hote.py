@@ -18,7 +18,7 @@ import unittest
 import uuid
 from unittest import mock
 
-from ameesh import host_release, host_return_wake as hrw, registry, storage, work
+from ameesh import db as db_mod, host_release, host_return_wake as hrw, registry, storage, work
 
 from .support import PgTestCase
 
@@ -265,11 +265,37 @@ class WakeForHostPgTest(PgTestCase):
         self.drain()
         self.hold(lot, "hold: attendre %s" % self.host)
         self.reconciled()
-        self.assertEqual(len(hrw.wake_for_host(self.db, self.host)), 1)
+        # Aucune transaction antérieure ouverte (un autre banc sur la même
+        # base en garderait une) : la vague se clôt à cette passe.
+        settled = mock.patch.object(
+            storage.of(self.db).host_lifecycle.__class__,
+            "transactions_open_since", return_value=False)
+        with settled:
+            self.assertEqual(len(hrw.wake_for_host(self.db, self.host)), 1)
         with mock.patch.object(storage.of(self.db).operations.__class__,
                                "open_lots_activity",
                                side_effect=AssertionError("relu")):
             self.assertEqual(hrw.wake_for_host(self.db, self.host), [])
+
+    def test_a_hold_committed_after_the_pass_is_still_woken(self):
+        """Revue B : un hold posé dans une transaction commencée avant la
+        réouverture, commité après une passe, n'est pas perdu : la passe qui
+        ne le voit pas ne clôt pas la vague, la suivante le réveille."""
+        lot = self.lot()
+        self.drain()
+        other = db_mod.connect(self.__class__.cfg)
+        self.addCleanup(other.close)
+        with other.transaction() as tx:
+            work.note(tx, lot, "hold: attendre %s" % self.host, actor="pilote")
+            self.reconciled()
+            self.assertEqual(hrw.wake_for_host(self.db, self.host), [])
+            self.assertEqual(self.db.query(
+                "SELECT id FROM ameesh_events WHERE type=%s AND object=%s",
+                (hrw.DONE_EVENT, "host:" + self.host)), [])
+        woken = hrw.wake_for_host(self.db, self.host)
+        self.assertEqual([row["lot"] for row in woken], [lot])
+        self.assertEqual(len(self.mails(lot)), 1)
+        self.assertEqual(hrw.wake_for_host(self.db, self.host), [])
 
     def test_a_failing_wake_never_stops_the_scanner(self):
         self.drain()

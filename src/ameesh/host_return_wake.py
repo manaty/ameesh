@@ -155,10 +155,19 @@ def wake_for_host(db, host: str, *, now: float | None = None,
            and float(event.get("ts") or 0.0) >= episode["reopened_ts"]
            for event in done):
         return []
+    # Revue B : un hold qualifiant (posé avant la réouverture) a pour date le
+    # début de sa transaction (`created_at` = now()). Tant qu'une transaction
+    # commencée avant la réouverture reste ouverte, un tel hold peut encore
+    # être commité après nos lectures : la vague n'est pas close, la passe
+    # suivante relit (reprises idempotentes). Lu AVANT les lots et holds :
+    # les lectures qui suivent voient tout ce qui l'a précédé.
+    settled = store.host_lifecycle.transactions_open_since(
+        episode["reopened_ts"]) is False
     lots = [row for row in store.operations.open_lots_activity(None) or ()
             if row.get("assignee")]
     if not lots:
-        _served(store, episode, 0)
+        if settled:
+            _served(store, episode, 0)
         return []
     events = store.progress.lot_hold_events(
         [int(row["id"]) for row in lots], planned_waits.HOLD_NOTE_PATTERNS)
@@ -188,15 +197,24 @@ def wake_for_host(db, host: str, *, now: float | None = None,
                           "%s woken" % (marker, by, row["assignee"]),
                           actor=actor)
         except (work_mod.WorkError, ValueError):
-            continue  # lot fermé ou changé entre-temps : rien à réveiller
+            # lot fermé ou changé entre-temps ; la vague reste ouverte, la
+            # passe suivante réessaie (revue B : jamais clos sur un saut)
+            settled = False
+            continue
         woken.append(row)
-    _served(store, episode, len(woken))
+    # Close seulement si la lecture était complète et que chaque lot
+    # qualifiant vu a son courrier : une erreur inattendue lève avant, et une
+    # passe concurrente ne clôt que ce qu'elle a elle-même assuré (le courrier
+    # idempotent précède la note-marqueur).
+    if settled:
+        _served(store, episode, len(woken))
     return woken
 
 
 def _served(store, episode, woken: int) -> None:
     """La vague est servie : un hold posé après la réouverture ne la concerne
-    pas, aucune passe suivante n'a donc de lot à lire pour elle."""
+    pas, et aucune transaction antérieure ne restait ouverte à la lecture ;
+    aucune passe suivante n'a donc de lot à lire pour elle."""
     store.events.record(DONE_EVENT, "host:" + episode["host"], None, {
         "generation": episode["generation"],
         "reopened_ts": episode["reopened_ts"], "woken": woken})

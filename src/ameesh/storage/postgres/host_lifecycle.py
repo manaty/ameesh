@@ -1579,6 +1579,23 @@ class HostLifecycle(interface.HostLifecycle):
                                  rows[0]["release_epoch"], "reopen_return")
             return rows[0] if rows else None
 
+    def transactions_open_since(self, ts):
+        rows = self.db.query(
+            # Marge d'une seconde : l'arrondi du float ne fait jamais manquer
+            # une transaction commencée à l'instant de la réouverture.
+            "SELECT count(*) FILTER (WHERE xact_start <= to_timestamp(%s)"
+            "                          + interval '1 second')::int"
+            "         AS open_before,"
+            "       count(*) FILTER (WHERE state IS NULL)::int AS hidden"
+            "  FROM pg_stat_activity"
+            " WHERE backend_type = 'client backend'"
+            "   AND pid <> pg_backend_pid()"
+            "   AND datname = current_database()", (float(ts),))
+        row = rows[0] if rows else {"open_before": 0, "hidden": 1}
+        if row["open_before"]:
+            return True
+        return None if row["hidden"] else False
+
     def transition_journal(self, host):
         rows = self.db.query(
             "SELECT host,generation,release_epoch,state,actor,detail,"

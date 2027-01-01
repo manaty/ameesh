@@ -6885,6 +6885,12 @@ class HostLifecycle(Domain):
         """Successful adapter transitions of a host, oldest first."""
 
     @abc.abstractmethod
+    def transactions_open_since(self, ts: float) -> bool | None:
+        """#11700: is another session of this database still in a transaction
+        begun at or before `ts`? None when a session is hidden (no privilege
+        to read its start): unknown, never read as settled."""
+
+    @abc.abstractmethod
     def claim_release_scan(self, host: str, *, owner: str, lock_seconds: float,
                            scan_interval: float) -> dict | None:
         """Take or renew the per-host release scanner lock.
