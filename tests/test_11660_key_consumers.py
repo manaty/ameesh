@@ -100,12 +100,31 @@ class KeyConsumersTest(Fixture):
                                BOOT + 12_300 / os.sysconf("SC_CLK_TCK"), places=2)
         self.assertEqual(self.scan()["unreadable"], 1)
 
-    def test_commande_masquee(self):
+    def test_commande_reduite_au_script(self):
         found = self.scan()["providers"]["deepseek"]
         [other] = [p for p in found["processes"] if p["pid"] == 200]
-        self.assertEqual(other["command"],
-                         "/usr/bin/python3 replay.py --api-key *** TOKEN=*** "
-                         "https://***@example.org/x ***-suffix")
+        self.assertEqual(other["command"], "python3 replay.py")
+
+    def test_aucun_argument_publie(self):
+        # revue B de cx2 (31ad932f) : une URL à requête, un secret positionnel
+        # court ne se reconnaissent pas — aucun argument n'est publié
+        cases = {
+            ("curl", "https://api.example.org/v1?token=hunter2"): "curl",
+            ("/opt/bin/client", "hunter2"): "client",
+            ("python3", "-c", "import os; k='hunter2'"): "python3",
+            ("python3", "-m", "ameesh", "run", "hunter2"): "python3 -m ameesh",
+            ("python3", "-m", "x;hunter2"): "python3",
+            ("node", "--key", "hunter2", "/srv/app/main.mjs", "hunter2"): "node main.mjs",
+            ("bash", "-c", "curl -H 'Authorization: hunter2' x"): "bash",
+            ("sk-hunter2",): "?",
+            ("a b/hunter2 c",): "?",
+            (): "?",
+        }
+        for argv, expected in cases.items():
+            with self.subTest(argv=argv):
+                got = resources.mask_command(list(argv), ["sk-hunter2"])
+                self.assertEqual(got, expected)
+                self.assertNotIn("hunter2", got.replace("hunter2.py", ""))
 
     def test_unites_et_minuteries(self):
         units = self.scan()["providers"]["deepseek"]["units"]
@@ -134,10 +153,10 @@ class KeyConsumersTest(Fixture):
         self.assertIsNone(scanner.read(NOW + 300, **kw))
         self.assertIsNotNone(scanner.read(NOW + 600, **kw))
 
-    def test_options_longues_lisibles(self):
+    def test_executable_seul_sans_options(self):
         self.assertEqual(resources.mask_command(
             ["claude", "--dangerously-skip-permissions", "/home/a/work/dev4-11660"]),
-            "claude --dangerously-skip-permissions /home/a/work/dev4-11660")
+            "claude")
 
 
 class DriftNamesHoldersTest(Fixture):
@@ -161,7 +180,7 @@ class DriftNamesHoldersTest(Fixture):
         self.assertEqual(kinds, [("process", 200), ("unit", "autre.service"),
                                  ("unit", "bilan.service")])
         self.assertIn("key holders outside the runner units: ameesh-agents-3 pid 200 "
-                      "/usr/bin/python3 replay.py --api-key ***", alert["detail"])
+                      "python3 replay.py (session-4.scope", alert["detail"])
         self.assertIn("timer bilan.timer", alert["detail"])
         self.assertNotIn(KEY, json.dumps(alert))
 

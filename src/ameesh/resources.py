@@ -1407,12 +1407,15 @@ KEY_SCAN_INTERVAL_S = 600.0
 #: #11660 : au plus tant de porteurs par relevé (le reste est compté)
 KEY_CONSUMERS_MAX = 40
 
-_SECRET_WORD = re.compile(r"(?i)(key|token|secret|passw|pwd|auth|bearer|credential)")
-#: un jeton nu : préfixe connu, ou 20 caractères d'alphabet de jeton mêlant
-#: lettres et chiffres (un chemin, une option longue restent lisibles)
-_SECRET_LIKE = re.compile(
-    r"^(sk-|ghp_|gho_|github_pat_|xox)|^(?=[^/.]*\d)(?=[^/.]*[A-Za-z])[A-Za-z0-9_+=-]{20,}$")
-_URL_CREDENTIALS = re.compile(r"(?i)(//)[^/@\s]+@")
+#: #11660 : un nom publiable (basename d'exécutable, de script ou de module)
+_SAFE_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.+@-]{0,63}$")
+
+#: les interpréteurs dont le script (ou `-m module`) dit ce qui tourne
+_INTERPRETERS = re.compile(r"^(python[0-9.]*|node|nodejs|deno|bun|ruby|perl|php|"
+                           r"bash|sh|dash|zsh|uv|uvx|npx)$")
+
+#: l'extension d'un script d'interpréteur
+_SCRIPT_SUFFIX = re.compile(r"\.(py|pyz|js|mjs|cjs|ts|rb|pl|php|sh|bash)$")
 
 
 def _key_var(name: str, prefix: str) -> bool:
@@ -1431,31 +1434,42 @@ def _env_vars(data: bytes, prefix: str) -> tuple[list[str], list[bytes]]:
     return sorted(set(names)), values
 
 
-def mask_command(argv: list[str], secrets=(), *, limit: int = 160) -> str:
-    """#11660 : une ligne de commande publiable. L'argv peut porter un secret
-    (`--api-key sk-…`, `TOKEN=…`, une URL `user:pass@`) : la valeur connue de
-    la clé, tout argument qui ressemble à un jeton, la valeur d'une option ou
-    d'une affectation au nom de secret et les identifiants d'URL deviennent
-    `***`. Tronquée à `limit` caractères."""
-    out, hide_next = [], False
-    for arg in argv:
-        for secret in secrets:
-            if secret:
-                arg = arg.replace(secret, "***")
-        if hide_next:
-            out.append("***")
-            hide_next = False
-            continue
-        name, sep, _value = arg.partition("=")
-        if sep and _SECRET_WORD.search(name):
-            arg = name + "=***"
-        elif arg.startswith("-") and _SECRET_WORD.search(arg):
-            hide_next = True
-        elif _SECRET_LIKE.search(arg):
-            arg = "***"
-        out.append(_URL_CREDENTIALS.sub(r"\1***@", arg))
-    line = " ".join(out)
-    return line if len(line) <= limit else line[:limit - 1] + "…"
+def _safe_name(value: str) -> str | None:
+    name = os.path.basename(value.rstrip("/"))
+    return name if _SAFE_NAME.match(name) else None
+
+
+def mask_command(argv: list[str], secrets=()) -> str:
+    """#11660 : ce qui tourne, en métadonnées sûres seulement — jamais
+    l'argv (une URL `?token=…`, un secret positionnel court ne se
+    reconnaissent pas ; revue B de cx2 sur 31ad932f). Le basename de
+    l'exécutable ; pour un interpréteur, celui de son script (argument à
+    extension de script) ou son `-m <module>` (identifiant pointé). Rien
+    d'autre, aucune option ni argument. `secrets` : valeurs connues de la
+    clé, jamais rendues même si un nom les contenait. `?` illisible."""
+    def clean(name):
+        if name is None or any(secret and secret in name for secret in secrets):
+            return None
+        return name
+    if not argv:
+        return "?"
+    exe = clean(_safe_name(argv[0]))
+    if exe is None:
+        return "?"
+    if not _INTERPRETERS.match(exe):
+        return exe
+    rest = argv[1:]
+    for i, arg in enumerate(rest):
+        if arg == "-m" and i + 1 < len(rest):
+            module = rest[i + 1]
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$", module) \
+                    and len(module) <= 64 and clean(module):
+                return "%s -m %s" % (exe, module)
+            return exe
+        if not arg.startswith("-") and _SCRIPT_SUFFIX.search(arg):
+            script = clean(_safe_name(arg))
+            return "%s %s" % (exe, script) if script else exe
+    return exe
 
 
 def _proc_unit(proc_root: str, pid: str) -> str | None:
@@ -1536,7 +1550,7 @@ def key_processes(prefix: str, *, proc_root: str = platform.PROC,
         ppid, started = _proc_start(proc_root, pid, boot)
         unit = _proc_unit(proc_root, pid)
         secrets = [v.decode("utf-8", "replace") for v in values]
-        out.append({"pid": int(pid), "ppid": ppid, "comm": comm,
+        out.append({"pid": int(pid), "ppid": ppid, "comm": _safe_name(comm) if comm else None,
                     "command": mask_command(argv, secrets), "unit": unit,
                     "started_ts": started, "runner": _runner_unit(unit),
                     "vars": names})
