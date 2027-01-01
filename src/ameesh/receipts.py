@@ -80,7 +80,7 @@ import re
 import time
 from dataclasses import dataclass, field
 
-from . import authority, cose, jcs, p256, standing_policy, storage
+from . import authority, cose, decision_device as _decision_device, jcs, p256, standing_policy, storage
 from .db import Db, DbError
 from .storage.interface import RegistryLock, RegistryLockError  # noqa: F401 (API publique)
 from .storage.postgres import authenticators as _pg_authenticators
@@ -2187,11 +2187,47 @@ def _apply_authenticators(lock: RegistryLock, members: list, *, revoke_absent: b
                     "accord_operations": _normalize_accord_operations(
                         facade, entry.get("accord_operations")),
                 }
+                # #11666 : opérations d'une clé d'appareil (decision-sign),
+                # rangées dans la même colonne ; jamais avec accord_operations
+                try:
+                    device_ops = _decision_device.normalize_operations(
+                        facade, entry.get("operations"))
+                except ValueError as exc:
+                    raise ReceiptError(str(exc)) from exc
+                if device_ops:
+                    record["accord_operations"] = device_ops
             except ReceiptError as exc:
                 errors.append("%s (%s): %s" % (where, _label(approver, *identity), exc))
                 protected.add(identity)
                 invalid = True
                 continue
+            if facade == _decision_device.FACADE:
+                # #11666 : une empreinte device-es256 révoquée n'est jamais
+                # réenrôlée, même si l'entrée du canon ne porte plus
+                # `operations` (champ retiré ou fiche antérieure) : la ligne
+                # révoquée ne bloque pas l'INSERT (index partiel actif).
+                revoked = _decision_device.revoked_refusal(
+                    db, approver=approver, fp=record["key_fingerprint"])
+                if revoked:
+                    errors.append("%s (%s): device enrollment refused: %s"
+                                  % (where, _label(approver, *identity), revoked))
+                    protected.add(identity)
+                    continue
+            if _decision_device.OPERATION in record["accord_operations"] \
+                    and facade == _decision_device.FACADE:
+                # #11666 : refus en dur sans décision owner signée qui cite
+                # exactement cette empreinte ; l'entrée n'est pas appliquée
+                # (ni ajout, ni modification, ni révocation), le reste du
+                # membre l'est — une révocation n'attend jamais la preuve.
+                refusal = _decision_device.enrollment_refusal(
+                    db, approver=approver, credential_id=credential_id,
+                    fp=record["key_fingerprint"],
+                    decision_id=entry.get("enrollment_decision"))
+                if refusal:
+                    errors.append("%s (%s): device enrollment refused: %s"
+                                  % (where, _label(approver, *identity), refusal))
+                    protected.add(identity)
+                    continue
             records[identity] = record
         if invalid:
             frozen.add(approver)

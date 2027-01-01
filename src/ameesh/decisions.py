@@ -53,6 +53,15 @@ migration 0515; ``decide validation-history`` requires the owner's key.
   ameesh decide reclassify <id> key-provenance
         #7631: the request concerns the owner key or a provenance attestation
         (only form a covers it); never the other way round;
+  ameesh decide device enroll --public-key B64 --credential-id ID (--lot ID | --new-lot T)
+        #11666: opens the signed decision (`decision-device/1` line, exact SHA-256
+        fingerprint of the phone's P-256 key) that the owner answers `enroll` with
+        the owner key; the canon entry (operations: [decision-sign],
+        enrollment_decision: <id>) is applied by canon sync only with that proof;
+  ameesh decide device revoke <fingerprint>
+        #11666: revokes the device decision key in the registry at once (no device
+        key needed), then opens the canon PR removing it from the member's card;
+        never re-enrolled meanwhile;
   ameesh decide withdraw <id> [--why "…"] [--json]     the requester withdraws their request;
   ameesh decide mark-delegable <id> [--note "…"] [--json]
         #11513: the project's pilot, under its live lease, marks a free decision
@@ -3826,6 +3835,9 @@ USAGE = ("usage: ameesh decide ask (--lot <id|ref> | --new-lot \"title\") --ques
          "        ameesh decide batch --key FILE [--as NAME] "
          "(--grant ID --message AGENT#SEQ | --accord AGENT#SEQ [--accord …]) [--json]\n"
          "        ameesh decide reclassify <id> key-provenance\n"
+         "        ameesh decide device enroll --public-key B64 --credential-id ID "
+         "(--lot ID | --new-lot TITLE)\n"
+         "        ameesh decide device revoke <sha256 fingerprint>\n"
          "        ameesh decide withdraw <id> [--why \"…\"] [--json]\n"
          "        ameesh decide mark-delegable <id> [--note \"…\"] [--json]\n"
          "        ameesh decide repair-forward <id> [--json]\n"
@@ -4349,6 +4361,10 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_batch(cfg, rest)
         if command == "reclassify":
             return cmd_reclassify(cfg, rest)
+        if command == "device":
+            # #11666 : clé d'appareil de décision (enroll, revoke)
+            from . import decision_device
+            return decision_device.main(cfg, rest)
         if _decision_id(command) is not None:
             return cmd_answer(cfg, argv)
         print(USAGE, file=sys.stderr)
