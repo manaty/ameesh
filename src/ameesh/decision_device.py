@@ -43,8 +43,11 @@ from . import storage
 MARKER = "decision-device/1"
 OPERATION = "decision-sign"
 OPERATION_KEY = "decision-sign-key"
+#: #11711 (A1 de #11706) : régler le mandat de l'avatar délégué (reçu
+#: `mandate`) ; enrôlement prouvé exigé comme pour decision-sign
+OPERATION_MANDATE = "mandate-set"
 #: les seules opérations qu'une clé d'appareil peut porter
-DEVICE_OPERATIONS = frozenset({OPERATION})
+DEVICE_OPERATIONS = frozenset({OPERATION, OPERATION_MANDATE})
 FACADE = "device-es256"
 OPTION_ENROLL = "enroll"
 OPTION_REFUSE = "refuse"
@@ -211,10 +214,10 @@ def signer_refusal(row: dict | None, operation: str) -> str | None:
     if operation == OPERATION_KEY:
         return ("decision-sign-key (owner key, provenance) is never signed from a "
                 "device: owner key of the PC only")
-    if operation != OPERATION:
-        return "operation %s is not a decision signature" % operation
-    if OPERATION not in (row.get("accord_operations") or ()):
-        return "the canon names no decision-sign on this device key"
+    if operation not in DEVICE_OPERATIONS:
+        return "operation %s is not a device signature" % operation
+    if operation not in (row.get("accord_operations") or ()):
+        return "the canon names no %s on this device key" % operation
     return None
 
 

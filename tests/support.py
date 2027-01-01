@@ -1365,6 +1365,7 @@ def fill_fixture(db, sql: str, params=(), *, triggers=()) -> None:
 TRUNCATE_TABLES = (
     "agent_registry", "key_holders", "key_events", "agent_mailbox", "mesh_approvals",
     "decision_proof_checks", "decision_device_answers", "work_plan_elements",
+    "avatar_mandates",
     "work_items", "work_item_events", "work_item_milestones", "work_packages",
     "work_creation_gate",
     "thread_index", "notify_liveness", "notify_briefs", "estimate_references",
