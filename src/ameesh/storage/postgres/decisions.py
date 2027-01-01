@@ -225,13 +225,6 @@ class Decisions(interface.Decisions):
             " ORDER BY id DESC LIMIT 200" % (_COLUMNS, _IS_DECISION),
             (project, "%" + pattern + "%"))
 
-    def answered_with_question(self, project, question):
-        return self.db.query(
-            "SELECT %s FROM agent_mailbox WHERE delivered_at IS NOT NULL AND %s"
-            " AND payload -> 'decision' ->> 'project' = %%s"
-            " AND payload -> 'decision' ->> 'question' = %%s ORDER BY id DESC"
-            % (_COLUMNS, _IS_DECISION), (project, question))
-
     def supersession(self, decision_id):
         # #4995: append-only evidence, read by the authority gate; the
         # mutable payload marker is only a cache.
