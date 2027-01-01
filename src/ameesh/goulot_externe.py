@@ -34,6 +34,8 @@ from . import work_lifecycle as lifecycle
 
 #: marque, au journal du lot d'ancrage, de la tâche du jour
 NOTE_PREFIX = "external bottleneck task:"
+#: lots nommés dans le courrier du pilote (hérité de file_decoupage, #11707)
+TASK_LOT_LIMIT = 12
 
 
 def thresholds(settings=None) -> tuple[int | None, int | None]:
@@ -155,8 +157,8 @@ def task(db, project: str, lots: list, now: float, *, settings=None,
     bounds = " ou ".join(part for part in (
         "%d lots" % limit if limit is not None else "",
         _age(age) if age is not None else "") if part)
-    others = ", ".join("#%d" % i for i in item["lots"][:fd.TASK_LOT_LIMIT])
-    if len(item["lots"]) > fd.TASK_LOT_LIMIT:
+    others = ", ".join("#%d" % i for i in item["lots"][:TASK_LOT_LIMIT])
+    if len(item["lots"]) > TASK_LOT_LIMIT:
         others += ", …"
     body = (
         "Tâche bornée (#11299, canon §4) : le goulot de l'exécutant externe de "
