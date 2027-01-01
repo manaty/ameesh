@@ -1433,6 +1433,9 @@ def _create(db: Db, *, title, type="evolution", source="", app="",  # noqa: A002
         raise WorkError(_cap_overflow(
             db, exc, title=title, body=body, type=type, source=source,
             issue_ref=issue_ref, parent_lot=parent_lot, actor=actor)) from None
+    except open_lots_cap.CapError as exc:
+        # la décision owner a servi entre la relecture et l'écriture
+        raise WorkError(str(exc)) from None
     except creation_gate.CreationRefused as exc:
         # #9569 : le gel est tombé entre l'aperçu et l'écriture ; le refus
         # reste un WorkError, rien n'a été écrit. Sur une connexion libre, le

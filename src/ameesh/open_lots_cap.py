@@ -32,9 +32,13 @@ preuve est relue, puis attachée au journal du lot créé :
   projet autre que celui du plafond, à l'état `blocked` ou `waiting_human` —
   le lot Nexlink bloqué du canon §4, sans nom de projet écrit ici, §7) ;
 * `owner` : une décision de l'owner signée (`owner:<décision>`, réponse
-  signée, preuve revérifiée, non remplacée, posée sur le projet du plafond).
-  ameesh n'a pas de courrier signé distinct : la décision signée
-  (`ameesh decide`) est ce message.
+  signée, preuve revérifiée, non remplacée, posée sur le projet du plafond)
+  dont l'option signée **demande cette création** : son libellé porte le
+  marqueur `open-lot:<projet>` et le titre exact du lot (revue #11708 : une
+  décision sur un autre sujet, ou une option de refus, ne prouve rien). Le
+  libellé est couvert par la signature (`answer_digest`). Une décision ne
+  sert qu'une création. ameesh n'a pas de courrier signé distinct : la
+  décision signée (`ameesh decide`) est ce message.
 
 Une preuve qui existe ne suffit pas (revue #11708) : l'énoncé du lot créé
 (titre ou corps) la cite — `#<lot>`, `#<décision>`, `<app>/<type>/<key>` —,
@@ -64,6 +68,9 @@ EXCEPTIONS_HELP = (
 
 #: les lots de release par leur source (préparation, passation) : véhicules
 RELEASE_SOURCE_PREFIXES = ("release-preflight:", "release-handoff:")
+
+#: le marqueur de portée d'une option qui demande une création au plafond
+OPEN_LOT_MARKER = "open-lot:"
 
 _LOT = re.compile(r"^#?([0-9]+)$")
 
@@ -187,6 +194,28 @@ def _require_cited(statement: str, ref: str, label: str, *, number: bool = True)
                        % (label, "#" if number else "", ref))
 
 
+def _fold(text) -> str:
+    return " ".join(str(text or "").split()).casefold()
+
+
+def owner_option_requests(label: str, *, project: str, title: str) -> bool:
+    """Le libellé de l'option signée demande la création de `title` dans
+    `project` : marqueur `open-lot:<projet>` et titre exact (espaces et
+    casse ignorés)."""
+    folded = _fold(label)
+    marker = re.search(r"(?<![\w/-])%s%s(?![\w.-])"
+                       % (re.escape(OPEN_LOT_MARKER), re.escape(_fold(project))), folded)
+    return bool(marker and _fold(title) and _fold(title) in folded)
+
+
+def _owner_decision_used(db, ref: str) -> int | None:
+    """Le lot déjà ouvert sur cette décision owner au plafond, sinon None."""
+    rows = db.query(
+        "SELECT work_item_id FROM work_item_events WHERE note LIKE %s LIMIT 1",
+        ("open lots cap exception (owner:%d,%%" % int(ref),))
+    return int(rows[0]["work_item_id"]) if rows else None
+
+
 def _lot(db, ident: int) -> dict | None:
     rows = db.query("SELECT id, type, app, state FROM work_items WHERE id = %s",
                     (int(ident),))
@@ -194,7 +223,7 @@ def _lot(db, ident: int) -> dict | None:
 
 
 def verify(db, exception: CapException, *, source: str = "", project: str = "",
-           statement: str = "") -> str:
+           statement: str = "", title: str = "") -> str:
     """Relit la preuve et son lien avec la création (projet, citation dans
     l'énoncé `statement`) ; rend la ligne de journal du lot, sinon `CapError`."""
     from . import work_lifecycle
@@ -263,6 +292,20 @@ def verify(db, exception: CapException, *, source: str = "", project: str = "",
             raise CapError("cap exception owner: decision #%s does not concern project"
                            " %s" % (ref, project))
         _require_cited(statement, ref, "owner")
+        option = answer.get("option")
+        label = next((str(o.get("label") or "") for o in view.get("options") or ()
+                      if option and o.get("key") == option), "")
+        if not owner_option_requests(label, project=project, title=title):
+            raise CapError(
+                "cap exception owner: the signed option of decision #%s does not request"
+                " this creation (its label must carry %s%s and the exact lot title %r;"
+                " ask: ameesh decide ask --option 'a:%s%s %s' ...)"
+                % (ref, OPEN_LOT_MARKER, project, " ".join(str(title or "").split()),
+                   OPEN_LOT_MARKER, project, " ".join(str(title or "").split())))
+        used = _owner_decision_used(db, ref)
+        if used is not None:
+            raise CapError("cap exception owner: decision #%s already opened lot #%d"
+                           % (ref, used))
         ok, why = decisions.verify_proof(db, view)
         if not ok:
             raise CapError("cap exception owner: decision #%s: %s" % (ref, why))
@@ -291,7 +334,7 @@ def resolve(cfg, db, *, project: str, exception=None, branch="", title="",
     if isinstance(exception, str):
         exception = parse(exception)
     proof = (verify(db, exception, source=source, project=project,
-                    statement="%s\n%s" % (title or "", body or ""))
+                    statement="%s\n%s" % (title or "", body or ""), title=title)
              if exception is not None else None)
     return {"project": str(project).strip(), "cap": int(cap),
             "exception": exception.label() if exception is not None else None,
@@ -311,6 +354,13 @@ def check_in_tx(tx, guard: dict | None) -> None:
     if not guard:
         return
     tx.query(LOCK_SQL, (guard["project"],))
+    label = str(guard.get("exception") or "")
+    if label.startswith("owner:"):
+        # une décision, une création : relu sous le verrou du projet
+        used = _owner_decision_used(tx, label.partition(":")[2])
+        if used is not None:
+            raise CapError("cap exception owner: decision #%s already opened lot #%d"
+                           % (label.partition(":")[2], used))
     count = count_open(tx, guard["project"])
     if count >= int(guard["cap"]) and not guard.get("exception"):
         raise OpenLotsCapExceeded(guard["project"], int(guard["cap"]), count)

@@ -730,6 +730,8 @@ def add(db: Db, *, title: str, expected_value: str, value_score: int,
         raise BacklogError(work._cap_overflow(
             db, exc, title=title, body=body, type=ITEM_TYPE, source=source,
             actor=actor or creator or "")) from None
+    except open_lots_cap.CapError as exc:
+        raise BacklogError(str(exc)) from None
 
 
 def _write(db: Db, *, cfg, project, title, body, source, expected_value, value_score,

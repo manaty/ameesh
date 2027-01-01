@@ -293,21 +293,20 @@ class CapTest(PgTestCase):
     def test_signed_owner_decision_proof(self):
         self.fill()
         signed = {"id": 77, "state": "answered", "project": "ameesh",
-                  "answer": {"channel": "signed", "by": "human:owner"}}
-        current = (mock.patch("ameesh.decisions.verify_proof", return_value=(True, "")),
-                   mock.patch("ameesh.decisions.require_current", return_value=None))
+                  "options": [{"key": "a", "label": "oui, open-lot:ameesh demande #77"},
+                              {"key": "b", "label": "non, pas de lot demande #77"}],
+                  "answer": {"channel": "signed", "by": "human:owner", "option": "a"}}
 
-        def attempt(view, title, **kw):
+        def attempt(view, title, proof=(True, ""), **kw):
             with mock.patch("ameesh.decisions.get", return_value=view), \
-                    current[0], current[1]:
+                    mock.patch("ameesh.decisions.verify_proof", return_value=proof), \
+                    mock.patch("ameesh.decisions.require_current", return_value=None):
                 return self.lot(title, cap_exception="owner:77", **kw)
 
-        item = attempt(signed, "demande owner", body="décision #77")
-        self.assertTrue(any("signed decision #77 by human:owner" in note
-                            for note in self.notes(item["id"])))
-        unsigned = dict(signed, answer={"channel": "chat", "by": "human:owner"})
+        unsigned = dict(signed, answer={"channel": "chat", "by": "human:owner",
+                                        "option": "a"})
         with self.assertRaises(work.WorkError) as caught:
-            attempt(unsigned, "demande non signée #77")
+            attempt(unsigned, "demande #77")
         self.assertIn("no signed answer", str(caught.exception))
         # revue #11708 : une décision signée sans rapport ne passe pas
         with self.assertRaises(work.WorkError) as caught:
@@ -318,11 +317,37 @@ class CapTest(PgTestCase):
                     self.assertRaises(work.WorkError) as caught:
                 attempt(dict(signed, project=project), "demande #77")
             self.assertIn("does not concern project ameesh", str(caught.exception))
-        with mock.patch("ameesh.decisions.get", return_value=signed), \
-                mock.patch("ameesh.decisions.verify_proof",
-                           return_value=(False, "key revoked since")), \
-                self.assertRaises(work.WorkError):
-            self.lot("preuve révoquée #77", cap_exception="owner:77")
+        # l'option signée doit demander CETTE création : marqueur et titre exact
+        refused = dict(signed, answer=dict(signed["answer"], option="b"))
+        for view, title in ((refused, "demande #77"), (signed, "autre titre #77"),
+                            (dict(signed, options=[{"key": "a",
+                                                    "label": "oui demande #77"}]),
+                             "demande #77")):
+            with self.subTest(title=title), \
+                    self.assertRaises(work.WorkError) as caught:
+                attempt(view, title)
+            self.assertIn("does not request this creation", str(caught.exception))
+        with self.assertRaises(work.WorkError):
+            attempt(signed, "demande #77", proof=(False, "key revoked since"))
+        self.assertEqual(self.count(), CAP)
+        item = attempt(signed, "Demande  #77")
+        self.assertTrue(any("signed decision #77 by human:owner" in note
+                            for note in self.notes(item["id"])))
+        # une décision, une création
+        with self.assertRaises(work.WorkError) as caught:
+            attempt(signed, "demande #77")
+        self.assertIn("decision #77 already opened lot #%d" % int(item["id"]),
+                      str(caught.exception))
+
+    def test_owner_option_marker_is_exact(self):
+        ok = open_lots_cap.owner_option_requests
+        self.assertTrue(ok("a) open-lot:ameesh Titre X", project="ameesh",
+                           title="titre  x"))
+        self.assertFalse(ok("open-lot:ameesh-dev Titre X", project="ameesh",
+                            title="Titre X"))
+        self.assertFalse(ok("reopen-lot:ameesh Titre X", project="ameesh",
+                            title="Titre X"))
+        self.assertFalse(ok("open-lot:ameesh", project="ameesh", title=""))
 
     # -- les véhicules -------------------------------------------------------
     def test_vehicles_are_excluded_from_the_count_and_never_refused(self):
