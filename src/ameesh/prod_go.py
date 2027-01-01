@@ -129,7 +129,34 @@ def require_for_go_lot(item, rule):
                           % (rule["version"], version))
 
 
-def require_unlocked(view, *, now=None):
+def _newer_for_operation(db, view, rule, operation, *, exclude_id=None):
+    """Find a later proven answer for the same production operation and target."""
+    from . import decisions
+    target = rule["version"] if operation == "release" else rule["sha"]
+    try:
+        order = (float((view.get("answer") or {}).get("ts")), int(view["id"]))
+    except (TypeError, ValueError, KeyError):
+        raise ProdGoError("production answer has no reliable ordering")
+    for row in storage.of(db).decisions.answered_prod_go(rule["project"]):
+        other = decisions.view_of(row)
+        if other["id"] in (view["id"], exclude_id) or other.get("state") != "answered":
+            continue
+        try:
+            other_rule = parse(other.get("question"), other.get("options") or ())
+            other_order = (float((other.get("answer") or {}).get("ts")), int(other["id"]))
+        except (ProdGoError, TypeError, ValueError, KeyError):
+            continue
+        if (not other_rule or other_rule["project"] != rule["project"]
+                or not other_rule["allowed"].get(operation)
+                or (other_rule["version"] if operation == "release" else other_rule["sha"]) != target
+                or other_order <= order):
+            continue
+        if decisions.verify_proof(db, other)[0]:
+            return other["id"]
+    return None
+
+
+def require_unlocked(view, *, now=None, db=None, exclude_id=None):
     """Called under the supersession row locks too; no replacement in-window."""
     rule = (parse(view.get("question"), view.get("options") or ())
             or parse_op(view.get("question")))
@@ -138,13 +165,17 @@ def require_unlocked(view, *, now=None):
     if rule and "allowed" in rule:
         from .review_provenance import option_of_signed_answer
         selected = answer.get("option") or option_of_signed_answer(view)
-        if not any(selected in keys for keys in rule["allowed"].values()):
+        operations = [op for op, keys in rule["allowed"].items() if selected in keys]
+        if db is not None:
+            operations = [op for op in operations if not _newer_for_operation(
+                db, view, rule, op, exclude_id=exclude_id)]
+        if not operations:
             return
     if rule and view.get("state") == "answered" and now < rule["until"]:
         raise ProdGoError("prod-go/1 decision #%s cannot be withdrawn or replaced before until; cancel the production run and hold prod-deploy" % view.get("id"))
 
 
-def export_proof(cfg, db, decision_id, *, now=None):
+def export_proof(cfg, db, decision_id, *, now=None, operation=None):
     from . import authority, decisions
     now = time.time() if now is None else now
     view = decisions.get(db, int(decision_id), now)
@@ -157,6 +188,14 @@ def export_proof(cfg, db, decision_id, *, now=None):
     rule = parse(view.get("question"), view.get("options") or ())
     if not rule or rule["project"] != view.get("project") or now >= rule["until"]:
         raise ProdGoError("missing, mismatched or expired prod-go/1")
+    from .review_provenance import option_of_signed_answer
+    selected = (view.get("answer") or {}).get("option") or option_of_signed_answer(view)
+    for candidate, keys in rule["allowed"].items():
+        if selected in keys and (operation is None or candidate == operation):
+            newer = _newer_for_operation(db, view, rule, candidate)
+            if newer:
+                raise ProdGoError("production %s decision #%s replaced by later decision #%s"
+                                  % (candidate, view["id"], newer))
     proof = view["answer"]["proof"]
     rows = storage.of(db).approvals.recent(action=decisions.APPROVAL_ACTION,
         artifact_hash=proof["digest"], limit=20)
@@ -183,7 +222,7 @@ def export_proof(cfg, db, decision_id, *, now=None):
 
 
 def authorize(cfg, db, decision_id, *, project, sha, operation, now=None):
-    proof = export_proof(cfg, db, decision_id, now=now)
+    proof = export_proof(cfg, db, decision_id, now=now, operation=operation)
     view = proof["decision"]
     rule = parse(view["question"], view["options"])
     if rule["project"] != project or rule["sha"] != sha:

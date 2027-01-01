@@ -3862,7 +3862,7 @@ def withdraw(cfg: Config, db, decision_id: int, *, requester: str, why: str | No
         raise DecisionError("decision #%s not found" % decision_id)
     from . import prod_go
     try:
-        prod_go.require_unlocked(view, now=now)
+        prod_go.require_unlocked(view, now=now, db=db)
     except prod_go.ProdGoError as exc:
         raise DecisionError(str(exc)) from exc
     if view["state"] != "pending":

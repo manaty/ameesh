@@ -5851,6 +5851,10 @@ class Decisions(Domain):
     def answered_with_marker(self, project: str, marker: str) -> list[dict]:
         raise NotImplementedError
 
+    def answered_prod_go(self, project: str) -> list[dict]:
+        """All answered production decisions for the project, without a limit."""
+        raise NotImplementedError
+
     # #11290 : balayage serveur des réponses signées récentes (prouvé par
     # `verify_proof`) ; rouvre en attente une preuve invalide d'un client
     # antérieur à #10946. Opérations serveur seules, hors contrat médié.

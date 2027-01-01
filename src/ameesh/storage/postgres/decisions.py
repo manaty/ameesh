@@ -225,6 +225,14 @@ class Decisions(interface.Decisions):
             " ORDER BY id DESC LIMIT 200" % (_COLUMNS, _IS_DECISION),
             (project, "%" + pattern + "%"))
 
+    def answered_prod_go(self, project):
+        return self.db.query(
+            "SELECT %s FROM agent_mailbox WHERE delivered_at IS NOT NULL AND %s"
+            " AND payload -> 'decision' ->> 'project' = %%s"
+            " AND payload -> 'decision' ->> 'state' = 'answered'"
+            " AND payload -> 'decision' ->> 'question' LIKE '%%prod-go/1%%'"
+            % (_COLUMNS, _IS_DECISION), (project,))
+
     def supersession(self, decision_id):
         # #4995: append-only evidence, read by the authority gate; the
         # mutable payload marker is only a cache.
@@ -297,7 +305,7 @@ class Decisions(interface.Decisions):
             decisions.require_current(tx, old_view)
             from ... import prod_go
             try:
-                prod_go.require_unlocked(old_view)
+                prod_go.require_unlocked(old_view, db=tx, exclude_id=int(decision_id))
             except prod_go.ProdGoError as exc:
                 raise decisions.DecisionError(str(exc)) from exc
             answer = view["answer"]

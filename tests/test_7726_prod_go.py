@@ -24,6 +24,37 @@ def question(now, *, hours=1):
 
 
 class ContractTest(unittest.TestCase):
+    def test_latest_answer_controls_each_target_and_replacement_lock(self):
+        now = 1_800_000_000
+        old = {'id': 1, 'project': 'acme', 'question': question(now),
+               'options': OPTIONS, 'state': 'answered',
+               'answer': {'option': None, 'text': 'a — approved', 'ts': 1}}
+        later = {**old, 'id': 2, 'answer': {'option': 'b', 'text': 'b', 'ts': 2}}
+        store = mock.Mock()
+        store.decisions.answered_prod_go.return_value = [later]
+        with mock.patch.object(prod_go.storage, 'of', return_value=store), \
+             mock.patch.object(decisions, 'view_of', side_effect=lambda row: row), \
+             mock.patch.object(decisions, 'verify_proof', return_value=(True, 'ok')):
+            rule = prod_go.parse(old['question'], old['options'])
+            self.assertEqual(prod_go._newer_for_operation(object(), old, rule, 'deploy'), 2)
+            prod_go.require_unlocked(old, now=now, db=object())
+            with self.assertRaises(prod_go.ProdGoError):
+                prod_go.require_unlocked(old, now=now, db=object(), exclude_id=2)
+            later['answer'] = {'option': 'a', 'text': 'a', 'ts': 2}
+            self.assertEqual(prod_go._newer_for_operation(object(), old, rule, 'deploy'), 2)
+            prod_go.require_unlocked(old, now=now, db=object())
+            with self.assertRaises(prod_go.ProdGoError):
+                prod_go.require_unlocked(later, now=now, db=object())
+            later['question'] = question(now).replace('migrations=a,c', 'migrations=-').replace('merge=a', 'merge=-')
+            self.assertEqual(prod_go._newer_for_operation(object(), old, rule, 'deploy'), 2)
+            self.assertIsNone(prod_go._newer_for_operation(object(), old, rule, 'migrate'))
+            self.assertIsNone(prod_go._newer_for_operation(object(), old, rule, 'release'))
+            later['question'] = question(now).replace(SHA, 'b' * 40).replace('release-11x', 'release-11y')
+            self.assertIsNone(prod_go._newer_for_operation(object(), old, rule, 'deploy'))
+            self.assertIsNone(prod_go._newer_for_operation(object(), old, rule, 'release'))
+            with self.assertRaises(prod_go.ProdGoError):
+                prod_go.require_unlocked(old, now=now, db=object())
+
     def test_prod_op_requires_exact_line_and_matching_lot(self):
         now = 1_800_000_000
         until = datetime.fromtimestamp(now + 3600, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
