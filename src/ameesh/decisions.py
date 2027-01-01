@@ -3317,13 +3317,13 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
         mark = check_delegation(view, signer, text, key_path, cfg=cfg, db=db,
                                 item=item, option=option)
         # #11711 (A1 de #11706) : le mandat signé de l'humain de l'avatar
-        # délégué, relu à CETTE signature sur la base partagée (suspendu,
-        # échu, famille retirée ou état illisible : refus)
+        # délégué (suspendu, échu, famille retirée ou état illisible : refus).
+        # Contrôle précoce ; la relecture qui fait foi est sous le verrou du
+        # mandat, dans la transaction qui signe (plus bas).
         from . import mandates
-        refusal = mandates.delegation_refusal(
-            cfg, db, who.human,
-            mandates.FAMILY_COURANTE if mark is not None else mandates.FAMILY_STAGING,
-            now=now)
+        family = (mandates.FAMILY_COURANTE if mark is not None
+                  else mandates.FAMILY_STAGING)
+        refusal = mandates.delegation_refusal(cfg, db, who.human, family, now=now)
         if refusal:
             raise DecisionError(refusal)
     elif signer is not None:
@@ -3440,6 +3440,18 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
                 if ledger is not None:
                     proof["answer_id"] = str(ledger["answer_id"])
             else:
+                if signer is not None and signer.get("by") == SIGNED_BY_DELEGATED:
+                    # #11711 (relecture, B de concurrence) : relu sous le
+                    # verrou partagé du mandat, dans la transaction qui signe
+                    # et clôture. Le verrou sérialise avec mandates.apply
+                    # (verrou exclusif) : une suspension appliquée avant la
+                    # signature est toujours vue, jamais manquée entre le
+                    # contrôle précoce et ici.
+                    from . import mandates
+                    refusal = mandates.delegation_refusal(
+                        cfg, tx, who.human, family, lock=True)
+                    if refusal:
+                        raise DecisionError(refusal)
                 proof = _sign(tx, view, text, option, human, key_path=key_path,
                               approver=approver, signer=signer,
                               standing=standing_signature) if signed_requested else None

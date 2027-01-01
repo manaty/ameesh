@@ -428,6 +428,10 @@ class Decisions(interface.Decisions):
         self.db.query("SELECT pg_advisory_xact_lock(hashtextextended(%s, 11711))",
                       ("avatar-mandate:" + str(approver),))
 
+    def mandate_lock_shared(self, approver):
+        self.db.query("SELECT pg_advisory_xact_lock_shared(hashtextextended(%s, 11711))",
+                      ("avatar-mandate:" + str(approver),))
+
     def mandate_current(self, approver):
         rows = self.db.query(
             "SELECT %s FROM avatar_mandates WHERE approver = %%s"

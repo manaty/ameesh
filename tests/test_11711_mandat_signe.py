@@ -5,12 +5,14 @@ monotone, relu à chaque signature déléguée."""
 from __future__ import annotations
 
 import os
+import threading
 import time
 import uuid
 from unittest import mock
 
 from ameesh import decision_device as dd, decisions, mandates, receipts
 
+from .support import scaled
 from .test_11667_decision_device_receipt import _Device
 from .test_l124_decisions import ALICE
 from .webauthn_soft import SoftDevice, b64u
@@ -177,6 +179,167 @@ class DelegatedAnswerMandateTest(_Mandate):
                                  channel="cli", signer=signer, key_path="k")
         self.assertIn("suspended", str(ctx.exception))
         self.assertEqual(decisions.get(self.db, view["id"])["state"], "pending")
+
+
+class DelegatedAnswerRaceTest(_Mandate):
+    """#11711 (relecture B de concurrence) : le mandat est relu sous le verrou
+    partagé par approbateur, dans la transaction qui signe et clôture ;
+    `mandates.apply` tient le verrou exclusif. Une suspension en cours est
+    donc attendue puis vue, et une suspension qui arrive pendant la signature
+    attend que celle-ci soit validée."""
+
+    def setUp(self):
+        super().setUp()
+        from ameesh import authority, signing
+        self.private, public, _ = signing.write_keypair(
+            os.path.join(self.tmp, "keys"), "alice")
+        authority.register_human_key(self.db, ALICE, signing.read_public(public),
+                                     role="owner")
+        self.signer = {"by": "delegated", "agent": "bureau", "delegation": "§10",
+                       "decision": 272525}
+        self.who = decisions.Answerer(ALICE, "cli")
+
+    def _signed_question(self):
+        return self.ask(category="courante", needs_signature=True)
+
+    def _delegated_answer(self, db, view):
+        with mock.patch.object(decisions, "delegated_answerer",
+                               return_value=(self.who, self.signer)), \
+                mock.patch.object(decisions, "check_delegation", return_value=None):
+            return decisions.answer(
+                self.cfg, db, view["id"], "a", human=ALICE, channel="cli",
+                signer=self.signer, key_path=self.private)
+
+    def _wait_blocked(self, pid: int, mode: str) -> bool:
+        """État, pas durée : la connexion `pid` attend un verrou `mode`."""
+        deadline = time.time() + scaled(10)
+        while time.time() < deadline:
+            if self.db.query(
+                    "SELECT 1 FROM pg_locks WHERE locktype = 'advisory'"
+                    " AND NOT granted AND pid = %s AND mode = %s", (pid, mode)):
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_suspension_in_flight_is_waited_then_refuses_delegated_answer(self):
+        view = self._signed_question()
+        receipt = self.device.receipt(mandate_request(1, "suspendu"))
+        in_apply, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        real_verify = receipts.verify_receipt
+        suspend_errors, answer_errors, answers = [], [], []
+        pids, started = {}, threading.Event()
+
+        def paused_verify(*args, **kwargs):
+            if kwargs.get("kind") == "mandate":
+                in_apply.set()
+                release.wait(timeout=scaled(10))
+            return real_verify(*args, **kwargs)
+
+        def suspender():
+            db = self.connect()
+            try:
+                mandates.apply(self.cfg, db, receipt, by="test")
+            except Exception as exc:  # noqa: BLE001 - remonté par le test
+                suspend_errors.append(exc)
+            finally:
+                db.close()
+
+        def answerer():
+            db = self.connect()
+            try:
+                pids["answer"] = db.query(
+                    "SELECT pg_backend_pid() AS pid")[0]["pid"]
+                started.set()
+                answers.append(self._delegated_answer(db, view))
+            except Exception as exc:  # noqa: BLE001
+                answer_errors.append(exc)
+            finally:
+                db.close()
+
+        with mock.patch.object(receipts, "verify_receipt", paused_verify):
+            suspension = threading.Thread(target=suspender, daemon=True)
+            suspension.start()
+            self.assertTrue(in_apply.wait(timeout=scaled(10)),
+                            "l'application du mandat n'a pas pris le verrou")
+            answer = threading.Thread(target=answerer, daemon=True)
+            answer.start()
+            self.assertTrue(started.wait(timeout=scaled(10)))
+            self.assertTrue(self._wait_blocked(pids["answer"], "ShareLock"),
+                            "la signature déléguée n'attend pas le verrou du mandat")
+            release.set()
+            suspension.join(timeout=scaled(15))
+            answer.join(timeout=scaled(15))
+        self.assertFalse(suspension.is_alive())
+        self.assertFalse(answer.is_alive())
+        self.assertEqual(suspend_errors, [])
+        self.assertEqual(answers, [])
+        self.assertEqual(len(answer_errors), 1, answer_errors)
+        self.assertIsInstance(answer_errors[0], decisions.DecisionError)
+        self.assertIn("suspended", str(answer_errors[0]))
+        self.assertEqual(decisions.get(self.db, view["id"])["state"], "pending")
+        self.assertEqual(mandates.effective(self.cfg, self.db, ALICE)["state"],
+                         "suspendu")
+
+    def test_suspension_waits_for_delegated_signature_in_progress(self):
+        view = self._signed_question()
+        receipt = self.device.receipt(mandate_request(1, "suspendu"))
+        in_sign, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        real_sign = decisions._sign
+        sign_errors, suspend_errors, answers = [], [], []
+        pids, started = {}, threading.Event()
+
+        def paused_sign(*args, **kwargs):
+            proof = real_sign(*args, **kwargs)
+            in_sign.set()
+            release.wait(timeout=scaled(10))
+            return proof
+
+        def answerer():
+            db = self.connect()
+            try:
+                answers.append(self._delegated_answer(db, view))
+            except Exception as exc:  # noqa: BLE001
+                sign_errors.append(exc)
+            finally:
+                db.close()
+
+        def suspender():
+            db = self.connect()
+            try:
+                pids["suspend"] = db.query(
+                    "SELECT pg_backend_pid() AS pid")[0]["pid"]
+                started.set()
+                mandates.apply(self.cfg, db, receipt, by="test")
+            except Exception as exc:  # noqa: BLE001
+                suspend_errors.append(exc)
+            finally:
+                db.close()
+
+        with mock.patch.object(decisions, "_sign", paused_sign):
+            answer = threading.Thread(target=answerer, daemon=True)
+            answer.start()
+            self.assertTrue(in_sign.wait(timeout=scaled(10)),
+                            "la signature déléguée n'a pas atteint _sign")
+            suspension = threading.Thread(target=suspender, daemon=True)
+            suspension.start()
+            self.assertTrue(started.wait(timeout=scaled(10)))
+            self.assertTrue(self._wait_blocked(pids["suspend"], "ExclusiveLock"),
+                            "l'application du mandat ne cède pas au verrou partagé")
+            self.assertEqual(self.db.query(
+                "SELECT count(*)::int AS n FROM avatar_mandates")[0]["n"], 0)
+            release.set()
+            answer.join(timeout=scaled(15))
+            suspension.join(timeout=scaled(15))
+        self.assertFalse(answer.is_alive())
+        self.assertFalse(suspension.is_alive())
+        self.assertEqual(sign_errors, [])
+        self.assertEqual(suspend_errors, [])
+        self.assertEqual(len(answers), 1)
+        self.assertEqual(decisions.get(self.db, view["id"])["state"], "answered")
+        self.assertEqual(mandates.effective(self.cfg, self.db, ALICE)["state"],
+                         "suspendu")
 
 
 class RelayTest(_Mandate):

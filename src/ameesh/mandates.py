@@ -150,15 +150,22 @@ def effective(cfg, db, approver: str) -> dict:
 
 
 def delegation_refusal(cfg, db, approver: str | None, family: str,
-                       now: float | None = None) -> str | None:
+                       now: float | None = None, *, lock: bool = False) -> str | None:
     """None si le mandat de `approver` couvre une signature déléguée de
-    `family` à l'instant ; sinon la raison claire du refus."""
+    `family` à l'instant ; sinon la raison claire du refus. `lock` (dans la
+    transaction qui signe) : relu sous le verrou partagé du mandat, qui
+    sérialise avec `apply` (verrou exclusif) — une suspension en cours
+    d'application est attendue puis vue, jamais manquée."""
     if not approver:
         return "delegation refused: no approver for the delegated signer"
     try:
+        if lock:
+            storage.of(db).decisions.mandate_lock_shared(approver)
         state = effective(cfg, db, approver)
     except MandateError as exc:
         return "delegation refused: %s" % exc
+    except Exception as exc:  # verrou ou lecture impossibles : même refus
+        return "delegation refused: mandate state unreadable: %s" % type(exc).__name__
     moment = time.time() if now is None else float(now)
     if state["state"] != ACTIF:
         return "delegation refused: mandate of %s suspended (seq %d)" % (

@@ -6047,6 +6047,12 @@ class Decisions(Domain):
         de `approver` (verrou consultatif transactionnel)."""
         raise NotImplementedError
 
+    def mandate_lock_shared(self, approver: str) -> None:
+        """Le même verrou, partagé : une signature déléguée relit le mandat
+        sous lui, si bien qu'une application en cours est attendue puis vue
+        (et qu'une application attend les signatures en cours)."""
+        raise NotImplementedError
+
     def mandate_current(self, approver: str) -> dict | None:
         raise NotImplementedError
 
