@@ -418,6 +418,49 @@ def request_digest(view: dict) -> str:
         {key: view.get(key) for key in REQUEST_DIGEST_FIELDS}, doubles=True)).hexdigest()
 
 
+def _require_recorded_gate_declaration(db, item, question, options):
+    """Honor the latest still-open, recorded review-gate refusal."""
+    from . import review_exception, review_provenance_exit
+    for event in work.events(db, item["id"], limit=None):
+        note = str(event.get("note") or "")
+        if (note.startswith("qa → validated") or "review gate open (validated quorum kept)" in note
+                or note.startswith("validated → qa — frozen")):
+            return
+        prefix = "validation pending (#6257): "
+        if not note.startswith(prefix):
+            continue
+        try:
+            detail = json.loads(note[len(prefix):])
+        except (ValueError, TypeError):
+            return
+        if detail.get("gate") != "refused":
+            return
+        reason = str(detail.get("why") or "")
+        match = re.search(r"`((?:provenance-exit/1|review-exception/1) lot=(\d+) sha=([0-9a-f]{40}) [^`\n]+)`", reason)
+        if not match or int(match.group(2)) != int(item["id"]):
+            return
+        suggested, _, sha = match.groups()
+        try:
+            if suggested.startswith("provenance-exit/1"):
+                rule = review_provenance_exit.validate_request(question, options, item["id"])
+            else:
+                rule = review_exception.parse(question, options)
+        except (review_provenance_exit.ExitError, review_exception.ExceptionError):
+            rule = None
+        expected_fields = dict(part.split("=", 1) for part in suggested.split()[1:]
+                               if "=" in part)
+        line = next((line.strip() for line in str(question).splitlines()
+                     if line.strip().startswith(suggested.split()[0] + " ")), "")
+        actual_fields = dict(part.split("=", 1) for part in line.split()[1:]
+                             if "=" in part)
+        differs = any(value != actual_fields.get(key) for key, value in expected_fields.items()
+                      if not (value.startswith("<") and value.endswith(">")))
+        if not rule or rule["lot"] != int(item["id"]) or rule["sha"] != sha or differs:
+            raise DecisionError("the recorded review gate requires a signed decision carrying: %s"
+                                % suggested)
+        return
+
+
 def view_of(row: dict, now: float | None = None) -> dict:
     """La demande d'une ligne de `agent_mailbox` (schéma `ameesh-decision/1`)."""
     now = time.time() if now is None else float(now)
@@ -1168,6 +1211,8 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
                                     "reference, or --new-lot \"title\"" % lot)
         owner, source = resolve_owner(cfg, db, requester_row, item)
         project = _project(db, item, requester_row)
+        if needs_signature:
+            _require_recorded_gate_declaration(db, item, question, opts)
         # #11409 : une demande qui cite une migration porte ses sommes au SHA
         # gelé dans le champ signé, remplies ici, ou elle ne part pas.
         from . import migration_signature

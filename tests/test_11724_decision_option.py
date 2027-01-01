@@ -23,6 +23,26 @@ class DecisionOptionTest(unittest.TestCase):
         reordered['options'] = list(reversed(reordered['options']))
         self.assertNotEqual(decisions.request_digest(reordered), vectors[1]['request_digest'])
 
+    def test_recorded_unresolved_gate_requires_its_declaration(self):
+        sha = 'a' * 40
+        template = 'provenance-exit/1 lot=42 sha=%s freeze=next grant=<options>' % sha
+        event = {'note': 'validation pending (#6257): ' + json.dumps({
+            'gate': 'refused', 'why': 'signed owner decision carrying `%s`' % template})}
+        options = [{'key': 'a'}]
+        with mock.patch.object(decisions.work, 'events', return_value=[event]):
+            with self.assertRaisesRegex(decisions.DecisionError, sha):
+                decisions._require_recorded_gate_declaration(object(), {'id': 42}, 'Question ?', options)
+            decisions._require_recorded_gate_declaration(
+                object(), {'id': 42}, template.replace('<options>', 'a'), options)
+            with self.assertRaises(decisions.DecisionError):
+                decisions._require_recorded_gate_declaration(
+                    object(), {'id': 42}, template.replace('<options>', 'a').replace(sha, 'b' * 40), options)
+        with mock.patch.object(decisions.work, 'events', return_value=[]):
+            decisions._require_recorded_gate_declaration(object(), {'id': 42}, 'Question ?', options)
+        with mock.patch.object(decisions.work, 'events', return_value=[
+                {'note': 'qa → validated — review quorum (#4423)'}, event]):
+            decisions._require_recorded_gate_declaration(object(), {'id': 42}, 'Question ?', options)
+
     def test_option_shaped_free_answer_refused_before_signing(self):
         with mock.patch.object(decisions, 'get', return_value=self.view), \
              mock.patch.object(decisions, '_sign') as sign:
