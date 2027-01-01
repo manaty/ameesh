@@ -17,14 +17,19 @@ Trois chiffres, une fois par semaine ISO (UTC), sur la semaine écoulée
   30 min (canon §4 : burst sans travail 30 min). Le placement lu est celui du
   registre à l'envoi.
 
-Le relevé part du tick de l'auditeur (`ameesh auditor tick`), code et non
+Le relevé part de `ameesh auditor hebdo`, que la minuterie du lundi de
+l'auditeur (`ameesh-auditeur-hebdo`, sous son bail élu) lance ; code et non
 jugement (canon §7) : il n'ouvre aucun travail et ne réveille personne
 (courrier `info`). La clé d'idempotence porte la semaine : un seul courrier
-par semaine, même si le tick passe chaque heure ou sur deux hôtes.
+par semaine, même après un rattrapage (`Persistent=true`) ou une relève.
 """
 from __future__ import annotations
 
+import argparse
 import datetime as dt
+import json
+import os
+import sys
 
 from . import mail, storage
 from . import work_lifecycle as lifecycle
@@ -226,3 +231,73 @@ def send(db, *, auditor: str, now: float, recipient: str | None = None,
         raise
     return {"week": week, "recipient": recipient, "mail_id": message,
             "figures": fig}
+
+
+def _auditor(db, explicit: str) -> tuple[str, str]:
+    """`(nom, erreur)` : le nom explicite, sinon l'unique fiche auditeur."""
+    if explicit:
+        return explicit, ""
+    from . import alert_briefs, registry
+    holders = alert_briefs.auditors(registry.overview(db))
+    if len(holders) > 1:
+        return "", ("several agents declare the auditor role: %s; pass --agent"
+                    % ", ".join(holders))
+    return (holders[0] if holders else ""), ""
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="ameesh auditor hebdo",
+        description="the auditor's three weekly figures to the owner, once per "
+                    "ISO week (#11707, canon §4)")
+    parser.add_argument("--agent", default="",
+                        help="auditor name (default: AMEESH_ROLE, else the unique "
+                             "agent whose card declares the auditor role)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="compute and print, without mail")
+    parser.add_argument("--json", action="store_true", help="machine-readable report")
+    return parser
+
+
+def main(argv: list | None = None) -> int:
+    args = build_parser().parse_args(sys.argv[1:] if argv is None else argv)
+    from . import config as config_mod
+    from . import db as db_mod
+    try:
+        db = db_mod.connect(config_mod.load())
+    except Exception as exc:  # noqa: BLE001 - no configuration, no pass
+        print("ameesh auditor hebdo: %s" % exc, file=sys.stderr)
+        return 1
+    try:
+        db_mod.require_schema(db, defer=True)
+        agent, error = _auditor(
+            db, (args.agent or os.environ.get("AMEESH_ROLE") or "").strip())
+        if error:
+            print("ameesh auditor hebdo: %s" % error, file=sys.stderr)
+            return 2
+        if not agent:
+            print("ameesh auditor hebdo: no auditor role on this mesh, nothing to do")
+            return 0
+        now = float(db.query(
+            "select extract(epoch from clock_timestamp())::float8 as ts")[0]["ts"])
+        result = send(db, auditor=agent, now=now, dry_run=args.dry_run)
+        report = {"schema": SCHEMA, "auditor": agent,
+                  "sent": bool(result and result.get("mail_id")),
+                  "weekly": result}
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, sort_keys=True, default=str))
+        elif result is None:
+            print("auditor weekly figures: already sent this week, or no recipient")
+        else:
+            print("auditor weekly figures %s for %s to %s" % (
+                "would be sent" if args.dry_run else "sent",
+                result.get("week"), result.get("recipient")))
+        return 0
+    except Exception as exc:  # noqa: BLE001 - the timer must notice a failure
+        print("ameesh auditor hebdo: %s" % exc, file=sys.stderr)
+        return 1
+    finally:
+        try:
+            db.close()
+        except Exception:  # noqa: BLE001 - a close failure never hides the result
+            pass

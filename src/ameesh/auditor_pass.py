@@ -25,6 +25,10 @@ maximum milestone (`frozen`, `verdict`, `fire`, `unfire`, `merged`), the CI
 readings and the newest staging event: all append-only or monotonic, and all
 cheap reads on an hourly tick.
 
+#11707 (canon §4): no timer runs this tick any more (steering on events
+only); the command stays for a hand-run reading. The weekly figures are
+``ameesh auditor hebdo``.
+
 The tick is code, never judgement (canon §7): it takes no decision the auditor
 would have taken, it only decides whether there is anything for the auditor to
 read.  The class is the role-timers one (sensitive); it is reviewed and then
@@ -425,17 +429,6 @@ def main(argv: list | None = None) -> int:
             # #11707 (canon §4) : le repli de l'auditeur (#8388), qui ouvrait
             # des lots quand la file était vide, est retiré.
 
-        # #11707 (canon §4) : trois chiffres par semaine à l'owner, un seul
-        # courrier par semaine ISO (clé d'idempotence), sans ouvrir de travail.
-        weekly = None
-        try:
-            from . import auditor_weekly
-            weekly = auditor_weekly.send(db, auditor=agent, now=now,
-                                         dry_run=args.dry_run)
-        except Exception as exc:  # noqa: BLE001 - le tick suivant réessaie
-            print("ameesh auditor tick: weekly figures not sent: %s" % exc,
-                  file=sys.stderr)
-
         payload = {
             "schema": SCHEMA,
             "agent": agent,
@@ -445,9 +438,6 @@ def main(argv: list | None = None) -> int:
             "mail": arrivals,
             "state": state,
         }
-        if weekly:
-            payload["weekly"] = {name: weekly.get(name)
-                                 for name in ("week", "recipient", "mail_id")}
         if args.dry_run:
             _print(payload, args.json, dry_run=True)
             return 0

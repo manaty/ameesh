@@ -6,7 +6,9 @@ Témoins :
   lot de découpage, ni tâche de sous-usage, ni repli de l'auditeur ;
 * un plan de projet absent (ou un canon illisible) donne l'alerte
   `roadmap_plan_missing` à l'owner, et aucun lot ;
-* le relevé hebdomadaire de l'auditeur part une seule fois par semaine.
+* le relevé hebdomadaire de l'auditeur part une seule fois par semaine ;
+* aucun passage horaire de l'auditeur : le relevé part de sa propre commande
+  (`ameesh auditor hebdo`), jamais du tick (pilotage sur événement seulement).
 """
 from __future__ import annotations
 
@@ -167,6 +169,24 @@ class WeeklySendTest(PgTestCase):
         out = weekly.send(self.db, auditor="auditeur", now=time.time(), dry_run=True)
         self.assertTrue(out["dry_run"])
         self.assertEqual(self.sent(), [])
+
+
+class EventDrivenAuditorTest(unittest.TestCase):
+    def test_the_tick_no_longer_sends_the_weekly_figures(self):
+        import inspect
+        from ameesh import auditor_pass
+        self.assertNotIn("auditor_weekly", inspect.getsource(auditor_pass.main))
+
+    def test_the_weekly_command_sends_through_send(self):
+        db = mock.Mock()
+        db.query.return_value = [{"ts": 1.0}]
+        with mock.patch("ameesh.config.load"), \
+                mock.patch("ameesh.db.connect", return_value=db), \
+                mock.patch("ameesh.db.require_schema"), \
+                mock.patch.object(weekly, "send", return_value={
+                    "week": "2027-W01", "recipient": "bureau", "mail_id": 7}) as send:
+            self.assertEqual(weekly.main(["--agent", "auditeur"]), 0)
+        send.assert_called_once_with(db, auditor="auditeur", now=1.0, dry_run=False)
 
 
 if __name__ == "__main__":

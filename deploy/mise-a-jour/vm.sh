@@ -2545,11 +2545,15 @@ print(getattr(r, "AUDITOR_PASS", "") or "-")') || rc=$?
     rc=0
     tick_auditeur=$(python_agents -c 'from ameesh import role_timers as r
 print(getattr(r, "AUDITOR_TICK", "") or "-")') || rc=$?
+    # #11707 : N retire le passage horaire (ameesh-auditeur-court) au profit
+    # du relevé du lundi ; un retour vers N-1 doit reposer l'unité horaire,
+    # et une montée retirer la précédente. La repose par le CLI INSTALLÉ est
+    # donc faite à chaque contrôle (idempotente), plus seulement avant #6643.
     if [ "$rc" != 0 ] || [ -z "$tick_auditeur" ]; then
       echo "minuterie de l'auditeur : passe déterministe du venv installé illisible (rc $rc)" >&2
       echec=1
-    elif [ "$tick_auditeur" = - ]; then
-      etape "minuterie de l'auditeur : repose avec le CLI installé (retour avant #6643)"
+    else
+      etape "minuterie de l'auditeur : repose avec le CLI installé (#6643, #11707)"
       ameesh_agents role timers --role auditeur --install || echec=1
     fi
     ameesh_agents role timers --role auditeur --check || echec=1
@@ -2565,8 +2569,9 @@ timers_agents() {
   etape "minuteries de rôle (EP5) sur $HOTE_AGENTS"
   # #3311 × #3327 : même environnement que le service (DSN, canon, github).
   ameesh_agents role timers --install
-  # #5863 : le passage court de l'auditeur, chaque heure, sous son bail élu ;
-  # remplace la copie manuelle du même nom. Sans rôle auditeur : rien.
+  # #5863 : les minuteries de l'auditeur, sous son bail élu ; #11707 : le
+  # relevé du lundi remplace le passage horaire, retiré à la pose. Sans rôle
+  # auditeur : rien.
   ameesh_agents role timers --role auditeur --install
 }
 

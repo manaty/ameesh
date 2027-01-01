@@ -1270,7 +1270,8 @@ timers() {
   # remplacent les passes GitHub du service complet, limité aux alertes.
   etape "minuteries de rôle (EP5)"
   "$AMEESH" role timers --install
-  # #5863 : le passage court de l'auditeur, s'il est candidat du rôle.
+  # #5863, #11707 : les minuteries de l'auditeur (relevé du lundi ; le passage
+  # horaire est retiré à la pose), s'il est candidat du rôle.
   "$AMEESH" role timers --role auditeur --install
   # #10470 : la minuterie de présence est posée à la main sur le poste
   # (#2022), donc sa copie ne suivait aucune mise à jour : elle tournait

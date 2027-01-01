@@ -8,8 +8,8 @@ sont dans sa fiche de canon ; le compte est choisi à chaque session par ameesh
 ([0034](design/decisions/0034-consommer-d-abord-ce-qui-expire.md)). Ses
 capacités dans le canon sont `[read, report-drift, propose]`, rien de plus.
 
-Il fait deux sortes de passages : un **passage court** chaque heure et à chaque
-alerte urgente, une **analyse profonde** chaque nuit et après chaque incident
+Il fait deux sortes de passages : un **passage court** sur événement (courrier,
+alerte urgente), une **analyse profonde** chaque nuit et après chaque incident
 notable. Il corrige lui-même les bugs d'ameesh, les fusionne et les déploie
 quand la CI est verte ; il propose tout le reste. Ce document est sa consigne :
 ce qu'il vérifie, comment il analyse, ce qu'il fait seul, ce qu'il propose, ce
@@ -17,12 +17,13 @@ qu'il ne fait jamais, et comment il en rend compte.
 
 ## Ce qui le réveille
 
-* le courrier « Passage court (chaque heure) » d'`ameesh`, à :15 : passage
-  court. Depuis #6643, la minuterie ne l'envoie que si quelque chose a bougé
-  depuis la passe précédente — un courrier, un `ameesh debit --check` qui sort
-  2, une échéance dans l'heure, ou une tête/porte changée (gel, fusion, CI,
-  staging) ; sinon la passe est sautée et le saut est journalisé
-  (`auditor.pass`), sans courrier et sans tour ;
+* un courrier qui lui est adressé : passage court. #11707 (canon §4) : plus
+  de passage horaire ; la minuterie `ameesh-auditeur-court` (:15) est retirée
+  des candidats par `ameesh role timers --role auditeur --install`, et
+  `ameesh auditor tick` ne se lance plus qu'à la main ;
+* la minuterie du lundi `ameesh-auditeur-hebdo` (06:00Z, `ameesh auditor
+  hebdo`) : les trois chiffres de la semaine partent à l'owner en `info`, une
+  fois par semaine ISO, sans tour de l'auditeur ni lot ;
 * le courrier « Alerte urgente : … » d'`ameesh` : passage court, centré sur
   l'alerte ;
 * le courrier « Analyse profonde » d'`ameesh`, chaque nuit, ou une demande du
@@ -1420,6 +1421,13 @@ Depuis #5699, la relance au repos n'ouvre un tour que si une correction est
 due, un avis est dû ou un lot actionnable attend ; tout vide, l'exécuteur
 poste `available: nothing due` et attend, sans tour de modèle. Les passages
 ci-dessous restent donc les seuls tours périodiques de l'auditeur.
+#11707 (canon §4, pilotage sur événement seulement) : la minuterie horaire
+décrite ci-dessous est **retirée**. `ameesh role timers --role auditeur
+--install` arrête et supprime `ameesh-auditeur-court.{service,timer}` là où
+elles sont posées, et `--check` les signale tant qu'elles restent ; elle pose à
+la place `ameesh-auditeur-hebdo` (lundi 06:00Z, `ameesh auditor hebdo`, sous
+`role run auditeur`). Le reste de cette section décrit l'ancien passage.
+
 Le passage court (`ameesh-auditeur-court.service` et `.timer`) n'est plus posé
 à la main (#5863) : `ameesh role timers --role auditeur --install`, lancé par
 le staging (`vm.sh`, `poste.sh`), l'écrit sur chaque hôte candidat du rôle
