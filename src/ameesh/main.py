@@ -193,6 +193,10 @@
   ameesh migrate [--dry-run [--json] | --additive-only]
         apply schema migrations; `--dry-run --json` is the stable
         `ameesh-migrate-dry-run/1` report (pending, modified, unknown);
+  ameesh plan-elements link <lot> <project>/<key> | unlink <lot>
+        | show --project P [--days 7] [--json]
+        #11734: typed lot → plan/<project>/ element link (checked against the
+        applied canon) and the elements in production (canon §4, §5);
   ameesh model-report [--json] [--project P] [--days N] [--at T] [--start T] [--end T]
         rapport d'évaluation des modèles en lecture seule (étude #6650, unité
         M1) : fenêtre UTC, cohortes d'intégration et de staging séparées,
@@ -627,6 +631,11 @@ def _dispatch(argv: list[str] | None) -> int:
         # ouvert, aucune réparation.
         from . import repair_sweep
         return repair_sweep.main(rest)
+    if command in ("plan-elements", "plan_elements"):
+        # #11734 (A5 de #11705) : lien lot → élément de plan/<projet>/ et
+        # éléments passés en prod (canon §4, chiffre 1 du relevé du lundi).
+        from . import plan_elements
+        return plan_elements.main(rest)
     if command in ("model-report", "model_report"):
         # #6660 (étude #6650, M1) : rapport d'évaluation des modèles en lecture
         # seule ; fenêtre UTC fixe, cohortes séparées, inconnues déclarées ;
