@@ -77,6 +77,35 @@ class WeeklyLineTest(unittest.TestCase):
         self.assertIn("no readable canon", line)
 
 
+class ReviewTest(unittest.TestCase):
+    """mesh-design (01/01) : un « # » réordonné est « à revoir », jamais compté."""
+    elements = pe.index_elements(INDEX)
+    keyed = pe.index_elements(WITH_KEYS)
+
+    def row(self, key, commit="a" * 40):
+        return {"work_item_id": 7, "element": key, "canon_commit": commit}
+
+    def test_same_title_holds(self):
+        self.assertIsNone(pe.to_review(self.row("2"), self.elements, "c" * 40,
+                                       lambda c: {"2": "Deuxième"}))
+
+    def test_reordered_row_is_to_review(self):
+        out = pe.to_review(self.row("2"), self.elements, "c" * 40,
+                           lambda c: {"2": "Premier"})
+        self.assertEqual(out, {"lot": 7, "element": "2", "was": "Premier",
+                               "now": "Deuxième"})
+
+    def test_unreadable_commit_is_to_review(self):
+        out = pe.to_review(self.row("2"), self.elements, "c" * 40, lambda c: None)
+        self.assertEqual((out["lot"], out["was"]), (7, None))
+
+    def test_same_commit_and_stable_key_are_not_checked(self):
+        boom = mock.Mock(side_effect=AssertionError("not read"))
+        self.assertIsNone(pe.to_review(self.row("2", "c" * 40), self.elements,
+                                       "c" * 40, boom))
+        self.assertIsNone(pe.to_review(self.row("mesh-pc"), self.keyed, "c" * 40, boom))
+
+
 class AssessTest(unittest.TestCase):
     def test_one_lot_of_two_delivered_is_not_in_prod(self):
         out = pe.assess([1, 2], {}, {1: ACTIVE, 2: OPEN}, {1: 100.0})
@@ -186,6 +215,21 @@ class DatabaseTest(PgTestCase):
             fig = pe.figure(self.db, "demo", since=0, until=time.time() + 1, plan=shrunk)
         self.assertEqual(fig["stale_links"], ["3"])
         self.assertEqual(fig["in_prod"], [])
+        self.assertIn("lien à revoir : → 3 (absent du plan)", pe.line_of(fig))
+
+    def test_reordered_number_link_is_not_counted(self):
+        lot = self.lot()
+        pe.link(self.db, lot, "demo/1", actor="pilote", plan=PLAN)
+        # l'owner a réordonné : la ligne 1 porte désormais « Deuxième »
+        moved = {"commit": "d" * 40, "elements": pe.index_elements(
+            INDEX.replace("| 1 | Premier", "| 1 | Autre"))}
+        with mock.patch.object(activation, "compute", return_value={lot: ACTIVE}):
+            fig = pe.figure(self.db, "demo", since=0, until=time.time() + 1, plan=moved,
+                            titles_at=lambda c: {"1": "Premier"})
+        self.assertEqual(fig["in_prod"], [])
+        self.assertEqual(fig["review_links"],
+                         [{"lot": lot, "element": "1", "was": "Premier", "now": "Autre"}])
+        self.assertIn("lien à revoir : #%d → 1" % lot, pe.line_of(fig))
 
 
 if __name__ == "__main__":

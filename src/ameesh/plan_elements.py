@@ -214,14 +214,61 @@ def unlink(db, item_id: int, *, actor: str) -> bool:
     return True
 
 
+def link_rows(db, project: str) -> list:
+    """Les liens du projet : `work_item_id`, `element`, `canon_commit`."""
+    return list(db.query(
+        "SELECT work_item_id, element, canon_commit FROM work_plan_elements"
+        " WHERE project = %s ORDER BY element, work_item_id", (project,)) or ())
+
+
 def links(db, project: str) -> dict:
     """`{clé: [lot id, …]}` des liens du projet."""
-    rows = db.query("SELECT work_item_id, element FROM work_plan_elements"
-                    " WHERE project = %s ORDER BY element, work_item_id", (project,))
     out: dict = {}
-    for row in rows or ():
+    for row in link_rows(db, project):
         out.setdefault(str(row["element"]), []).append(int(row["work_item_id"]))
     return out
+
+
+def _titles_reader(cfg, project: str):
+    """`commit → {clé: titre}` du tableau de `plan/<projet>/index.md` à ce
+    commit du canon, None s'il est illisible (mis en cache par commit)."""
+    from . import canon as canon_mod
+    cache: dict = {}
+
+    def read(commit: str):
+        if commit not in cache:
+            try:
+                _, source = _canon_source(cfg)
+                raw = canon_mod.git_read(source.repo, commit, (source.prefix or "")
+                                         + PLAN_DIR % project + INDEX)
+            except PlanElementError:
+                raw = None
+            cache[commit] = (None if raw is None else
+                             {k: v["title"] for k, v in
+                              index_elements(raw.decode("utf-8", "replace")).items()})
+        return cache[commit]
+    return read
+
+
+def to_review(row: dict, elements: dict, current_commit, titles_at) -> dict | None:
+    """#11734 (mesh-design, 01/01) : un lien posé sur un simple « # » (aucune
+    colonne « Clé ») suit la ligne, pas l'élément : si l'owner a réordonné le
+    tableau depuis la pose, il désigne un autre élément. Rend `{lot, element,
+    was, now}` quand le titre de la ligne au commit de pose diffère du titre
+    courant, ou que ce commit est illisible (rien n'est compté sans preuve) ;
+    None si le lien tient."""
+    key = str(row["element"])
+    element = elements.get(key) or {}
+    commit = row.get("canon_commit")
+    if (element.get("source") != "index" or element.get("number") != key
+            or not commit or commit == current_commit):
+        return None
+    old = titles_at(commit)
+    was = (old or {}).get(key)
+    if old is not None and was == element.get("title"):
+        return None
+    return {"lot": int(row["work_item_id"]), "element": key,
+            "was": was if old is not None else None, "now": element.get("title")}
 
 
 # -- état des éléments ----------------------------------------------------------
@@ -268,15 +315,24 @@ def assess(element_lots, items: dict, steps: dict, entered: dict) -> dict:
 
 
 def figure(db, project: str, *, since: float, until: float, cfg=None,
-           plan: dict | None = None) -> dict:
+           plan: dict | None = None, titles_at=None) -> dict:
     """Le chiffre 1 du relevé du lundi pour `project`, sur `[since, until)`.
 
     Les éléments sont ceux du canon appliqué ; un lien vers une clé absente du
     canon (élément retiré, renuméroté) est rendu à part (`stale_links`) et ne
-    compte pas."""
+    compte pas. Un lien sur un « # » dont la ligne a changé depuis la pose est
+    rendu « à revoir » (`review_links`, `to_review`) et ne compte pas non plus."""
     plan = plan if plan is not None else canon_elements(cfg, project)
     elements = plan.get("elements") or {}
-    linked = links(db, project)
+    titles_at = titles_at if titles_at is not None else _titles_reader(cfg, project)
+    linked: dict = {}
+    review = []
+    for row in link_rows(db, project):
+        moved = to_review(row, elements, plan.get("commit"), titles_at)
+        if moved is not None:
+            review.append(moved)
+            continue
+        linked.setdefault(str(row["element"]), []).append(int(row["work_item_id"]))
     wanted = sorted({lot for key, lots in linked.items() if key in elements for lot in lots})
     items = {}
     for lot in wanted:
@@ -306,6 +362,7 @@ def figure(db, project: str, *, since: float, until: float, cfg=None,
         "unlinked": [r["key"] for r in rows if not r["lots"]],
         "unmeasured": [r["key"] for r in rows if not r["in_prod"] and r["unmeasured"]],
         "stale_links": sorted(k for k in linked if k not in elements),
+        "review_links": review,
         "elements": rows,
     }
 
@@ -324,6 +381,10 @@ def line_of(fig: dict) -> str:
         extra.append("sans lot lié : %s" % keys(fig["unlinked"]))
     if fig.get("unmeasured"):
         extra.append("prod non mesurée : %s" % keys(fig["unmeasured"]))
+    revoir = ["#%d → %s" % (r["lot"], r["element"]) for r in fig.get("review_links") or ()]
+    revoir += ["→ %s (absent du plan)" % k for k in fig.get("stale_links") or ()]
+    if revoir:
+        extra.append("lien à revoir : %s" % ", ".join(revoir))
     return text + (" ; " + " ; ".join(extra) if extra else "") + "."
 
 
