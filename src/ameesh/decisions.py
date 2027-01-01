@@ -391,6 +391,16 @@ def _payload(row: dict) -> dict:
     return dict(decision) if isinstance(decision, dict) else {}
 
 
+def _proof_reopen_count(row: dict) -> int:
+    meta = row.get("meta") or {}
+    if not isinstance(meta, dict):
+        return 0
+    count = meta.get("proof_reopen_count")
+    if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+        return count
+    return 1 if "proof_sweep" in meta else 0
+
+
 def view_of(row: dict, now: float | None = None) -> dict:
     """La demande d'une ligne de `agent_mailbox` (schéma `ameesh-decision/1`)."""
     now = time.time() if now is None else float(now)
@@ -408,6 +418,7 @@ def view_of(row: dict, now: float | None = None) -> dict:
     owner = row.get("recipient") or OWNER_ANY
     return {
         "schema": SCHEMA,
+        "proof_reopen_count": _proof_reopen_count(row),
         "id": int(row["id"]),
         "state": state,
         "project": d.get("project"),

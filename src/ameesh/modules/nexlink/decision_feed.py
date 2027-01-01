@@ -26,9 +26,10 @@ cryptographie que les alertes (:mod:`ameesh.modules.nexlink.alerts`).
      "nonce": <base64 12 o>, "wraps": [{"key_id": …, "gen": …, "wrap": …}]}
 
 ``subject_id = UUIDv5(NAMESPACE, "decision:<id>")`` relie les états d'une
-même décision ; ``alert_id = UUIDv5(NAMESPACE, "decision:<id>:<state>")`` est
+même vie de décision ; ``alert_id = UUIDv5(NAMESPACE, "decision:<id>:<state>")`` est
 la clé d'idempotence (``X-Mesh-Idempotency-Key``). ``NAMESPACE =
-UUIDv5(NAMESPACE_URL, "ameesh:decision-feed:v1")``. Le numéro se retrouve par
+UUIDv5(NAMESPACE_URL, "ameesh:decision-feed:v1")``. Après n réouvertures,
+``:r<n>`` est inséré après l’identifiant pour chaque vie n ≥ 1. Le numéro se retrouve par
 force brute depuis ``subject_id`` : accepté (mesh-design, 2027-01-01), ce
 n'est pas du contenu ; texte, options et demandeur restent chiffrés.
 
@@ -110,14 +111,22 @@ def replaced_by(view: dict) -> int | None:
     return None
 
 
-def subject_id(decision_id: int) -> str:
-    return str(uuid.uuid5(NAMESPACE, "decision:%d" % int(decision_id)))
+def _identity(decision_id: int, life: int = 0) -> str:
+    life = int(life)
+    if life < 0:
+        raise ValueError("negative decision life")
+    base = "decision:%d" % int(decision_id)
+    return base if life == 0 else "%s:r%d" % (base, life)
 
 
-def alert_id(decision_id: int, state: str) -> str:
+def subject_id(decision_id: int, life: int = 0) -> str:
+    return str(uuid.uuid5(NAMESPACE, _identity(decision_id, life)))
+
+
+def alert_id(decision_id: int, state: str, life: int = 0) -> str:
     if state not in STATES:
         raise ValueError("unknown decision feed state: %r" % (state,))
-    return str(uuid.uuid5(NAMESPACE, "decision:%d:%s" % (int(decision_id), state)))
+    return str(uuid.uuid5(NAMESPACE, "%s:%s" % (_identity(decision_id, life), state)))
 
 
 def occurred_ts(view: dict, state: str) -> float:
@@ -149,7 +158,7 @@ def signing_view(view: dict) -> dict:
 
 
 def content(view: dict, state: str) -> dict:
-    return {"kind": KIND, "subject_id": subject_id(view["id"]), "state": state,
+    return {"kind": KIND, "subject_id": subject_id(view["id"], view.get("proof_reopen_count", 0)), "state": state,
             "due_ts": view.get("due_ts"), "replaced_by": replaced_by(view),
             "owner": view.get("owner"), "project": view.get("project"),
             "lot_title": view.get("lot_title"), "recommend": view.get("recommend"),
@@ -159,7 +168,7 @@ def content(view: dict, state: str) -> dict:
 
 
 def too_large_content(view: dict, state: str) -> dict:
-    return {"kind": KIND, "subject_id": subject_id(view["id"]), "state": state,
+    return {"kind": KIND, "subject_id": subject_id(view["id"], view.get("proof_reopen_count", 0)), "state": state,
             "too_large": True, "id": int(view["id"]),
             "requester": view.get("requester"), "lot": view.get("lot"),
             "due_ts": view.get("due_ts")}
@@ -180,8 +189,8 @@ def envelope(view: dict, state: str, keys: dict, *, iso_utc,
     active = keys.get("keys") or []
     if not active:
         return None
-    ident = alert_id(view["id"], state)
-    subject = subject_id(view["id"])
+    ident = alert_id(view["id"], state, view.get("proof_reopen_count", 0))
+    subject = subject_id(view["id"], view.get("proof_reopen_count", 0))
     occurred_at = iso_utc(occurred_ts(view, state))
     aad = alerts.decision_content_aad(ident, occurred_at, subject, state)
     cek = alerts.new_cek() if cek is None else bytes(cek)
