@@ -67,13 +67,13 @@ class Fixture(unittest.TestCase):
         # Environment= dans un fragment, un service sans clé
         write(os.path.join(self.tmp.name, "env", "dsk.env"),
               "# clé\nexport DEEPSEEK_API_KEY='%s'\n" % KEY)
-        write(os.path.join(self.units, "bilan.service"),
+        write(os.path.join(self.units, "ameesh-bilan.service"),
               "[Service]\nEnvironmentFile=-%s\nExecStart=/bin/true\n"
               % os.path.join(self.tmp.name, "env", "dsk.env"))
-        write(os.path.join(self.units, "bilan.timer"), "[Timer]\nOnCalendar=hourly\n")
-        write(os.path.join(self.units, "autre.service.d", "cle.conf"),
+        write(os.path.join(self.units, "ameesh-bilan.timer"), "[Timer]\nOnCalendar=hourly\n")
+        write(os.path.join(self.units, "ameesh-autre.service.d", "cle.conf"),
               '[Service]\nEnvironment="A=1" DEEPSEEK_API_KEY=%s\n' % KEY)
-        write(os.path.join(self.units, "autre.service"), "[Service]\nExecStart=/bin/true\n")
+        write(os.path.join(self.units, "ameesh-autre.service"), "[Service]\nExecStart=/bin/true\n")
         write(os.path.join(self.units, "propre.service"),
               "[Service]\nEnvironment=DEEPSEEK_BASE_URL=https://x\n")
 
@@ -142,9 +142,11 @@ class KeyConsumersTest(Fixture):
     def test_unites_et_minuteries(self):
         units = self.scan()["providers"]["deepseek"]["units"]
         self.assertEqual([(u["unit"], u["via"].split(":")[0], u["timers"]) for u in units],
-                         [("autre.service", "Environment", []),
-                          ("bilan.service", "EnvironmentFile", ["bilan.timer"])])
-        self.assertTrue(units[0]["path"].endswith("autre.service.d/cle.conf"))
+                         [("ameesh-autre.service", "Environment", []),
+                          ("ameesh-bilan.service", "EnvironmentFile", ["ameesh-bilan.timer"])])
+        self.assertEqual([u["in"] for u in units], ["drop-in", "unit"])
+        self.assertEqual(units[1]["via"], "EnvironmentFile:file-1")
+        self.assertNotIn("path", units[0])
 
     def test_environmentfile_aux_specificateurs(self):
         # revue B de mty-amh-impl-06 (31ad932f) : les unités déployées lisent
@@ -163,7 +165,7 @@ class KeyConsumersTest(Fixture):
             os.environ.pop("XDG_CONFIG_HOME", None)
             units = self.scan()["providers"]["deepseek"]["units"]
         carte = [u["via"] for u in units if u["unit"] == "ameesh-carte.service"]
-        self.assertEqual(carte, ["EnvironmentFile:%s/.config/ameesh/env" % home])
+        self.assertEqual(carte, ["EnvironmentFile:ameesh-env"])
         self.assertNotIn("inconnu.service", [u["unit"] for u in units])
 
     def test_specificateurs_d_instance(self):
@@ -190,22 +192,46 @@ class KeyConsumersTest(Fixture):
         # unité, une minuterie, un scope nommés avec la valeur de la clé
         secret = "hunter2short"
         write(os.path.join(self.tmp.name, secret, "env"), "DEEPSEEK_API_KEY=%s\n" % secret)
-        write(os.path.join(self.units, "x-%s.service" % secret),
+        write(os.path.join(self.units, "ameesh-x@%s.service" % secret),
               "[Service]\nEnvironmentFile=%s\n" % os.path.join(self.tmp.name, secret, "env"))
-        write(os.path.join(self.units, "x-%s.timer" % secret), "[Timer]\nOnCalendar=daily\n")
+        write(os.path.join(self.units, "ameesh-x@%s.timer" % secret), "[Timer]\nOnCalendar=daily\n")
         proc(self.proc, 600, env=["DEEPSEEK_API_KEY=" + KEY],
              argv=["python3"], cgroup="0::/user.slice/run-%s.scope\n" % KEY)
-        found = self.scan()
-        dumped = json.dumps(found)
+        dumped = json.dumps(self.scan())
         self.assertNotIn(secret, dumped)
         self.assertNotIn(KEY, dumped)
-        units = {u["unit"]: u for u in found["providers"]["deepseek"]["units"]}
-        masked = units["x-<masqué>.service"]
-        self.assertEqual(masked["timers"], ["x-<masqué>.timer"])
-        self.assertIn("/<masqué>/env", masked["via"])
-        self.assertTrue(masked["path"].endswith("x-<masqué>.service"))
-        [holder] = [p for p in found["providers"]["deepseek"]["processes"] if p["pid"] == 600]
-        self.assertEqual(holder["unit"], "run-<masqué>.scope")
+
+    def test_secret_distinct_de_la_cle(self):
+        # revues B de cx2 et mty-amh-impl-06 (004770b7) : un autre secret
+        # dans un chemin EnvironmentFile, un nom d'unité, de minuterie, de
+        # scope n'est pas une valeur connue : identifiants sûrs, aucun chemin
+        other = "hunter2"
+        write(os.path.join(self.tmp.name, other, "env"), "DEEPSEEK_API_KEY=sk-autre\n")
+        write(os.path.join(self.units, "job-%s.service" % other),
+              "[Service]\nEnvironmentFile=%s\n" % os.path.join(self.tmp.name, other, "env"))
+        write(os.path.join(self.units, "job-%s.timer" % other), "[Timer]\nOnCalendar=daily\n")
+        write(os.path.join(self.units, "ameesh-y@a%s.service" % other),
+              "[Service]\nEnvironment=DEEPSEEK_API_KEY=sk-autre\n")
+        proc(self.proc, 601, env=["DEEPSEEK_API_KEY=" + KEY], argv=["python3"],
+             cgroup="0::/user.slice/dsh-subprocess-77-%s.scope\n" % "ab12")
+        proc(self.proc, 602, env=["DEEPSEEK_API_KEY=" + KEY], argv=["python3"],
+             cgroup="0::/user.slice/run-%s.scope\n" % other)
+        found = self.scan()
+        self.assertNotIn(other, json.dumps(found))
+        deepseek = found["providers"]["deepseek"]
+        units = {u["unit"] for u in deepseek["units"]}
+        self.assertTrue({"ameesh-autre.service", "ameesh-bilan.service"} <= units)
+        job = [u for u in deepseek["units"] if u["timers"] and u["unit"].startswith("other-")]
+        self.assertEqual(len(job), 1)
+        self.assertRegex(job[0]["unit"], r"^other-[0-9]+\.service$")
+        self.assertEqual(job[0]["timers"], [job[0]["unit"].replace(".service", ".timer")])
+        self.assertTrue(job[0]["via"].startswith("EnvironmentFile:file-"))
+        by_pid = {p["pid"]: p for p in deepseek["processes"]}
+        self.assertEqual(by_pid[601]["unit"], "dsh-subprocess-77.scope")
+        self.assertRegex(by_pid[602]["unit"], r"^other-[0-9]+\.scope$")
+        self.assertEqual(by_pid[100]["unit"], "ameesh-runner-agent@impl.service")
+        for entry in deepseek["units"]:
+            self.assertEqual(set(entry), {"unit", "in", "via", "timers", "runner"})
 
     def test_jamais_la_valeur_ni_un_hachage(self):
         text = json.dumps(self.scan())
@@ -251,11 +277,11 @@ class DriftNamesHoldersTest(Fixture):
         scan = dict(self.scan(), host="ameesh-agents-3", sampled_ts=NOW)
         [alert] = self.drift([scan])
         kinds = [(h["kind"], h.get("pid") or h.get("unit")) for h in alert["key_holders"]]
-        self.assertEqual(kinds, [("process", 200), ("unit", "autre.service"),
-                                 ("unit", "bilan.service")])
+        self.assertEqual(kinds, [("process", 200), ("unit", "ameesh-autre.service"),
+                                 ("unit", "ameesh-bilan.service")])
         self.assertIn("key holders outside the runner units: ameesh-agents-3 pid 200 "
                       "python3 (session-4.scope", alert["detail"])
-        self.assertIn("timer bilan.timer", alert["detail"])
+        self.assertIn("timer ameesh-bilan.timer", alert["detail"])
         self.assertNotIn(KEY, json.dumps(alert))
 
     def test_sans_lecture_inchange(self):

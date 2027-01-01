@@ -1697,7 +1697,7 @@ def key_units(prefix: str, dirs: list[str] | None = None,
         spec = _unit_specifiers(unit)
         for path in files[unit]:
             for key, value in _unit_lines(path):
-                via = None
+                via = file = None
                 if key == "Environment":
                     for word in _split(value):
                         name, sep, val = word.partition("=")
@@ -1708,10 +1708,12 @@ def key_units(prefix: str, dirs: list[str] | None = None,
                 elif key == "EnvironmentFile" and value:
                     target = _expand_specifiers(value.lstrip("-"), spec)
                     if target and _file_carries(os.path.expanduser(target), prefix, secrets):
-                        via = "EnvironmentFile:" + target
-                if via and (unit, via) not in seen:
-                    seen.add((unit, via))
-                    out.append({"unit": unit, "path": path, "via": via,
+                        via = "EnvironmentFile"
+                        file = os.path.expanduser(target)
+                if via and (unit, via, file) not in seen:
+                    seen.add((unit, via, file))
+                    out.append({"unit": unit, "file": file, "via": via,
+                                "in": "drop-in" if path.endswith(".conf") else "unit",
                                 "timers": sorted(timers.get(unit, ())),
                                 "runner": _runner_unit(unit.replace("@.", "@x."))})
     return out
@@ -1746,7 +1748,78 @@ def key_consumers(*, now: float | None = None, proc_root: str = platform.PROC,
             "var": prefix, "processes": shown, "units": units[:KEY_CONSUMERS_MAX],
             "truncated": max(0, len(procs) - len(shown))
                          + max(0, len(units) - KEY_CONSUMERS_MAX)}
-    return _scrub(out, secrets)
+    return _scrub(_safe_identifiers(out), secrets)
+
+
+#: #11660 (revues B de cx2 et mty-amh-impl-06 sur 004770b7) : les seuls noms
+#: d'unité publiés tels quels — les unités d'ameesh (mots de lettres, une
+#: instance de mots de lettres ou de chiffres, comme `mty-amh-impl-15`), les
+#: sessions et les gestionnaires utilisateur ; un mot mêlant lettres et
+#: chiffres (forme d'un jeton) n'y entre pas.
+_WORD = r"(?:[a-z]{1,16}|[0-9]{1,8})"
+_SAFE_UNIT = re.compile(
+    r"^(?:ameesh(?:-[a-z]{1,16}){0,6}(?:@(?:%s(?:-%s){0,5})?)?\.(?:service|timer|scope|slice)"
+    r"|session-[0-9]{1,8}\.scope|user@[0-9]{1,8}\.service"
+    r"|user-[0-9]{1,8}\.slice|app\.slice|init\.scope)$" % (_WORD, _WORD))
+
+#: `dsh-subprocess-<pid dsh>-<hex>.scope` (#3226) : publié sans l'aléa
+_DSH_SCOPE = re.compile(r"^dsh-subprocess-([0-9]{1,8})-[0-9a-f]+\.scope$")
+
+
+_UNIT_SUFFIXES = {"service", "timer", "scope", "slice", "socket", "path"}
+
+
+class _Aliases:
+    """Un identifiant sûr par chaîne arbitraire : `<genre>-<n>` dans l'ordre
+    de rencontre du relevé ; la même chaîne garde le même identifiant."""
+
+    def __init__(self, kind: str):
+        self.kind, self.seen = kind, {}
+
+    def __call__(self, raw: str) -> str:
+        return self.seen.setdefault(raw, "%s-%d" % (self.kind, len(self.seen) + 1))
+
+
+def _ameesh_env_file() -> str:
+    home = os.path.expanduser("~")
+    config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    return os.path.join(config, "ameesh", "env")
+
+
+def _safe_identifiers(out: dict) -> dict:
+    """#11660 : les métadonnées choisies par l'appelant (nom d'unité, de
+    minuterie, de scope, fichier d'environnement) remplacées par des
+    identifiants sûrs : le nom s'il a une forme validée (`_SAFE_UNIT`), sinon
+    `other-<n>.<type>` ; le fichier `ameesh-env` (celui des unités déployées) ou
+    `file-<n>`. Aucun chemin publié. Le drapeau runner est déjà calculé."""
+    units, files = _Aliases("other"), _Aliases("file")
+    ameesh_env = os.path.realpath(_ameesh_env_file())
+
+    def unit_name(name):
+        if not name:
+            return name
+        dsh = _DSH_SCOPE.match(name)
+        if dsh:
+            return "dsh-subprocess-%s.scope" % dsh.group(1)
+        if _SAFE_UNIT.match(name):
+            return name
+        stem, _, suffix = name.rpartition(".")
+        if stem and suffix in _UNIT_SUFFIXES:
+            return "%s.%s" % (units(stem), suffix)  # service et minuterie liés
+        return units(name)
+
+    for provider in out["providers"].values():
+        for holder in provider["processes"]:
+            holder["unit"] = unit_name(holder.get("unit"))
+        for entry in provider["units"]:
+            file = entry.pop("file", None)
+            entry["unit"] = unit_name(entry["unit"])
+            entry["timers"] = [unit_name(t) for t in entry.get("timers") or ()]
+            if file:
+                label = ("ameesh-env" if os.path.realpath(file) == ameesh_env
+                         else files(os.path.realpath(file)))
+                entry["via"] = "EnvironmentFile:" + label
+    return out
 
 
 #: #11660 : ce qui remplace une valeur connue de la clé dans une métadonnée
