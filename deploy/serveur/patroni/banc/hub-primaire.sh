@@ -29,7 +29,13 @@ nettoyer() {
     for n in "${NOMS[@]}"; do
       printf '\n--- %s ---\n' "$n" >&2
       docker exec "$PROJET-$n" sh -c 'for f in /var/lib/postgresql/17/main/serveur.log /var/log/patroni-banc.log; do if [ -f "$f" ]; then tail -n 30 "$f"; fi; done' >&2 2>/dev/null || true
+      # Journaux complets gardés hors du dossier supprimé, pour l'analyse.
+      mkdir -p -- "$TMPDIR/hub-primaire-journaux/$n"
+      docker cp "$PROJET-$n:/var/log/patroni-banc.log" "$TMPDIR/hub-primaire-journaux/$n/" 2>/dev/null || true
+      docker cp "$PROJET-$n:$PGDATA/log" "$TMPDIR/hub-primaire-journaux/$n/" 2>/dev/null || true
+      docker cp "$PROJET-$n:$PGDATA/serveur.log" "$TMPDIR/hub-primaire-journaux/$n/" 2>/dev/null || true
     done
+    printf 'journaux complets : %s\n' "$TMPDIR/hub-primaire-journaux" >&2
   fi
   demonter
   rm -rf -- "$RACINE"
@@ -224,7 +230,9 @@ PY
     docker cp "$ETAT/topologie.json" "$conteneur:/etc/ameesh/topologie.json"
     docker cp "$ETAT/noeuds.conf" "$conteneur:/etc/ameesh/noeuds.conf"
     docker cp "$ICI/systemctl-banc.sh" "$conteneur:/usr/local/bin/systemctl"
-    docker exec "$conteneur" bash -c 'chown -R postgres:postgres /etc/patroni /etc/etcd /var/lib/ameesh-db; chown root:root /etc/ameesh/patroni.env; chmod 600 /etc/ameesh/patroni.env; chmod 755 /usr/local/bin/systemctl; echo auto > /var/lib/postgresql/17/main/start.conf'
+    docker exec "$conteneur" bash -c 'chown -R postgres:postgres /etc/patroni /etc/etcd /var/lib/ameesh-db; chown root:root /etc/ameesh/patroni.env; chmod 600 /etc/ameesh/patroni.env; chmod 755 /usr/local/bin/systemctl; echo auto > /var/lib/postgresql/17/main/start.conf; chown postgres:postgres /var/lib/postgresql/17/main/start.conf'
+    # Sur le banc, pg_conf est le data_dir : un start.conf à root y ferait
+    # échouer pg_rewind à mi-chemin (data_dir inutilisable, constat #11658).
   done
   for n in "${NOMS[@]}"; do etcd_demarrer "$n"; done
   for n in "${NOMS[@]}"; do
@@ -408,7 +416,10 @@ chmod 755 /usr/local/bin/pg_ctlcluster'
   ecrit "$HUB" 'apres-reveil' || echec "écriture refusée après le réveil"
   liste=$(liste_synchrone)
   constat "réveil sans banc-1 : ancien primaire banc-2 rembobiné par Patroni (pg_rewind), écriture divergente écartée, banc-2 synchrone ($liste)"
-  sortir_veille banc-1
+  # Hors veille, une réplique qui revient ne fait que rejoindre le flux.
+  docker start "$PROJET-banc-1" >/dev/null
+  etcd_demarrer banc-1
+  patroni_demarrer banc-1
   attendre 90 en_flux banc-1 || echec "banc-1 ne rejoint pas après son retour"
   constat "retour tardif de banc-1 : en flux et rattrapée"
 
