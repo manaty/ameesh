@@ -165,6 +165,14 @@ class Provenance(DevDomain, Contract):
             (str(subject),))
         return str((rows[0] or {}).get("harness") or "").strip().lower() if rows else ""
 
+    def lot_harnesses(self, actor, work_item_id) -> list[str]:
+        """#11731 : les harnais des reçus de `actor` sur le lot, bruts ("" compris)."""
+        rows = self.db.query(
+            "SELECT DISTINCT harness FROM provenance_receipts"
+            " WHERE actor = %s AND work_item_id = %s",
+            (str(actor), int(work_item_id)))
+        return [str(row.get("harness") or "").strip() for row in rows]
+
     def carry_milestone(self, tx, milestone_id, *, sha, source_id) -> None:
         """#2928 : la preuve d'un verdict reporté suit le nouveau jalon."""
         tx = ModuleDb(tx)

@@ -369,12 +369,10 @@ def _reserve_borrow(worker, harness: str, label: str | None, *, dry: bool = Fals
         return False
 
 
-#: #11731 : les harnais sous lesquels l'auteur a déjà travaillé sur un lot —
-#: reçus de provenance de ses commits, et session de lot mise de côté
-_LOT_HARNESSES_SQL = (
-    "SELECT harness FROM provenance_receipts"
-    " WHERE actor = %s AND work_item_id = %s"
-    " UNION SELECT harness FROM agent_lot_sessions"
+#: #11731 : les sessions de lot mises de côté de l'auteur ; ses reçus de
+#: provenance viennent du module `dev` (#7650)
+_LOT_SESSION_HARNESSES_SQL = (
+    "SELECT harness FROM agent_lot_sessions"
     " WHERE agent = %s AND work_item_id = %s AND session_id IS NOT NULL")
 
 
@@ -385,13 +383,14 @@ def lot_harnesses(worker, lot) -> set | None:
     if db is None or storage.is_remote(db):
         return None
     try:
-        rows = db.query(_LOT_HARNESSES_SQL, (worker.name, int(lot), worker.name, int(lot)))
+        rows = db.query(_LOT_SESSION_HARNESSES_SQL, (worker.name, int(lot)))
+        receipts = storage.of(db).provenance.lot_harnesses(worker.name, int(lot))
     except db_mod.Unavailable:
         raise
     except Exception as exc:  # noqa: BLE001 - trace illisible : doute
         _log("[%s] lot #%s harnesses unreadable (%s)" % (worker.name, lot, exc))
         return None
-    seen = {str(r.get("harness") or "").strip() for r in rows}
+    seen = {str(r.get("harness") or "").strip() for r in rows} | set(receipts)
     # avis B d'ameesh-cx2 : une session mise de côté sans harnais a une
     # origine inconnue, pas une première session
     return None if "" in seen else seen
