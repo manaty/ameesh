@@ -5,7 +5,8 @@ The packet of v2.38.2 had its composition receipt at 572878071d, then two
 test-only corrections were pushed, then the merge of the corrected head
 01ba54f15 had no explicit receipt. Release notes must still name the three
 shipped lots and never turn merge prose (auto-merge #2813) into delivered
-lots; a non-test delta without an exact receipt is signalled as missing.
+lots; a delta composing a unit without an exact receipt is signalled as
+missing (#11686: an in-place `src/` correction composes none).
 """
 from __future__ import annotations
 
@@ -91,8 +92,11 @@ class ReleaseCorrectionsTest(unittest.TestCase):
     def rev(self, ref):
         return self.git("rev-parse", ref).strip()
 
-    def deliver(self, corrections: list[dict[str, str]]) -> str:
-        """Push corrections on the carrier, then merge it into main."""
+    def deliver(self, corrections: list[dict[str, str]], trailer: int = 0,
+                subject: str = "") -> str:
+        """Push corrections on the carrier, then merge it into main; a
+        `trailer` lot or a `composition :` `subject` makes them composition
+        commits, not corrections."""
         for index, files in enumerate(corrections):
             for path, content in files.items():
                 target = Path(self.repo, path)
@@ -100,7 +104,10 @@ class ReleaseCorrectionsTest(unittest.TestCase):
                 with target.open("a", encoding="utf-8") as stream:
                     stream.write(content)
                 self.git("add", path)
-            self.git("commit", "-q", "-m", "test(#10692): correction %d" % index)
+            message = subject or "test(#10692): correction %d" % index
+            if trailer:
+                message += "\n\nameesh-work: %d" % trailer
+            self.git("commit", "-q", "-m", message)
         tested = self.rev("HEAD")
         self.git("checkout", "-q", "main")
         self.git("merge", "--no-ff", "-q", self.branch, "-m",
@@ -144,7 +151,8 @@ class ReleaseCorrectionsTest(unittest.TestCase):
         packet = packets[0]
         self.assertEqual([10682, 10683, 10686], packet.units)
         self.assertEqual("packet-snapshot:1615", packet.manifest)
-        self.assertEqual("", packet.note)
+        self.assertEqual("2 in-place corrections after the receipted head %s"
+                         % self.snapshot_head[:12], packet.note)
         self.assertEqual([], direct)
         text, included = self.notes(merge, packets, direct)
         self.assertEqual([10682, 10683, 10686], included)
@@ -154,8 +162,28 @@ class ReleaseCorrectionsTest(unittest.TestCase):
         self.assertNotIn("#2813", text)
         self.assertIn("packet-snapshot:1615", text)
 
-    def test_a_non_test_delta_without_exact_receipt_signals_the_gap(self):
-        merge = self.deliver([{"src/release_fix.py": "fix = True\n"}])
+    def test_in_place_src_corrections_keep_the_receipted_composition(self):
+        # #11686, v2.61.0 (PR #8659): receipt at the composition head, then
+        # two review corrections in `src/` on the carrier; the notes said
+        # "Lots inclus : aucun".
+        merge = self.deliver([
+            {"src/main.py": "help order\n"},
+            {"src/notify.py": "channels optional\n"},
+        ])
+        packets, direct = self.packets(merge, self.receipt)
+        packet = packets[0]
+        self.assertEqual([10682, 10683, 10686], packet.units)
+        self.assertEqual("packet-snapshot:1615", packet.manifest)
+        self.assertEqual("2 in-place corrections after the receipted head %s"
+                         % self.snapshot_head[:12], packet.note)
+        text, included = self.notes(merge, packets, direct)
+        self.assertEqual([10682, 10683, 10686], included)
+        self.assertIn("#10686", text)
+        self.assertNotIn("(units not named)", text)
+        self.assertNotIn("#2813", text)
+
+    def test_a_composing_delta_without_exact_receipt_signals_the_gap(self):
+        merge = self.deliver([{"src/release_fix.py": "fix = True\n"}], trailer=9999)
         packets, direct = self.packets(merge, self.receipt)
         packet = packets[0]
         self.assertEqual([], packet.units)
@@ -166,6 +194,23 @@ class ReleaseCorrectionsTest(unittest.TestCase):
         self.assertIn("(units not named)", text)
         self.assertIn("exact composition missing", text)
         self.assertNotIn("#2813", text)
+
+    def test_a_single_parent_composition_header_is_not_a_correction(self):
+        # #11686 review (ameesh-cx2): no trailer, but the `composition :`
+        # header cites #9999, whether or not it is a receipted unit.
+        for lot in (9999, 10686):
+            with self.subTest(lot=lot):
+                self.setUp()
+                merge = self.deliver([{"src/release_fix.py": "fix = True\n"}],
+                                     subject="composition : #%d 137e2ad67c1d" % lot)
+                packets, direct = self.packets(merge, self.receipt)
+                packet = packets[0]
+                self.assertEqual([], packet.units)
+                self.assertEqual("", packet.manifest)
+                self.assertIn("exact composition missing", packet.note)
+                text, included = self.notes(merge, packets, direct)
+                self.assertEqual([], included)
+                self.assertNotIn("#9999", text)
 
     def test_no_receipt_never_takes_merge_prose_as_delivered_lots(self):
         merge = self.deliver([{"tests/test_base.py": "correction\n"}])
@@ -192,9 +237,9 @@ class ReleaseCorrectionsTest(unittest.TestCase):
         self.assertEqual([10682, 10683, 10686], included)
         self.assertNotIn("#2813", text)
 
-    def test_a_stale_manifest_with_non_test_delta_after_receipt_is_not_exact(self):
+    def test_a_stale_manifest_with_composing_delta_after_receipt_is_not_exact(self):
         # The manifest was committed before the receipt, then the carrier
-        # received a non-test change with no exact receipt: the manifest is
+        # composed another unit with no exact receipt: the manifest is
         # stale, so notes must signal the missing composition instead.
         self.git("checkout", "-q", "main")
         Path(self.repo, "reviews").mkdir()
@@ -203,7 +248,7 @@ class ReleaseCorrectionsTest(unittest.TestCase):
         self.git("add", "reviews/integration-paquet-h-test.md")
         self.git("commit", "-q", "-m", "manifest")
         self.git("checkout", "-q", self.branch)
-        merge = self.deliver([{"src/release_fix.py": "fix = True\n"}])
+        merge = self.deliver([{"src/release_fix.py": "fix = True\n"}], trailer=9999)
         packets, direct = self.packets(merge, self.receipt)
         packet = packets[0]
         self.assertEqual([], packet.units)
