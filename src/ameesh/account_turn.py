@@ -369,9 +369,80 @@ def _reserve_borrow(worker, harness: str, label: str | None, *, dry: bool = Fals
         return False
 
 
+#: #11731 : les harnais sous lesquels l'auteur a déjà travaillé sur un lot —
+#: reçus de provenance de ses commits, et session de lot mise de côté
+_LOT_HARNESSES_SQL = (
+    "SELECT harness FROM provenance_receipts"
+    " WHERE actor = %s AND work_item_id = %s"
+    " UNION SELECT harness FROM agent_lot_sessions"
+    " WHERE agent = %s AND work_item_id = %s AND session_id IS NOT NULL")
+
+
+def lot_harnesses(worker, lot) -> set | None:
+    """#11731 : les harnais tracés de l'auteur sur `lot`, None si illisible."""
+    db = worker.db
+    if db is None or storage.is_remote(db):
+        return None
+    try:
+        rows = db.query(_LOT_HARNESSES_SQL, (worker.name, int(lot), worker.name, int(lot)))
+    except db_mod.Unavailable:
+        raise
+    except Exception as exc:  # noqa: BLE001 - trace illisible : doute
+        _log("[%s] lot #%s harnesses unreadable (%s)" % (worker.name, lot, exc))
+        return None
+    return {str(r.get("harness") or "").strip() for r in rows} - {""}
+
+
+def lot_switch_refusal(worker, lot, harness: str) -> str:
+    """#11731 : pourquoi la session du lot `lot` de l'auteur ne passe pas
+    sous `harness`, ou "".
+
+    La porte (#2924, #11677) porte sur chaque delta toutes les familles de son
+    auteur : un lot commencé sous deepseek puis repris sous claude ne laisse
+    que codex, et le gel d'un lot sensible est refusé (#11711, #11666). Donc :
+
+    * première session (aucune trace de l'auteur sur le lot) : le lot entier
+      part sous `harness`, rien n'est refusé ;
+    * la famille de `harness` est déjà tracée : rien n'est refusé ;
+    * sinon un lot sensible (release, doute compris) garde son harnais
+      (règle 1), et un autre lot ne bascule que si ses familles d'auteur
+      laissent assez de familles éligibles pour ses avis (règle 2).
+
+    Trace, canon ou classe illisible : refus (doute = sensible, §8)."""
+    if lot is None:
+        return ""
+    seen = lot_harnesses(worker, lot)
+    if seen is None:
+        return "lot #%s: author harnesses unreadable" % lot
+    if not seen or seen <= {harness}:
+        return ""
+    from . import lot_class, merge_queue, review_deltas, review_lot
+    try:
+        policy = review_lot.compiled_families(worker.db)
+    except review_lot.FamiliesError:
+        return "lot #%s: model families unreadable" % lot
+    traced = {review_lot.family_of(h, policy) for h in seen}
+    target = review_lot.family_of(harness, policy)
+    if "" in traced or not target:
+        return "lot #%s: author family unknown (%s)" % (lot, ", ".join(sorted(seen | {harness})))
+    if target in traced:
+        return ""                   # aucune famille d'auteur ajoutée
+    families = traced | {target}
+    klass = lot_class.of_lot(worker.db, int(lot), cfg=worker.cfg)
+    if klass.get("doubt") or klass.get("class") in (lot_class.SENSITIVE,
+                                                    lot_class.RELEASE):
+        return ("lot #%s is %s and already written under %s: it keeps that harness"
+                % (lot, klass.get("class"), ", ".join(sorted(seen))))
+    if review_deltas.short_families(families, policy,
+                                    merge_queue.required_verdicts(klass)):
+        return ("lot #%s under %s would leave too few eligible review families"
+                % (lot, ", ".join(sorted(families))))
+    return ""
+
+
 def borrow_forfait(worker, *, harness: str | None = None, account: str | None = None,
                    underused: bool = True, probe: bool = False, why: str = "",
-                   dry: bool = False) -> bool:
+                   dry: bool = False, lot=None) -> bool:
     """#11298 règle 1 (décision owner #269949 a) : un agent non critique payé
     au jeton tourne sous un forfait. Rend vrai et pose `worker._borrowed`,
     `worker._account` et `worker._forfait_borrow` si un harnais retient un
@@ -385,7 +456,9 @@ def borrow_forfait(worker, *, harness: str | None = None, account: str | None = 
     cas la famille propre reste gardée (`_reserve_borrow`), reprise et
     session gardée comprises. `dry` (r2, avis de mty-amh-docs-01) : dire
     seulement si l'emprunt passerait, sans place réservée ni état posé — le
-    tour n'est pas encore choisi.
+    tour n'est pas encore choisi. `lot` (#11731) : la session de ce lot de
+    l'agent ; un harnais qui rendrait ses familles d'auteur irrelisables
+    (`lot_switch_refusal`) est passé.
 
     Le compte est celui d'un non-critique (`accounts.choose`, `critical=False`,
     `margin=True` : la réserve des critiques reste, jamais d'overage), hors
@@ -405,6 +478,10 @@ def borrow_forfait(worker, *, harness: str | None = None, account: str | None = 
         try:
             adapters.adapter_for(name)
         except Exception:  # noqa: BLE001 - harnais absent de l'hôte : suivant
+            continue
+        refus = lot_switch_refusal(worker, lot, name)
+        if refus:
+            _log("[%s] forfait %s not borrowed: %s (#11731)" % (worker.name, name, refus))
             continue
         try:
             items = accounts.profiles(worker.cfg, name)

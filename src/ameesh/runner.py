@@ -6842,12 +6842,27 @@ class AgentWorker(threading.Thread):
                         and harness in account_turn.forfait_first_harnesses(self.cfg)):
                     account_turn.borrow_forfait(
                         self, harness=harness, account=compte, underused=False,
-                        probe=True, why="lot session put aside under it")
+                        probe=True, why="lot session put aside under it", lot=lot)
             elif origine is False:
-                account_turn.borrow_forfait(self, probe=True)
+                account_turn.borrow_forfait(self, probe=True, lot=lot)
         if account_turn.forfait_borrowing(self):
             self._forfait_paused_pending = False
             return True
+        if auteur:
+            # #11731 règles 1 et 2 : le lot de l'auteur part sous le harnais
+            # propre ; s'il ajoutait une famille d'auteur qui rendrait le lot
+            # irrelisable (commencé sous un forfait), pas de bascule
+            refus = account_turn.lot_switch_refusal(
+                self, lot, account_turn.own_harness(self))
+            if refus:
+                self._forfait_paused_pending = False
+                if etait:
+                    account_turn.release_forfait(
+                        self, "lot #%s waits for its forfait: %s" % (lot, refus),
+                        harness=ancien)
+                self._forfait_paused_refused = time.monotonic()
+                self._budget_paused = True
+                return False
         if not etait and not essai:
             # la décision de la garde tient (y compris le tour de relecture
             # d'une famille en pénurie, #10172)
