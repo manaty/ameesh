@@ -228,5 +228,23 @@ class WakeForHostPgTest(PgTestCase):
         self.assertEqual(result["hosts"], [self.host])
 
 
+
+class ReopenedTimestampPgTest(PgTestCase):
+    def test_the_event_dates_the_reopening_not_the_transaction_start(self):
+        """Revue B : une transaction de retour commencée avant un hold (ou
+        le drain), qui attend le verrou de l'hôte, date la réouverture au
+        moment où elle a lieu, pas au début de la transaction."""
+        from ameesh.storage.postgres import host_lifecycle as pg
+        host = "h-ts-11700-%s" % uuid.uuid4().hex[:8]
+        with self.db.transaction() as tx:
+            started = float(tx.query(
+                "SELECT extract(epoch from now())::float8 AS started_ts")[0]["started_ts"])
+            tx.query("SELECT pg_sleep(0.3)")
+            pg._claims_reopened(tx, host, 1, 1, "test")
+        event, = storage.of(self.db).events.recent_type(
+            hrw.REOPENED_EVENT, 1, 5, object="host:" + host)
+        self.assertGreaterEqual(float(event["ts"]) - started, 0.25)
+
+
 if __name__ == "__main__":
     unittest.main()

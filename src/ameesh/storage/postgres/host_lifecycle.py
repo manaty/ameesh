@@ -46,10 +46,14 @@ _ROW = ("host, mode, generation, actor, "
 def _claims_reopened(tx, host, generation, release_epoch, via):
     """#11700: the exact moment a closed gate reopens its claims, in the same
     transaction. `updated_at` moves on later lifecycle writes and cannot date
-    the reopening; the host-return wake reads this event instead."""
+    the reopening; the host-return wake reads this event instead. The
+    default `created_at` is `now()`, the start of the transaction: a return
+    that waited for the host lock would predate a hold posed meanwhile, or
+    the drain itself. `clock_timestamp()` dates the reopening that just
+    happened (review B of #11700)."""
     tx.execute(
-        "INSERT INTO ameesh_events(type,object,project,data) "
-        "VALUES ('host.claims_reopened',%s,NULL,%s::jsonb)",
+        "INSERT INTO ameesh_events(type,object,project,data,created_at) "
+        "VALUES ('host.claims_reopened',%s,NULL,%s::jsonb,clock_timestamp())",
         ("host:" + host, json.dumps({
             "generation": generation, "release_epoch": release_epoch,
             "via": via}, sort_keys=True)))
