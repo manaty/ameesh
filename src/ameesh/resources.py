@@ -1728,7 +1728,8 @@ def _split(value: str) -> list[str]:
 
 def key_consumers(*, now: float | None = None, proc_root: str = platform.PROC,
                   unit_dirs: list[str] | None = None, boot: float | None = None,
-                  envs: dict | None = None) -> dict:
+                  envs: dict | None = None, aliases: KeyAliases | None = None,
+                  runner_agents: set | None = None) -> dict:
     """#11660 (#11530) : le relevé, par fournisseur, des porteurs de sa clé
     sur cet hôte, sous l'utilisateur de l'exécuteur : processus (`key_processes`)
     et unités systemd utilisateur (`key_units`). Ni la valeur, ni un hachage,
@@ -1748,77 +1749,12 @@ def key_consumers(*, now: float | None = None, proc_root: str = platform.PROC,
             "var": prefix, "processes": shown, "units": units[:KEY_CONSUMERS_MAX],
             "truncated": max(0, len(procs) - len(shown))
                          + max(0, len(units) - KEY_CONSUMERS_MAX)}
-    return _scrub(_safe_identifiers(out), secrets)
-
-
-#: #11660 (revues B de cx2 et mty-amh-impl-06 sur 004770b7) : les seuls noms
-#: d'unité publiés tels quels — les unités d'ameesh (mots de lettres, une
-#: instance de mots de lettres ou de chiffres, comme `mty-amh-impl-15`), les
-#: sessions et les gestionnaires utilisateur ; un mot mêlant lettres et
-#: chiffres (forme d'un jeton) n'y entre pas.
-_WORD = r"(?:[a-z]{1,16}|[0-9]{1,8})"
-_SAFE_UNIT = re.compile(
-    r"^(?:ameesh(?:-[a-z]{1,16}){0,6}(?:@(?:%s(?:-%s){0,5})?)?\.(?:service|timer|scope|slice)"
-    r"|session-[0-9]{1,8}\.scope|user@[0-9]{1,8}\.service"
-    r"|user-[0-9]{1,8}\.slice|app\.slice|init\.scope)$" % (_WORD, _WORD))
-
-#: `dsh-subprocess-<pid dsh>-<hex>.scope` (#3226) : publié sans l'aléa
-_DSH_SCOPE = re.compile(r"^dsh-subprocess-([0-9]{1,8})-[0-9a-f]+\.scope$")
-
-
-_UNIT_SUFFIXES = {"service", "timer", "scope", "slice", "socket", "path"}
-
-
-class _Aliases:
-    """Un identifiant sûr par chaîne arbitraire : `<genre>-<n>` dans l'ordre
-    de rencontre du relevé ; la même chaîne garde le même identifiant."""
-
-    def __init__(self, kind: str):
-        self.kind, self.seen = kind, {}
-
-    def __call__(self, raw: str) -> str:
-        return self.seen.setdefault(raw, "%s-%d" % (self.kind, len(self.seen) + 1))
-
-
-def _ameesh_env_file() -> str:
-    home = os.path.expanduser("~")
-    config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
-    return os.path.join(config, "ameesh", "env")
-
-
-def _safe_identifiers(out: dict) -> dict:
-    """#11660 : les métadonnées choisies par l'appelant (nom d'unité, de
-    minuterie, de scope, fichier d'environnement) remplacées par des
-    identifiants sûrs : le nom s'il a une forme validée (`_SAFE_UNIT`), sinon
-    `other-<n>.<type>` ; le fichier `ameesh-env` (celui des unités déployées) ou
-    `file-<n>`. Aucun chemin publié. Le drapeau runner est déjà calculé."""
-    units, files = _Aliases("other"), _Aliases("file")
-    ameesh_env = os.path.realpath(_ameesh_env_file())
-
-    def unit_name(name):
-        if not name:
-            return name
-        dsh = _DSH_SCOPE.match(name)
-        if dsh:
-            return "dsh-subprocess-%s.scope" % dsh.group(1)
-        if _SAFE_UNIT.match(name):
-            return name
-        stem, _, suffix = name.rpartition(".")
-        if stem and suffix in _UNIT_SUFFIXES:
-            return "%s.%s" % (units(stem), suffix)  # service et minuterie liés
-        return units(name)
-
-    for provider in out["providers"].values():
-        for holder in provider["processes"]:
-            holder["unit"] = unit_name(holder.get("unit"))
-        for entry in provider["units"]:
-            file = entry.pop("file", None)
-            entry["unit"] = unit_name(entry["unit"])
-            entry["timers"] = [unit_name(t) for t in entry.get("timers") or ()]
-            if file:
-                label = ("ameesh-env" if os.path.realpath(file) == ameesh_env
-                         else files(os.path.realpath(file)))
-                entry["via"] = "EnvironmentFile:" + label
+    if aliases is None:
+        aliases = KeyAliases(key_aliases_path(), now=out["scanned_ts"])
+    if runner_agents is None:
+        runner_agents = {r["agent"] for r in runner_cgroups() if r.get("agent")}
+    out = _scrub(_safe_identifiers(out, aliases, runner_agents), secrets)
+    aliases.save()
     return out
 
 
@@ -1846,6 +1782,164 @@ def _scrub(obj, secrets: set):
             return {k: walk(v) for k, v in item.items()}  # clés fixes
         return item
     return walk(obj) if ordered else obj
+
+
+#: #11660 (revues B de cx2 et mty-amh-impl-06 sur f0adba26) : liste FERMÉE
+#: des unités d'ameesh publiées par leur nom (sous-ensemble de
+#: deploy/systemd, vérifié par test ; rien de propre à un client) ; toute
+#: autre unité reçoit un pseudonyme stable (`KeyAliases`).
+KEY_KNOWN_UNITS = frozenset({
+    "ameesh-agents.slice", "ameesh-bureau-goal-catchup", "ameesh-carte",
+    "ameesh-credentials", "ameesh-fleet-summary", "ameesh-github-watch",
+    "ameesh-harness-adoption", "ameesh-host-publish", "ameesh-notify",
+    "ameesh-paquet-horaire", "ameesh-pg-journal", "ameesh-psql-nocturne",
+    "ameesh-psql-nocturne-watch", "ameesh-release", "ameesh-serve",
+    "ameesh-spend-sweep", "ameesh-staging", "ameesh-staging-components",
+    "ameesh-veille"})
+
+#: formes systemd sans texte libre (chiffres seuls), publiées telles quelles
+_NUMERIC_UNIT = re.compile(r"^(?:session-[0-9]{1,8}\.scope|user@[0-9]{1,8}\.service"
+                           r"|user-[0-9]{1,8}\.slice|app\.slice|init\.scope)$")
+
+#: `dsh-subprocess-<pid dsh>-<hex>.scope` (#3226) : publié sans l'aléa
+_DSH_SCOPE = re.compile(r"^dsh-subprocess-([0-9]{1,8})-[0-9a-f]+\.scope$")
+
+#: suffixe publié d'une variable de clé : une lettre ou deux chiffres
+#: (`DEEPSEEK_API_KEY_A`, accounts.py) ; tout autre reçoit un pseudonyme
+_VAR_SUFFIX = re.compile(r"^_(?:[A-Z]|[0-9]{1,2})$")
+
+_UNIT_SUFFIXES = {"service", "timer", "scope", "slice", "socket", "path"}
+
+#: au plus tant de pseudonymes gardés (les plus anciens vus sortent)
+KEY_ALIASES_MAX = 500
+
+
+def key_aliases_path() -> str:
+    """#11660 : la table locale des pseudonymes (0600, jamais publiée) :
+    la résolution d'un pseudonyme se fait sur l'hôte (`KeyAliases.resolve`)."""
+    home = os.path.expanduser("~")
+    state = os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state")
+    return os.path.join(state, "ameesh", "key-consumers-aliases.json")
+
+
+class KeyAliases:
+    """#11660 : un pseudonyme STABLE par chaîne non fiable (`unit-<n>`,
+    `file-<n>`, `var-<n>`), gardé d'un relevé à l'autre dans un fichier
+    local 0600 (`key_aliases_path`) qui seul donne la correspondance avec
+    le nom réel : le relevé persisté et budget_drift ne portent que le
+    pseudonyme, l'hôte le résout (`resolve`). Ni hachage ni valeur.
+    `path=None` : table en mémoire (tests, fichier illisible)."""
+
+    def __init__(self, path: str | None = None, now: float | None = None):
+        self.path, self.now = path, time.time() if now is None else float(now)
+        self.data: dict = {"next": {}, "aliases": {}}
+        self.dirty = False
+        if path:
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if isinstance(data.get("aliases"), dict) and isinstance(data.get("next"), dict):
+                    self.data = data
+            except (OSError, ValueError, AttributeError):
+                pass
+
+    def __call__(self, kind: str, raw: str) -> str:
+        key = "%s\0%s" % (kind, raw)
+        entry = self.data["aliases"].get(key)
+        if entry is None:
+            n = int(self.data["next"].get(kind, 0)) + 1
+            self.data["next"][kind] = n
+            entry = self.data["aliases"][key] = {"alias": "%s-%d" % (kind, n),
+                                                 "first_seen": self.now}
+        entry["last_seen"] = self.now
+        self.dirty = True
+        return entry["alias"]
+
+    def resolve(self, alias: str) -> str | None:
+        """Le nom réel d'un pseudonyme, sur l'hôte seulement."""
+        for key, entry in self.data["aliases"].items():
+            if entry.get("alias") == alias:
+                return key.split("\0", 1)[1]
+        return None
+
+    def save(self) -> None:
+        if not (self.path and self.dirty):
+            return
+        aliases = self.data["aliases"]
+        if len(aliases) > KEY_ALIASES_MAX:
+            keep = sorted(aliases, key=lambda k: aliases[k].get("last_seen") or 0)
+            for key in keep[:len(aliases) - KEY_ALIASES_MAX]:
+                del aliases[key]
+        folder = os.path.dirname(self.path)
+        try:
+            os.makedirs(folder, mode=0o700, exist_ok=True)
+            temporary = "%s.%d.tmp" % (self.path, os.getpid())
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(self.data, fh, ensure_ascii=False)
+            os.replace(temporary, self.path)
+        except OSError:
+            pass  # un relevé ne tombe jamais ; les pseudonymes repartiront
+        self.dirty = False
+
+
+def _ameesh_env_file() -> str:
+    home = os.path.expanduser("~")
+    config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    return os.path.join(config, "ameesh", "env")
+
+
+def _safe_identifiers(out: dict, aliases: KeyAliases,
+                      runner_agents: set | None) -> dict:
+    """#11660 : les métadonnées choisies par l'appelant (nom d'unité, de
+    minuterie, de scope, fichier d'environnement, suffixe de variable)
+    remplacées par des identifiants sûrs : un nom de la liste fermée
+    (`KEY_KNOWN_UNITS`, l'unité d'un exécuteur dont l'agent tourne sur cet
+    hôte, les formes numériques), sinon un pseudonyme stable `unit-<n>.<type>`
+    (service et minuterie liés) ; le fichier `ameesh-env` ou `file-<n>`. Aucun
+    chemin publié. Le drapeau runner est déjà calculé."""
+    ameesh_env = os.path.realpath(_ameesh_env_file())
+    agents = runner_agents or set()
+
+    def unit_name(name):
+        if not name:
+            return name
+        if _NUMERIC_UNIT.match(name):
+            return name
+        dsh = _DSH_SCOPE.match(name)
+        if dsh:
+            return "dsh-subprocess-%s.scope" % dsh.group(1)
+        stem, _, suffix = name.rpartition(".")
+        if not stem or suffix not in _UNIT_SUFFIXES:
+            return aliases("unit", name)
+        if stem in KEY_KNOWN_UNITS or name in KEY_KNOWN_UNITS:
+            return name
+        base, at, instance = stem.partition("@")
+        if at and base + "@" in RUNNER_UNIT_PREFIXES and (
+                not instance or instance in agents):
+            return name
+        return "%s.%s" % (aliases("unit", stem), suffix)
+
+    def var_name(name, prefix):
+        rest = name[len(prefix):]
+        if not rest or _VAR_SUFFIX.match(rest):
+            return name
+        return "%s_<%s>" % (prefix, aliases("var", name))
+
+    for provider in out["providers"].values():
+        prefix = provider["var"]
+        for holder in provider["processes"]:
+            holder["unit"] = unit_name(holder.get("unit"))
+            holder["vars"] = sorted({var_name(v, prefix) for v in holder.get("vars") or ()})
+        for entry in provider["units"]:
+            file = entry.pop("file", None)
+            entry["unit"] = unit_name(entry["unit"])
+            entry["timers"] = [unit_name(t) for t in entry.get("timers") or ()]
+            if file:
+                real = os.path.realpath(file)
+                entry["via"] = "EnvironmentFile:" + (
+                    "ameesh-env" if real == ameesh_env else aliases("file", real))
+    return out
 
 
 class KeyScanner:

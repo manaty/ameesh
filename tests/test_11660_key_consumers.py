@@ -47,6 +47,7 @@ class Fixture(unittest.TestCase):
         self.proc = os.path.join(self.tmp.name, "proc")
         self.units = os.path.join(self.tmp.name, "units")
         os.makedirs(self.units)
+        self.aliases = resources.KeyAliases(None, now=NOW)
         write(os.path.join(self.proc, "stat"), "cpu 0\nbtime %d\n" % BOOT)
         # l'exécuteur : porte la clé, dans son unité
         proc(self.proc, 100, env=["PATH=/bin", "DEEPSEEK_API_KEY=" + KEY],
@@ -67,19 +68,21 @@ class Fixture(unittest.TestCase):
         # Environment= dans un fragment, un service sans clé
         write(os.path.join(self.tmp.name, "env", "dsk.env"),
               "# clé\nexport DEEPSEEK_API_KEY='%s'\n" % KEY)
-        write(os.path.join(self.units, "ameesh-bilan.service"),
+        write(os.path.join(self.units, "ameesh-veille.service"),
               "[Service]\nEnvironmentFile=-%s\nExecStart=/bin/true\n"
               % os.path.join(self.tmp.name, "env", "dsk.env"))
-        write(os.path.join(self.units, "ameesh-bilan.timer"), "[Timer]\nOnCalendar=hourly\n")
-        write(os.path.join(self.units, "ameesh-autre.service.d", "cle.conf"),
+        write(os.path.join(self.units, "ameesh-veille.timer"), "[Timer]\nOnCalendar=hourly\n")
+        write(os.path.join(self.units, "ameesh-notify.service.d", "cle.conf"),
               '[Service]\nEnvironment="A=1" DEEPSEEK_API_KEY=%s\n' % KEY)
-        write(os.path.join(self.units, "ameesh-autre.service"), "[Service]\nExecStart=/bin/true\n")
+        write(os.path.join(self.units, "ameesh-notify.service"), "[Service]\nExecStart=/bin/true\n")
         write(os.path.join(self.units, "propre.service"),
               "[Service]\nEnvironment=DEEPSEEK_BASE_URL=https://x\n")
 
-    def scan(self):
+    def scan(self, **kw):
+        kw.setdefault("aliases", self.aliases)
+        kw.setdefault("runner_agents", {"impl"})
         return resources.key_consumers(now=NOW, proc_root=self.proc,
-                                       unit_dirs=[self.units])
+                                       unit_dirs=[self.units], **kw)
 
 
 class KeyConsumersTest(Fixture):
@@ -142,8 +145,8 @@ class KeyConsumersTest(Fixture):
     def test_unites_et_minuteries(self):
         units = self.scan()["providers"]["deepseek"]["units"]
         self.assertEqual([(u["unit"], u["via"].split(":")[0], u["timers"]) for u in units],
-                         [("ameesh-autre.service", "Environment", []),
-                          ("ameesh-bilan.service", "EnvironmentFile", ["ameesh-bilan.timer"])])
+                         [("ameesh-notify.service", "Environment", []),
+                          ("ameesh-veille.service", "EnvironmentFile", ["ameesh-veille.timer"])])
         self.assertEqual([u["in"] for u in units], ["drop-in", "unit"])
         self.assertEqual(units[1]["via"], "EnvironmentFile:file-1")
         self.assertNotIn("path", units[0])
@@ -202,36 +205,66 @@ class KeyConsumersTest(Fixture):
         self.assertNotIn(KEY, dumped)
 
     def test_secret_distinct_de_la_cle(self):
-        # revues B de cx2 et mty-amh-impl-06 (004770b7) : un autre secret
-        # dans un chemin EnvironmentFile, un nom d'unité, de minuterie, de
-        # scope n'est pas une valeur connue : identifiants sûrs, aucun chemin
-        other = "hunter2"
+        # revues B de cx2 et mty-amh-impl-06 (004770b7, f0adba26) : un autre
+        # secret dans un chemin, un nom d'unité, de minuterie, de scope, un
+        # mot alphabétique (ameesh-hunter), une instance d'exécuteur inconnue
+        # ou un suffixe de variable : pseudonymes stables, aucun chemin
+        other = "hunter"
         write(os.path.join(self.tmp.name, other, "env"), "DEEPSEEK_API_KEY=sk-autre\n")
         write(os.path.join(self.units, "job-%s.service" % other),
               "[Service]\nEnvironmentFile=%s\n" % os.path.join(self.tmp.name, other, "env"))
         write(os.path.join(self.units, "job-%s.timer" % other), "[Timer]\nOnCalendar=daily\n")
-        write(os.path.join(self.units, "ameesh-y@a%s.service" % other),
+        write(os.path.join(self.units, "ameesh-%s.service" % other),
               "[Service]\nEnvironment=DEEPSEEK_API_KEY=sk-autre\n")
         proc(self.proc, 601, env=["DEEPSEEK_API_KEY=" + KEY], argv=["python3"],
-             cgroup="0::/user.slice/dsh-subprocess-77-%s.scope\n" % "ab12")
+             cgroup="0::/user.slice/dsh-subprocess-77-ab12.scope\n")
         proc(self.proc, 602, env=["DEEPSEEK_API_KEY=" + KEY], argv=["python3"],
              cgroup="0::/user.slice/run-%s.scope\n" % other)
+        proc(self.proc, 603, env=["DEEPSEEK_API_KEY_%s=%s" % (other.upper(), KEY)],
+             argv=["python3"], cgroup="0::/a/ameesh-runner-agent@%s.service\n" % other)
         found = self.scan()
-        self.assertNotIn(other, json.dumps(found))
+        self.assertNotIn(other, json.dumps(found).lower())
         deepseek = found["providers"]["deepseek"]
-        units = {u["unit"] for u in deepseek["units"]}
-        self.assertTrue({"ameesh-autre.service", "ameesh-bilan.service"} <= units)
-        job = [u for u in deepseek["units"] if u["timers"] and u["unit"].startswith("other-")]
-        self.assertEqual(len(job), 1)
-        self.assertRegex(job[0]["unit"], r"^other-[0-9]+\.service$")
-        self.assertEqual(job[0]["timers"], [job[0]["unit"].replace(".service", ".timer")])
-        self.assertTrue(job[0]["via"].startswith("EnvironmentFile:file-"))
+        units = {u["unit"]: u for u in deepseek["units"]}
+        self.assertTrue({"ameesh-notify.service", "ameesh-veille.service"} <= set(units))
+        [job] = [u for u in deepseek["units"] if u["timers"] and u["unit"].startswith("unit-")]
+        self.assertRegex(job["unit"], r"^unit-[0-9]+\.service$")
+        self.assertEqual(job["timers"], [job["unit"].replace(".service", ".timer")])
+        self.assertRegex(job["via"], r"^EnvironmentFile:file-[0-9]+$")
         by_pid = {p["pid"]: p for p in deepseek["processes"]}
         self.assertEqual(by_pid[601]["unit"], "dsh-subprocess-77.scope")
-        self.assertRegex(by_pid[602]["unit"], r"^other-[0-9]+\.scope$")
+        self.assertRegex(by_pid[602]["unit"], r"^unit-[0-9]+\.scope$")
+        self.assertRegex(by_pid[603]["unit"], r"^unit-[0-9]+\.service$")
+        self.assertTrue(by_pid[603]["runner"])  # calculé avant le pseudonyme
+        self.assertRegex(by_pid[603]["vars"][0], r"^DEEPSEEK_API_KEY_<var-[0-9]+>$")
         self.assertEqual(by_pid[100]["unit"], "ameesh-runner-agent@impl.service")
         for entry in deepseek["units"]:
             self.assertEqual(set(entry), {"unit", "in", "via", "timers", "runner"})
+        # la résolution, sur l'hôte seulement
+        self.assertEqual(self.aliases.resolve(job["unit"][:-len(".service")]),
+                         "job-%s" % other)
+
+    def test_pseudonymes_stables_et_locaux(self):
+        # un pseudonyme survit d'un relevé à l'autre (fichier local 0600)
+        path = os.path.join(self.tmp.name, "state", "ameesh", "aliases.json")
+        write(os.path.join(self.units, "tiers.service"),
+              "[Service]\nEnvironment=DEEPSEEK_API_KEY=sk-autre\n")
+        first = self.scan(aliases=resources.KeyAliases(path, now=NOW))
+        write(os.path.join(self.units, "avant.service"),
+              "[Service]\nEnvironment=DEEPSEEK_API_KEY=sk-autre\n")
+        second = self.scan(aliases=resources.KeyAliases(path, now=NOW + 600))
+        name = lambda scan: sorted(u["unit"] for u in scan["providers"]["deepseek"]["units"]
+                                   if u["unit"].startswith("unit-"))
+        self.assertEqual(name(first), ["unit-1.service"])
+        self.assertEqual(name(second), ["unit-1.service", "unit-2.service"])
+        self.assertEqual(oct(os.stat(path).st_mode & 0o777), "0o600")
+        self.assertEqual(resources.KeyAliases(path).resolve("unit-2"), "avant")
+
+    def test_liste_fermee_dans_deploy(self):
+        deployed = {os.path.splitext(n)[0] if not n.endswith(".slice") else n
+                    for n in os.listdir(os.path.join(os.path.dirname(__file__), "..",
+                                                     "deploy", "systemd"))}
+        self.assertLessEqual(set(resources.KEY_KNOWN_UNITS), deployed)
 
     def test_jamais_la_valeur_ni_un_hachage(self):
         text = json.dumps(self.scan())
@@ -243,12 +276,13 @@ class KeyConsumersTest(Fixture):
 
     def test_proc_absent(self):
         out = resources.key_consumers(now=NOW, proc_root=os.path.join(self.tmp.name, "x"),
-                                      unit_dirs=[])
+                                      unit_dirs=[], aliases=self.aliases, runner_agents=set())
         self.assertEqual(out["providers"]["deepseek"]["processes"], [])
 
     def test_lecture_espacee(self):
         scanner = resources.KeyScanner(interval=600)
-        kw = {"proc_root": self.proc, "unit_dirs": [self.units]}
+        kw = {"proc_root": self.proc, "unit_dirs": [self.units],
+              "aliases": self.aliases, "runner_agents": {"impl"}}
         self.assertIsNotNone(scanner.read(NOW, **kw))
         self.assertIsNone(scanner.read(NOW + 300, **kw))
         self.assertIsNotNone(scanner.read(NOW + 600, **kw))
@@ -277,12 +311,21 @@ class DriftNamesHoldersTest(Fixture):
         scan = dict(self.scan(), host="ameesh-agents-3", sampled_ts=NOW)
         [alert] = self.drift([scan])
         kinds = [(h["kind"], h.get("pid") or h.get("unit")) for h in alert["key_holders"]]
-        self.assertEqual(kinds, [("process", 200), ("unit", "ameesh-autre.service"),
-                                 ("unit", "ameesh-bilan.service")])
+        self.assertEqual(kinds, [("process", 200), ("unit", "ameesh-notify.service"),
+                                 ("unit", "ameesh-veille.service")])
         self.assertIn("key holders outside the runner units: ameesh-agents-3 pid 200 "
                       "python3 (session-4.scope", alert["detail"])
-        self.assertIn("timer ameesh-bilan.timer", alert["detail"])
+        self.assertIn("timer ameesh-veille.timer", alert["detail"])
         self.assertNotIn(KEY, json.dumps(alert))
+
+    def test_pseudonyme_renvoie_a_l_hote(self):
+        write(os.path.join(self.units, "tiers.service"),
+              "[Service]\nEnvironment=DEEPSEEK_API_KEY=sk-autre\n")
+        scan = dict(self.scan(), host="ameesh-agents-3", sampled_ts=NOW)
+        [alert] = self.drift([scan])
+        self.assertIn("unit unit-1.service (Environment)", alert["detail"])
+        self.assertIn("resolved on that host", alert["detail"])
+        self.assertNotIn("tiers", json.dumps(alert))
 
     def test_sans_lecture_inchange(self):
         [alert] = self.drift([])
