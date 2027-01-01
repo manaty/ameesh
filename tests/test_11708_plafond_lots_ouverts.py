@@ -293,8 +293,9 @@ class CapTest(PgTestCase):
     def test_signed_owner_decision_proof(self):
         self.fill()
         signed = {"id": 77, "state": "answered", "project": "ameesh",
-                  "options": [{"key": "a", "label": "oui, open-lot:ameesh demande #77"},
-                              {"key": "b", "label": "non, pas de lot demande #77"}],
+                  "options": [{"key": "a", "label": "open-lot:ameesh demande #77"},
+                              {"key": "b",
+                               "label": "refuser open-lot:ameesh demande #77"}],
                   "answer": {"channel": "signed", "by": "human:owner", "option": "a"}}
 
         def attempt(view, title, proof=(True, ""), **kw):
@@ -326,7 +327,7 @@ class CapTest(PgTestCase):
             with self.subTest(title=title), \
                     self.assertRaises(work.WorkError) as caught:
                 attempt(view, title)
-            self.assertIn("does not request this creation", str(caught.exception))
+            self.assertIn("is not this creation", str(caught.exception))
         with self.assertRaises(work.WorkError):
             attempt(signed, "demande #77", proof=(False, "key revoked since"))
         self.assertEqual(self.count(), CAP)
@@ -341,13 +342,20 @@ class CapTest(PgTestCase):
 
     def test_owner_option_marker_is_exact(self):
         ok = open_lots_cap.owner_option_requests
-        self.assertTrue(ok("a) open-lot:ameesh Titre X", project="ameesh",
+        self.assertTrue(ok(" Open-lot:ameesh  Titre X ", project="ameesh",
                            title="titre  x"))
-        self.assertFalse(ok("open-lot:ameesh-dev Titre X", project="ameesh",
-                            title="Titre X"))
-        self.assertFalse(ok("reopen-lot:ameesh Titre X", project="ameesh",
-                            title="Titre X"))
-        self.assertFalse(ok("open-lot:ameesh", project="ameesh", title=""))
+        # revue #11708 : le libellé est la création, sans autre mot
+        for label in ("refuser open-lot:ameesh Titre X",
+                      "open-lot:ameesh Titre X : non",
+                      "oui open-lot:ameesh Titre X",
+                      "open-lot:ameesh-dev Titre X",
+                      "reopen-lot:ameesh Titre X",
+                      "open-lot:ameesh Titre"):
+            with self.subTest(label=label):
+                self.assertFalse(ok(label, project="ameesh", title="Titre X"))
+        self.assertFalse(ok("open-lot:ameesh ", project="ameesh", title=""))
+        self.assertEqual(open_lots_cap.owner_option_label("ameesh", " a  b "),
+                         "open-lot:ameesh a b")
 
     # -- les véhicules -------------------------------------------------------
     def test_vehicles_are_excluded_from_the_count_and_never_refused(self):

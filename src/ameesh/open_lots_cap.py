@@ -33,11 +33,12 @@ preuve est relue, puis attachée au journal du lot créé :
   le lot Nexlink bloqué du canon §4, sans nom de projet écrit ici, §7) ;
 * `owner` : une décision de l'owner signée (`owner:<décision>`, réponse
   signée, preuve revérifiée, non remplacée, posée sur le projet du plafond)
-  dont l'option signée **demande cette création** : son libellé porte le
-  marqueur `open-lot:<projet>` et le titre exact du lot (revue #11708 : une
-  décision sur un autre sujet, ou une option de refus, ne prouve rien). Le
-  libellé est couvert par la signature (`answer_digest`). Une décision ne
-  sert qu'une création. ameesh n'a pas de courrier signé distinct : la
+  dont l'option choisie et signée **est** la création : son libellé est
+  exactement `open-lot:<projet> <titre du lot>`, sans autre mot (revue
+  #11708 : une portée structurée, et le choix de cette option est l'accord
+  explicite ; « refuser open-lot:… » ou une décision sur un autre sujet ne
+  prouvent rien). Le libellé est couvert par la signature
+  (`answer_digest`). Une décision ne sert qu'une création. ameesh n'a pas de courrier signé distinct : la
   décision signée (`ameesh decide`) est ce message.
 
 Une preuve qui existe ne suffit pas (revue #11708) : l'énoncé du lot créé
@@ -198,14 +199,19 @@ def _fold(text) -> str:
     return " ".join(str(text or "").split()).casefold()
 
 
+def owner_option_label(project: str, title: str) -> str:
+    """Le libellé exact de l'option qui demande la création au plafond."""
+    return "%s%s %s" % (OPEN_LOT_MARKER, str(project or "").strip(),
+                        " ".join(str(title or "").split()))
+
+
 def owner_option_requests(label: str, *, project: str, title: str) -> bool:
-    """Le libellé de l'option signée demande la création de `title` dans
-    `project` : marqueur `open-lot:<projet>` et titre exact (espaces et
-    casse ignorés)."""
-    folded = _fold(label)
-    marker = re.search(r"(?<![\w/-])%s%s(?![\w.-])"
-                       % (re.escape(OPEN_LOT_MARKER), re.escape(_fold(project))), folded)
-    return bool(marker and _fold(title) and _fold(title) in folded)
+    """Le libellé de l'option signée est exactement la création de `title`
+    dans `project` (`open-lot:<projet> <titre>`, espaces et casse ignorés) :
+    aucun autre mot, donc ni refus ni condition."""
+    if not _fold(title) or not str(project or "").strip():
+        return False
+    return _fold(label) == _fold(owner_option_label(project, title))
 
 
 def _owner_decision_used(db, ref: str) -> int | None:
@@ -297,11 +303,11 @@ def verify(db, exception: CapException, *, source: str = "", project: str = "",
                       if option and o.get("key") == option), "")
         if not owner_option_requests(label, project=project, title=title):
             raise CapError(
-                "cap exception owner: the signed option of decision #%s does not request"
-                " this creation (its label must carry %s%s and the exact lot title %r;"
-                " ask: ameesh decide ask --option 'a:%s%s %s' ...)"
-                % (ref, OPEN_LOT_MARKER, project, " ".join(str(title or "").split()),
-                   OPEN_LOT_MARKER, project, " ".join(str(title or "").split())))
+                "cap exception owner: the signed option of decision #%s is not this"
+                " creation (its label must be exactly %r, nothing else; ask:"
+                " ameesh decide ask --option 'a=%s' ...)"
+                % (ref, owner_option_label(project, title),
+                   owner_option_label(project, title)))
         used = _owner_decision_used(db, ref)
         if used is not None:
             raise CapError("cap exception owner: decision #%s already opened lot #%d"
