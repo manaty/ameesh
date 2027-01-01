@@ -260,6 +260,55 @@ class KeyConsumersTest(Fixture):
         self.assertEqual(oct(os.stat(path).st_mode & 0o777), "0o600")
         self.assertEqual(resources.KeyAliases(path).resolve("unit-2"), "avant")
 
+    def test_table_locale_sans_la_cle(self):
+        # revues B de cx2 et mty-amh-impl-06 (99a3afd0) : une unité, un
+        # fichier d'environnement nommés avec la clé ; la table locale
+        # (chemin réel) ne reçoit que la forme masquée
+        path = os.path.join(self.tmp.name, "state", "ameesh", "aliases.json")
+        write(os.path.join(self.tmp.name, KEY, "env"), "DEEPSEEK_API_KEY=%s\n" % KEY)
+        write(os.path.join(self.units, "job-%s.service" % KEY),
+              "[Service]\nEnvironmentFile=%s\n" % os.path.join(self.tmp.name, KEY, "env"))
+        found = self.scan(aliases=resources.KeyAliases(path, now=NOW))
+        self.assertNotIn(KEY, json.dumps(found))
+        with open(path, encoding="utf-8") as fh:
+            stored = fh.read()
+        self.assertNotIn(KEY, stored)
+        self.assertIn("job-<masqué>", stored)
+
+    def test_table_partagee_sous_verrou(self):
+        # deux exécuteurs chargent la table avant l'écriture de l'autre :
+        # relecture sous verrou, pas de numéro réattribué ni d'écrasement
+        path = os.path.join(self.tmp.name, "state", "ameesh", "aliases.json")
+        first, second = (resources.KeyAliases(path, now=NOW),
+                         resources.KeyAliases(path, now=NOW))
+        with first:
+            self.assertEqual(first("unit", "foo"), "unit-1")
+        with second:
+            self.assertEqual(second("unit", "bar"), "unit-2")
+            self.assertEqual(second("unit", "foo"), "unit-1")
+        table = resources.KeyAliases(path)
+        self.assertEqual((table.resolve("unit-1"), table.resolve("unit-2")), ("foo", "bar"))
+
+    def test_table_sous_verrou_entre_processus(self):
+        path = os.path.join(self.tmp.name, "state", "ameesh", "aliases.json")
+        pids = []
+        for n in range(4):
+            pid = os.fork()
+            if pid == 0:  # pragma: no cover - enfant
+                code = 0
+                try:
+                    with resources.KeyAliases(path, now=NOW) as table:
+                        table("unit", "job-%d" % n)
+                except BaseException:
+                    code = 1
+                os._exit(code)
+            pids.append(pid)
+        for pid in pids:
+            self.assertEqual(os.waitpid(pid, 0)[1], 0)
+        table = resources.KeyAliases(path)
+        self.assertEqual(sorted(table.resolve("unit-%d" % n) for n in range(1, 5)),
+                         ["job-%d" % n for n in range(4)])
+
     def test_liste_fermee_dans_deploy(self):
         deployed = {os.path.splitext(n)[0] if not n.endswith(".slice") else n
                     for n in os.listdir(os.path.join(os.path.dirname(__file__), "..",

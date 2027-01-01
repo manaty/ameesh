@@ -1749,13 +1749,14 @@ def key_consumers(*, now: float | None = None, proc_root: str = platform.PROC,
             "var": prefix, "processes": shown, "units": units[:KEY_CONSUMERS_MAX],
             "truncated": max(0, len(procs) - len(shown))
                          + max(0, len(units) - KEY_CONSUMERS_MAX)}
-    if aliases is None:
-        aliases = KeyAliases(key_aliases_path(), now=out["scanned_ts"])
     if runner_agents is None:
         runner_agents = {r["agent"] for r in runner_cgroups() if r.get("agent")}
-    out = _scrub(_safe_identifiers(out, aliases, runner_agents), secrets)
-    aliases.save()
-    return out
+    # masquer AVANT de pseudonymiser : la table locale ne reçoit que des
+    # formes masquées, jamais une valeur de la clé (revues B sur 99a3afd0)
+    out = _scrub(out, secrets)
+    with (KeyAliases(key_aliases_path(), now=out["scanned_ts"])
+          if aliases is None else aliases) as table:
+        return _safe_identifiers(out, table, runner_agents)
 
 
 #: #11660 : ce qui remplace une valeur connue de la clé dans une métadonnée
@@ -1834,14 +1835,48 @@ class KeyAliases:
         self.path, self.now = path, time.time() if now is None else float(now)
         self.data: dict = {"next": {}, "aliases": {}}
         self.dirty = False
-        if path:
-            try:
-                with open(path, encoding="utf-8") as fh:
-                    data = json.load(fh)
-                if isinstance(data.get("aliases"), dict) and isinstance(data.get("next"), dict):
-                    self.data = data
-            except (OSError, ValueError, AttributeError):
-                pass
+        self._lock = None
+        self._load()
+
+    def _load(self) -> None:
+        if not self.path:
+            return
+        try:
+            with open(self.path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data.get("aliases"), dict) and isinstance(data.get("next"), dict):
+                self.data = data
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    def __enter__(self):
+        """Verrou exclusif (flock) autour de relecture, attribution et
+        écriture : les exécuteurs d'un même hôte partagent la table (revues
+        B de cx2 et mty-amh-impl-06 sur 99a3afd0). Sans verrou possible, la
+        table reste en mémoire pour ce relevé et n'est pas écrite."""
+        if not self.path:
+            return self
+        try:
+            import fcntl
+            os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+            fd = os.open(self.path + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self._lock = fd
+        except (ImportError, OSError):
+            self.path = None
+            return self
+        self.data = {"next": {}, "aliases": {}}
+        self._load()
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            self.save()
+        finally:
+            if self._lock is not None:
+                os.close(self._lock)  # libère le flock
+                self._lock = None
+        return False
 
     def __call__(self, kind: str, raw: str) -> str:
         key = "%s\0%s" % (kind, raw)
