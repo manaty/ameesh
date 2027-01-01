@@ -90,6 +90,14 @@ attendre() {
   done
   return 1
 }
+# Vrai si Patroni (clé /sync du DCS) tient le nœud pour synchrone : c'est ce
+# que l'API de bascule contrôle, un peu après pg_stat_replication.
+synchrone_dcs() {
+  docker exec "$PROJET-$HUB" /banc-source/patroni/patronictl list -f json 2>/dev/null \
+    | python3 -c 'import json,sys
+sys.exit(0 if any(m.get("Member") == sys.argv[1] and m.get("Role") == "Sync Standby"
+                  for m in json.load(sys.stdin)) else 1)' "$1"
+}
 leader_est() { [[ $(leader_dcs "${2:-$HUB}") == "$1" ]]; }
 synchrone_est() {
   [[ $(sql "$HUB" "SELECT count(*) FROM pg_stat_replication WHERE application_name='$1' AND state='streaming' AND sync_state='sync'" 2>/dev/null) == 1 ]]
@@ -447,7 +455,7 @@ chmod 755 /usr/local/bin/pg_ctlcluster'
   # En mode synchrone, Patroni ne bascule que vers un synchrone : deux
   # synchrones le temps de la bascule, sans fenêtre asynchrone.
   ctl edit-config --force --set synchronous_node_count=2 >/dev/null
-  attendre 60 bash -c "$(declare -f sql synchrone_est); PROJET='$PROJET'; HUB='$nouveau'; synchrone_est $HUB" \
+  attendre 60 synchrone_dcs "$HUB" \
     || echec "le hub n'est pas synchrone avant la bascule planifiée"
   ctl switchover --leader "$nouveau" --candidate "$HUB" --force >/dev/null
   attendre 90 leader_est "$HUB" || echec "bascule planifiée vers le hub refusée"
