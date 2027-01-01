@@ -1667,7 +1667,7 @@ redemarrer_agents() {
   etape "exécuteurs de $HOTE_AGENTS (${#restantes[@]}), arrêt prouvé avant chaque démarrage"
   # #11716 : le drain est posé à TOUS les runners de l'hôte d'abord, puis les
   # arrêts partent en parallèle et chacun est attendu avec sa borne : l'étape
-  # dure le plus long tour, plus la somme. Les unités spéciales (masquée
+  # dure le plus long tour, et non plus la somme. Les unités spéciales (masquée
   # active, désactivée active) suivent le même chemin d'arrêt prouvé.
   # #4358 : boucle indexée, `reporter_illisible` ajoute en fin de liste.
   for ((i = 0; i < ${#restantes[@]}; i++)); do
