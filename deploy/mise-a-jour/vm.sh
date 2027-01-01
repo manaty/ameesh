@@ -1635,6 +1635,69 @@ recharger_unite_arretee() {  # persona arrêtée au registre : recharge son unit
   return 0
 }
 
+# #11716 : une séquence interrompue entre l'arrêt prouvé et le démarrage
+# laisse une unité runner ACTIVÉE mais inactive ; le registre peut encore
+# dire idle (aucun exécuteur). Après un redémarrage et à chaque contrôle,
+# cette unité est démarrée, sauf arrêt exprès : persona `stopped` au registre
+# (#1131), agent retiré, mode non execute, ou unité disabled/masked. Les
+# unités d'un agent sont cherchées sous son nom ET ses alias (identité
+# systemd d'avant renommage). Échec : l'agent est nommé et rendu dans
+# UNITES_NON_DEMARREES.
+UNITES_NON_DEMARREES=()
+reconcilier_unites_runner() {
+  local liste candidates nom_agent s u etat active rc=0
+  UNITES_NON_DEMARREES=()
+  liste=$(lire_liste) || return $?
+  candidates=$(python3 -c 'import json,re,sys
+rows = json.loads(sys.stdin.read())
+host = sys.argv[1]
+seen = set()
+out = []
+for r in rows:
+    if r.get("host") != host or (r.get("mode") or "execute") != "execute":
+        continue
+    if r.get("retired_ts"):
+        continue
+    if (r.get("status") or "") == "stopped":
+        continue
+    name = r.get("name")
+    spellings = [name] + [str(a) for a in (r.get("aliases") or ()) if isinstance(a, str)]
+    for s in spellings:
+        if not isinstance(s, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", s):
+            continue
+        if s in seen:
+            continue
+        seen.add(s)
+        out.append("%s\t%s" % (name, s))
+print("\n".join(out))' "$HOTE_AGENTS" <<<"$liste") || return 1
+  while IFS=$'\t' read -r nom_agent s; do
+    [ -n "$s" ] || continue
+    u=$(unite_agents "$s")
+    etat=$(etat_unite_agents "$s") || etat=
+    case "$etat" in
+      enabled|enabled-runtime) ;;
+      *) continue ;;
+    esac
+    # Lecture de périmètre, écrite `--property=` pour la distinguer des
+    # lectures d'arrêt prouvé (`show -p ActiveState`) dans les journaux.
+    active=$(unite_systemctl "$u" show --property=ActiveState --value) || continue
+    [ "$active" = inactive ] || continue
+    if utilisateur_agents systemctl --user start "$u" \
+        && utilisateur_agents systemctl --user is-active --quiet "$u"; then
+      if [ "$nom_agent" != "$s" ]; then
+        echo "$nom_agent : unité $u activée mais inactive (ancien nom) — démarrée"
+      else
+        echo "$nom_agent : unité activée mais inactive — démarrée"
+      fi
+    else
+      echec_agent "$nom_agent" "unité $u activée mais inactive : le démarrage échoue"
+      UNITES_NON_DEMARREES+=("$nom_agent")
+      rc=1
+    fi
+  done <<<"$candidates"
+  return "$rc"
+}
+
 redemarrer_agents() {
   local noms p st avant ligne heure attendu tenu restantes i rc total
   local etat deja_pause detail pause_budget pause_auto pause_etrangere hors etat_unite
@@ -1969,6 +2032,14 @@ redemarrer_agents() {
       fi
     done <<<"$hors"
   fi
+  # #11716 : aucune unité runner activée ne reste inactive sans arrêt exprès
+  # (séquence interrompue entre stop et start, ou unité d'un agent renommé
+  # restée sous son ancien nom, que la boucle ci-dessus n'a pas menée).
+  if ! reconcilier_unites_runner; then
+    for p in ${UNITES_NON_DEMARREES[@]+"${UNITES_NON_DEMARREES[@]}"}; do
+      echecs_arret+=("$p")
+    done
+  fi
   if [ "${#non_verifiees[@]}" -gt 0 ]; then
     mapfile -t non_verifiees < <(printf '%s\n' "${non_verifiees[@]}" | sort)
     etape "WARNING: ${#non_verifiees[@]} persona(s) not checked (no lease before the restart, no sign of life): ${non_verifiees[*]}"
@@ -1990,7 +2061,7 @@ redemarrer_agents() {
     etape "ERREUR: unité(s) active(s) hors registre non redémarrée(s) : ${echecs_hors[*]} — elles restent sur l'ancien code"
   fi
   if [ "${#echecs_arret[@]}" -gt 0 ]; then
-    mapfile -t echecs_arret < <(printf '%s\n' "${echecs_arret[@]}" | sort)
+    mapfile -t echecs_arret < <(printf '%s\n' "${echecs_arret[@]}" | sort -u)
     etape "ERREUR: ${#echecs_arret[@]} agent(s) non redémarré(s) : ${echecs_arret[*]} — balayage poursuivi, les autres redémarrés"
   fi
   if [ "${#echecs[@]}" -gt 0 ]; then
@@ -2537,6 +2608,9 @@ verifier_fenetre_agents() {
 controler_agents() {
   local noms p ligne heure attendu detail pause hors echec=0 etat_unite st rc
   local menes=()
+  # #11716 : une unité activée mais inactive (séquence interrompue entre
+  # l'arrêt et le démarrage) est démarrée avant le contrôle, sauf arrêt exprès.
+  if ! reconcilier_unites_runner; then echec=1; fi
   etape "code installé sur $HOTE_AGENTS"
   releve_agents || { echo "relevé du code impossible" >&2; echec=1; }
   local runtime_sha

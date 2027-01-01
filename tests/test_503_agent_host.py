@@ -502,7 +502,7 @@ elif 'show' in args:
             print(lignes[0][3:] if lignes else '/absent-6528')
         else:
             print('')
-    elif 'ActiveState' in args:
+    elif 'ActiveState' in args or '--property=ActiveState' in args:
         if (state / ('failed-' + name)).exists(): print('failed')
         else: print('inactive' if stopped() else 'active')
     elif 'MainPID' in args:
@@ -805,8 +805,12 @@ class AgentHostTest(unittest.TestCase):
             return ''
         # #4239 : la sonde `UnitFileState` est une lecture de périmètre, pas
         # une opération d'unité ; elle ne compte pas dans le journal observé.
+        # #11716 : la lecture d'ActiveState de la réconciliation
+        # (`--property=`) est la même lecture de périmètre ; les lectures
+        # d'arrêt prouvé (`show -p ActiveState`) restent observées.
         lignes = [l for l in path.read_text().splitlines()
-                  if 'show -p UnitFileState' not in l]
+                  if 'show -p UnitFileState' not in l
+                  and 'show --property=ActiveState' not in l]
         return '\n'.join(lignes) + ('\n' if lignes else '')
 
     def operateur(self):
@@ -924,6 +928,65 @@ class AgentHostTest(unittest.TestCase):
         self.assertIn('hôte vérifié', p.stdout)
         self.assertNotIn('non vérifiée', p.stdout)
         self.assertIn('contrôles verts', p.stdout)
+
+    @unittest.skipUnless(platform.is_linux(), "preuve du venv vivant via /proc : Linux")
+    def test_controler_demarre_une_unite_active_inactive_apres_interruption(self):
+        """#11716 : séquence interrompue entre stop et start — l'unité
+        activée mais inactive est démarrée au contrôle suivant, sans attendre
+        un nouveau redémarrage."""
+        (self.state / 'stopped-dev9').touch()
+        p = self.run_vm('controler', agents=[self.agents[0]])
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn('--user start ameesh-runner-agent@dev9.service', self.starts())
+        self.assertFalse((self.state / 'stopped-dev9').exists())
+        self.assertIn('dev9 : unité activée mais inactive — démarrée', p.stdout)
+        self.assertIn('contrôles verts', p.stdout)
+
+    @unittest.skipUnless(platform.is_linux(), "preuve du venv vivant via /proc : Linux")
+    def test_controler_ne_relance_pas_une_unite_arretee_exprès(self):
+        """#11716 : l'arrêt exprès (persona `stopped` au registre) reste
+        respecté ; la réconciliation ne ressuscite pas un agent arrêté."""
+        (self.state / 'stopped-dev9').touch()
+        p = self.run_vm('controler', agents=[dict(self.agents[0], status='stopped')])
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn('--user start ameesh-runner-agent@dev9.service', self.starts())
+        self.assertTrue((self.state / 'stopped-dev9').exists())
+        self.assertNotIn('unité activée mais inactive', p.stdout)
+
+    def test_redemarrer_releve_une_unite_active_inactive_sous_son_ancien_nom(self):
+        """#11716 : agent renommé — l'unité systemd garde l'ancien nom (alias)
+        ; arrêtée entre stop et start, elle est retrouvée et démarrée par le
+        passage redemarrer suivant, et nommée si elle ne démarre pas."""
+        agent = dict(name='mty-impl-9', host='host-agents', mode='execute',
+                     status='idle', aliases=['dev9'])
+        (self.state / 'disabled-mty-impl-9').touch()
+        (self.state / 'stopped-mty-impl-9').touch()
+        (self.state / 'stopped-dev9').touch()
+        p = self.run_vm('redemarrer', agents=[agent])
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn('--user start ameesh-runner-agent@dev9.service', self.starts())
+        self.assertFalse((self.state / 'stopped-dev9').exists())
+        self.assertIn('mty-impl-9 : unité ameesh-runner-agent@dev9.service '
+                      'activée mais inactive (ancien nom) — démarrée', p.stdout)
+
+    def test_redemarrer_nomme_une_unite_active_qui_ne_demarre_pas(self):
+        """#11716 : une unité activée mais inactive dont le démarrage échoue
+        est nommée dans l'échec du redémarrage."""
+        agent = dict(name='mty-impl-9', host='host-agents', mode='execute',
+                     status='idle', aliases=['dev9'])
+        (self.state / 'disabled-mty-impl-9').touch()
+        (self.state / 'stopped-mty-impl-9').touch()
+        (self.state / 'stopped-dev9').touch()
+        unit = self.bin / 'systemctl'
+        unit.write_text(unit.read_text().replace(
+            "elif 'start' in args:\n",
+            "elif 'start' in args:\n    if name == 'dev9': sys.exit(1)\n"))
+        p = self.run_vm('redemarrer', agents=[agent])
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn('mty-impl-9 : unité ameesh-runner-agent@dev9.service '
+                      'activée mais inactive : le démarrage échoue', p.stderr)
+        self.assertIn('ERREUR: 1 agent(s) non redémarré(s) : mty-impl-9', p.stdout)
+        self.assertTrue((self.state / 'stopped-dev9').exists())
 
     @unittest.skipUnless(platform.is_linux(), "preuve du venv vivant via /proc : Linux")
     def test_controler_still_names_a_real_operator_pause(self):
