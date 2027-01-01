@@ -164,39 +164,25 @@ hors tour d'un agent qui garde un lot actionnable (attente de CI ou d'avis
 sur son propre lot) n'est pas de la capacité disponible, pas plus que la
 pause d'un budget.
 
-Une file vide n'est pas « rien à signaler ». Quand au moins `file.repos_part`
-(20 %) des agents réveillables d'un projet sont au repos depuis
-`file.repos_s` (30 min) et qu'aucun lot de découpage du projet n'a moins
-d'une heure, `ameesh debit --check` sort 2 et `capacity.alerts` nomme le
-projet et le geste. **Un passage qui conclut « rien à signaler » avec 20 % ou
-plus d'agents au repos est un défaut de son travail**, au même titre qu'une
-attente de plus de 2 h. Le geste dépend de l'état :
+#11707 (canon §4 signé le 01/01/2027) : **un agent libre dort**. Aucun lot
+n'est créé pour occuper un agent ou un forfait : ni lot de découpage, ni tâche
+de sous-usage, ni repli de l'auditeur. Quand au moins `file.repos_part` (20 %)
+des agents réveillables d'un projet sont au repos depuis `file.repos_s`
+(30 min), `ameesh debit --check` ne sort 2 que si un travail y attend, et
+`capacity.alerts` nomme le projet et le geste :
 
 - des lots démarrables existent : les confier (niveau 1, ligne « Idle
-  capacity ») ;
-- aucun lot de découpage : le pilote du projet doit en recevoir un (spec
-  `docs/design/3256-debit-file.md` §2.2, #4273) ; s'il manque, l'auditeur le
-  signale au pilote ;
-- un lot de découpage est sans mouvement depuis plus d'une heure (seules
-  comptent une note `roadmap:` de son pilote — préfixe `hold:`/`unhold:`
-  admis, #8198 — ou la création d'un lot qui le cite ; #7848, #8199 : une
-  note `hold:`/`unhold:` ordinaire ou de veille ne remet pas le compteur à
-  zéro) sans lot démarrable : le **repli** de la spec §2.2, geste de niveau 1
-  ci-dessous. Un lot créé depuis mais retenu par la garde d'empreinte ne
-  compte pas ; une `roadmap: rouverte` réarme le repli (#8388). Un lot que
-  seuls retiennent par l'empreinte des lots en attente humaine (les autres
-  bloqueurs attendant au plus un paquet depuis moins de 2 h) se lit à part
-  (`footprint_human_wait_lots`, « en attente humaine ») et ne fait pas sortir
-  `--check` 2 (#10982). L'attente d'un bloqueur est celle de ses lignes
-  d'attente du débit (`debit.footprint_waits`) : attente humaine, externe
-  (hold `attente owner|avatar|externe`), fenêtre datée non échue ou décision
-  signée le tiennent hors geste d'agent ; `hold_undeployed`, self-hold sans
-  décision ouverte et hold de pilote sur lot validé restent des gestes
-  d'agent, et une ligne d'agent l'emporte. Sans ligne, son état
-  `waiting_human` décide. Une fenêtre
-  d'observation non échue sur le lot tient ce repli jusqu'à son échéance
-  (#8199) ; une alerte `capacity.alerts` qui dure au-delà de l'heure porte
-  `fallback: true` et le courrier de repli part de lui-même (#8388).
+  capacity ») ; des paniers démarrables : les assigner ;
+- des lots sont retenus par la garde d'empreinte ou attendent un prérequis :
+  le geste porte sur le lot qui les retient. Un lot que seuls retiennent des
+  lots en attente humaine se lit à part (`footprint_human_wait_lots`, « en
+  attente humaine », #10982).
+
+Sans travail qui attend, la capacité au repos n'est pas une alerte : les agents
+dorment, les hôtes sont rendus par le drainage. Un plan de projet absent (aucune
+fiche sous `plan/<projet>/`) ou un canon illisible est l'alerte
+`roadmap_plan_missing`, poussée une fois à l'owner ; l'auditeur n'ouvre pas de
+lot à sa place.
 
 Une feuille de route notée épuisée (`roadmap: épuisée <projet>` sur le lot de
 découpage, seule ou comme raison d'un hold, fenêtre comprise : `hold: fenêtre :
@@ -220,7 +206,7 @@ le JSON plutôt que le texte.
 
 | # | Point | Commandes | Signe d'un problème |
 |---|---|---|---|
-| 0 | **Débit (en premier)** | `ameesh debit --json` (`--check` pour le code de sortie) | `slow_waits` non vide (attente de plus de 2 h sans geste) ; `device_holds` ou `undeployed_holds` non vides ; `external_reminders` (relances bureau/owner/tiers dues, #3498, #3773) ; `window_waits` (fenêtres d'observation en cours, #4235 : à suivre jusqu'à l'échéance, pas un goulot) ; `reviews_by_reviewer` (avis dus ; un relecteur en pause y est **nommé** et marqué `en pause : …`, le geste va au pilote) ; `idle_agents_with_work` ; `capacity.alerts` (20 % ou plus d'agents réveillables au repos depuis 30 min sans lot de découpage récent, #3256) et `capacity.plan_loss_at_reset` ; `ci.slow_runs` et `ci.slow_jobs` (le job macOS de 3 à 4 h avant #3198) |
+| 0 | **Débit (en premier)** | `ameesh debit --json` (`--check` pour le code de sortie) | `slow_waits` non vide (attente de plus de 2 h sans geste) ; `device_holds` ou `undeployed_holds` non vides ; `external_reminders` (relances bureau/owner/tiers dues, #3498, #3773) ; `window_waits` (fenêtres d'observation en cours, #4235 : à suivre jusqu'à l'échéance, pas un goulot) ; `reviews_by_reviewer` (avis dus ; un relecteur en pause y est **nommé** et marqué `en pause : …`, le geste va au pilote) ; `idle_agents_with_work` ; `capacity.alerts` (20 % ou plus d'agents réveillables au repos depuis 30 min alors qu'un travail attend, #3256, #11707) et `capacity.plan_loss_at_reset` ; `ci.slow_runs` et `ci.slow_jobs` (le job macOS de 3 à 4 h avant #3198) |
 | 1 | Agents bloqués, arrêtés ou à vide | `ameesh list`, `ameesh show <agent>`, `ameesh alerts --json` | `stopped_with_mail`, `idle_with_mail`, `dead_runner`, `host_not_ready` ; agent au repos avec un lot actionnable (`idle_actionable_lot`, niveau 1 : il relance) ; `critical_budget_pause` (urgent, L242b) : un orchestrateur, l'agent de conception ou un auditeur en pause budget |
 | 2 | Tours longs, sessions qui grossissent | `ameesh alerts --json`, `ameesh cost turns` | `long_turn`, `session_too_big`, `stale_lot` |
 | 3 | Forfaits | `ameesh accounts list` | capacité perdue à la prochaine remise à zéro (`plan_underused`), compte au seuil de rythme, compte forcé depuis longtemps |
@@ -867,7 +853,6 @@ FIN
 | orchestrateur muet avec du courrier | `agent-mail send <orchestrateur> "…"` | aucun |
 | « Idle with an actionable lot: … » (`idle_actionable_lot`, #408) : un agent au repos détient un lot `intake`/`build` et les réveils de son exécuteur (règle 1) sont restés sans effet | **relancer, pas seulement nommer** : `agent-mail send <agent> "…" --lot <lot>` (ce qui est attendu sur le lot, ou qu'il note pourquoi il ne peut pas avancer : `ameesh work note <lot> "hold: <raison>"`) ; exécuteur pas vivant : `ameesh resume <agent>` d'abord ; s'il ne peut pas prendre le lot : `ameesh work assign <lot> <agent>` | `ameesh work assign <lot> <ancien>` |
 | « Idle capacity: … » qui cite des lots ouverts sans agent, toujours vrai à son passage 30 min ou plus après le courrier (L165b) | `ameesh work assign <lot> <agent>` (un agent au repos de l'équipe du lot, le lot le plus prioritaire d'abord), puis `agent-mail send <agent> "…" --lot <lot>` pour le réveiller | `ameesh work assign <lot> <autre>` |
-| lot de découpage sans mouvement depuis plus d'une heure (seule une note `roadmap:` du pilote — préfixe `hold:`/`unhold:` admis — ou un lot créé qui le cite compte, #7848, #8199 ; une note `hold:`/`unhold:` ordinaire ou de veille ne compte pas ; un lot retenu par l'empreinte n'est pas du découpage produit ; une `roadmap: rouverte` réarme, #8388 ; une fenêtre d'observation non échue tient le repli jusqu'à son échéance) sans lot démarrable créé (`capacity.alerts`, `fallback: true`, repli de la spec #3256 §2.2) | créer lui-même les lots démarrables du projet, d'au plus une journée chacun, depuis la feuille de route citée par le lot de découpage : `ameesh work add --app <projet> --estimate <durée> …`, puis les nommer dans une note du lot de découpage ; il ne touche ni au code ni à la priorité des lots du pilote | `ameesh work close <lot>` |
 | dépense au-dessus de l'estimation | `ameesh budget set --per-hour X [--per-day Y] [--agent A]`, **uniquement vers le bas**, et seulement si la dépense de la fenêtre en cours reste sous le nouveau plafond | `ameesh budget set` à l'ancienne valeur, par un humain |
 | CI en file, réserve arrêtée ; ou réserve inactive | `"$AUDITEUR_RESERVE_DIR"/demarrer-reserve.sh` ou `arreter-reserve.sh` | le script inverse |
 | avis dû depuis plus de 2 h sur la tête gelée (`reviews_by_reviewer`) | relancer le relecteur avec la liste de ses avis dus (le débit la porte : `agent-mail send <relecteur> "…" --lot <lot>`) ; au repos, `ameesh resume <relecteur>` ; s'il est marqué `en pause : …`, ne pas le relancer : le pilote désigne un autre relecteur de la même famille ou attend la levée (`agent-mail send mesh-design …`) | le verdict rendu, la redésignation, ou la levée de la pause |
@@ -1186,6 +1171,12 @@ le fil du projet que lit le propriétaire.
   débit redevenu vert).
 * **Résumé hebdomadaire**, le lundi au premier passage après 08:00 : la mesure
   de son utilité.
+* **Relevé hebdomadaire à l'owner** (#11707, canon §4) : envoyé par le code du
+  tick (`ameesh auditor tick`, module `auditor_weekly`), une fois par semaine
+  ISO, à l'avatar de l'owner (courrier `info`) : lots ouverts par projet, part
+  de la gouvernance (bureau, orchestrateur, conception, auditeur) dans la valeur
+  des tours, heures d'hôtes allumés sans travail (séries de 30 min ou plus).
+  L'auditeur ne le recompose pas.
 * `agent-mail status "audit 14:00 : <une ligne>"` à la fin de chaque passage.
 
 ## Mesure de son utilité

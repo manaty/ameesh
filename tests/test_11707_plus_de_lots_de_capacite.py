@@ -1,0 +1,173 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""#11707 — plus aucun lot ouvert pour occuper la capacité (canon §4).
+
+Témoins :
+* un forfait sous-utilisé et des agents libres n'ouvrent aucun lot : ni
+  lot de découpage, ni tâche de sous-usage, ni repli de l'auditeur ;
+* un plan de projet absent (ou un canon illisible) donne l'alerte
+  `roadmap_plan_missing` à l'owner, et aucun lot ;
+* le relevé hebdomadaire de l'auditeur part une seule fois par semaine.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import time
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+from ameesh import auditor_weekly as weekly
+from ameesh import debit, file_decoupage as fd, mechanics, registry
+
+from .support import PgTestCase
+
+SETTINGS = mechanics.QueueFill(repos_part=0.20, repos_s=1800)
+
+
+def agent(name, *, idle=True, project="ameesh"):
+    return {"name": name, "mode": "execute", "status": "idle", "lease_live": True,
+            "lease_owner": "runner:h1", "unread": 0, "assigned_lot_id": None,
+            "active_lots": 0, "actionable_lots": 0 if idle else 1,
+            "projects": [project], "responsible": "human:alice"}
+
+
+def canon_with(*paths):
+    packages = [SimpleNamespace(fiche=SimpleNamespace(path=p, bundle_path=""))
+                for p in paths]
+    return SimpleNamespace(packages=packages)
+
+
+class IdleCapacityOpensNoLotTest(PgTestCase):
+    def setUp(self):
+        super().setUp()
+        for name in ("pilote", "dev0", "dev1", "auditeur"):
+            registry.upsert(self.db, name, harness="deepseek", host=self.cfg.host,
+                            cwd=self.tmp)
+        pilots = mock.patch("ameesh.alert_briefs.project_pilots",
+                            return_value=["pilote"])
+        pilots.start()
+        self.addCleanup(pilots.stop)
+        underused = mock.patch(
+            "ameesh.sous_utilisation.plan_underused",
+            return_value=[{"type": "plan_underused", "harness": "claude",
+                           "account": "primaire", "gauge": "seven_day",
+                           "resets_at": 1_900_000_000.0, "value": 73}])
+        underused.start()
+        self.addCleanup(underused.stop)
+
+    def test_underused_plan_and_idle_agents_open_no_lot_nor_mail(self):
+        state: dict = {}
+        t0 = time.time()
+        listing = [agent("dev0"), agent("dev1")]
+        for offset in (0, 1800, 3600 + 1800, 4 * 3600):
+            out = fd.run(None, self.db, now=t0 + offset, state=state,
+                         listing=listing, canons=[], settings=SETTINGS)
+            self.assertEqual([g for g in out if g["kind"] != "wake"], [], out)
+        self.assertEqual(self.db.query("SELECT count(*) AS n FROM work_items")[0]["n"], 0)
+        self.assertEqual(self.db.query(
+            "SELECT count(*) AS n FROM agent_mailbox"
+            " WHERE recipient IN ('pilote', 'auditeur')")[0]["n"], 0)
+
+    def test_the_fallback_and_underuse_paths_are_gone(self):
+        for name in ("fallbacks_from_capacity", "underuse_task", "_create",
+                     "body_of", "refuse_exhaustion", "date_hold"):
+            self.assertFalse(hasattr(fd, name), name)
+
+    def test_idle_capacity_without_waiting_work_raises_no_capacity_alert(self):
+        entry = {"idle": 2, "basket_lots": [], "startable_lots": [],
+                 "footprint_lots": [], "prerequisite_lots": [], "decoupage": None}
+        gesture = debit._capacity_gesture("ameesh", entry)
+        self.assertNotIn("l'ouvrir au pilote", gesture)
+        self.assertNotIn("crée les lots", gesture)
+
+
+class PlanAlertTest(unittest.TestCase):
+    LISTING = [agent("dev0"), agent("nx0", project="nexlink")]
+
+    def test_missing_plan_is_one_owner_alert_per_project_never_a_lot(self):
+        alerts = fd.plan_alerts(None, self.LISTING,
+                                [canon_with("plan/ameesh/ameesh-1.md")])
+        self.assertEqual([(a["type"], a["project"]) for a in alerts],
+                         [("roadmap_plan_missing", "nexlink")])
+        self.assertEqual(alerts[0]["responsible"], "human:alice")
+        self.assertIn("absent", alerts[0]["detail"])
+        self.assertIn("plan/nexlink/", alerts[0]["detail"])
+
+    def test_nested_bundle_path_counts_as_a_plan(self):
+        alerts = fd.plan_alerts(None, self.LISTING,
+                                [canon_with("plan/ameesh/a.md",
+                                            "knowledge/plan/nexlink/b.md")])
+        self.assertEqual(alerts, [])
+
+    def test_unreadable_canon_alerts_every_project(self):
+        alerts = fd.plan_alerts(None, self.LISTING, [], canon_error="OSError: boom")
+        self.assertEqual(sorted(a["project"] for a in alerts), ["ameesh", "nexlink"])
+        self.assertTrue(all("unreadable" in a["detail"] for a in alerts))
+
+    def test_no_canon_configured_says_nothing(self):
+        self.assertEqual(fd.plan_alerts(None, self.LISTING, []), [])
+
+
+class WeeklyFiguresTest(unittest.TestCase):
+    def test_week_of_is_the_iso_week_and_its_monday(self):
+        now = dt.datetime(2027, 1, 1, 17, 0, tzinfo=dt.timezone.utc).timestamp()
+        week, start = weekly.week_of(now)
+        self.assertEqual(week, "2026-W53")
+        self.assertEqual(start, dt.datetime(2026, 12, 28,
+                                            tzinfo=dt.timezone.utc).timestamp())
+
+    def test_idle_hours_count_only_runs_of_30_minutes(self):
+        s = weekly.SLOT_S
+        slots = ([(i * s, False) for i in range(2)] + [(2 * s, True)]
+                 + [(i * s, False) for i in range(3, 9)]
+                 # un trou de publication coupe la série
+                 + [(20 * s, False), (21 * s, False)])
+        self.assertAlmostEqual(weekly.idle_runs_hours(slots), 1.0)
+
+    def test_body_names_the_three_figures(self):
+        body = weekly.body_of({
+            "week": "2026-W53", "since": 0.0, "until": 7 * 86400.0,
+            "open_lots": {"ameesh": 26, "nexlink": 22},
+            "governance": {"share": 0.53, "governance_usd": 53.0, "total_usd": 100.0},
+            "idle_host_hours": {"h1": 2.5, "h2": 0.0}, "idle_host_hours_total": 2.5})
+        self.assertIn("ameesh 26, nexlink 22 (total 48)", body)
+        self.assertIn("53 %", body)
+        self.assertIn("2.5 h (h1 2.5 h)", body)
+
+
+class WeeklySendTest(PgTestCase):
+    def setUp(self):
+        super().setUp()
+        for name in ("auditeur", "bureau"):
+            registry.upsert(self.db, name, harness="claude", host=self.cfg.host,
+                            cwd=self.tmp)
+        self.db.execute("UPDATE agent_registry SET responsible = 'human:alice'")
+        self.db.execute("UPDATE agent_registry SET releve = 'preference'"
+                        " WHERE name = 'bureau'")
+
+    def sent(self):
+        return self.db.query("SELECT recipient, body FROM agent_mailbox"
+                             " WHERE sender = 'auditeur' ORDER BY id")
+
+    def test_sent_once_per_week_to_the_owner_avatar(self):
+        monday = dt.datetime(2027, 1, 4, 8, tzinfo=dt.timezone.utc).timestamp()
+        first = weekly.send(self.db, auditor="auditeur", now=monday)
+        self.assertEqual(first["week"], "2027-W01")
+        self.assertEqual(first["recipient"], "bureau")
+        for hours in (1, 30, 6 * 24):
+            self.assertIsNone(weekly.send(self.db, auditor="auditeur",
+                                          now=monday + hours * 3600))
+        self.assertEqual(len(self.sent()), 1)
+        self.assertIn("Relevé hebdomadaire 2027-W01", self.sent()[0]["body"])
+        nxt = weekly.send(self.db, auditor="auditeur", now=monday + 7 * 86400)
+        self.assertEqual(nxt["week"], "2027-W02")
+        self.assertEqual(len(self.sent()), 2)
+
+    def test_dry_run_sends_nothing(self):
+        out = weekly.send(self.db, auditor="auditeur", now=time.time(), dry_run=True)
+        self.assertTrue(out["dry_run"])
+        self.assertEqual(self.sent(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

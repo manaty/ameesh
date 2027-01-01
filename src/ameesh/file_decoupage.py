@@ -2,22 +2,29 @@
 """#3256 A : remplir la file — le lot de découpage (spec
 docs/design/3256-debit-file.md §2, canon §4).
 
-Le 28/10, 32 agents sur une quarantaine étaient au repos, `idle_capacity`
+**#11707 (canon §4 signé le 01/01/2027, #275656)** : un agent libre dort ;
+aucun lot n'est créé pour occuper un agent ou un forfait. Ce module n'ouvre
+donc plus de lot de découpage, n'envoie plus la tâche de sous-usage (#11296),
+ni le refus d'une note d'épuisement, ni le repli de l'auditeur (#8388). Un
+plan de projet absent (aucune fiche sous `plan/<projet>/`) ou illisible est
+l'alerte `roadmap_plan_missing` à l'owner (`plan_alerts`), jamais un lot. Ce
+qui suit décrit le lot de découpage encore ouvert d'avant cette règle, lu
+jusqu'à sa clôture (sommeil, réveil, note périmée, revue de hold).
+
+Historique. Le 28/10, 32 agents sur une quarantaine étaient au repos, `idle_capacity`
 relevait 0 lot démarrable, et aucun rôle n'avait pour tâche de remplir la
-file. Ce module est ce geste, déterministe (§7 du canon), joué par la passe
+file. Ce module était ce geste, déterministe (§7 du canon), joué par la passe
 `take` du notifieur :
 
-* **déclencheur** : dans un projet, au moins `file.repos_part` des agents
-  réveillables sont au repos et le projet n'a aucun lot démarrable, sans
-  interruption depuis `file.repos_s` (bloc mécanique du canon, `mechanics`).
-  Bloc absent : rien ne se déclenche ;
-* **geste** : un lot `evolution` P1 « Découper la feuille de route de
-  <projet> : des lots démarrables pour N agents », assigné au pilote du
-  projet ; un seul ouvert par projet (`source` = `file-decoupage:<projet>`,
-  verrou consultatif de transaction) ;
-* **repli** : une heure après sa création sans lot démarrable du projet créé
-  depuis, l'auditeur reçoit UN courrier (marque `repli auditeur` sur le lot)
-  et crée les lots au niveau 1 ;
+* **déclencheur** (suivi dans l'état, sans geste depuis #11707) : dans un
+  projet, au moins `file.repos_part` des agents réveillables sont au repos et
+  le projet n'a aucun lot démarrable, sans interruption depuis `file.repos_s`
+  (bloc mécanique du canon, `mechanics`). Bloc absent : rien ne se déclenche ;
+* **geste** (retiré, #11707) : un lot `evolution` P1 « Découper la feuille de
+  route de <projet> », assigné au pilote du projet (`source` =
+  `file-decoupage:<projet>`) ;
+* **repli** (retiré, #11707) : l'auditeur recevait un courrier et créait les
+  lots une heure après ;
 * **feuille de route épuisée** : une note `roadmap: épuisée <projet>` sur le
   lot de découpage ouvert met en sommeil les agents d'exécution au repos du
   projet (pause opérateur posée par `ameesh:file-decoupage`, l'humain
@@ -108,21 +115,10 @@ courrier toutes les quelques minutes, son dernier tour ne dit pas son repos.
   #3845, branche `integration/**`, titre de porteur horaire) ne sont ni des
   créations ni des livraisons à réexaminer : ils ne rendent pas la note
   périmée.
-* **#11296, une correction et non un constat** : quand `plan_underused` et
-  la capacité au repos du projet sont vrais en même temps, le pilote reçoit
-  sur le lot de découpage ouvert une tâche bornée « produire N lots
-  démarrables » (N = agents au repos), au plus une fois par fenêtre de
-  forfait et par projet (marque `underuse task:` au journal). Une note
-  `roadmap: épuisée` n'est pas recevable tant qu'un lot d'intake sans
-  preneur existe (sans assignee, ou réservé à un exécutant externe) :
-  `roadmap_exhausted` n'est pas émis et le pilote reçoit, une fois par note,
-  la tâche d'en sortir la part code (marque `exhausted note refused:`). Le
-  sommeil des agents en trop garde son cours.
-* **#11640, hold sans lot cité** : un hold de découpage non daté qui ne
-  cite aucun lot (hors exécutant externe), alors qu'aucune tâche de sous-usage n'est due, est
-  rangé d'office en fenêtre datée (`split hold window:`, réveil armé à
-  l'heure où la tâche peut repartir, au plus 24 h) ; le pilote peut découper
-  plus tôt, son propre réveil armé fait foi.
+* **#11296, #11640** (retirés, #11707) : la tâche bornée « produire N lots
+  démarrables » sur forfait sous-utilisé, le refus d'une note d'épuisement
+  tant qu'un lot d'intake attend, et la datation d'office d'un hold jusqu'à
+  la prochaine tâche de sous-usage.
 """
 from __future__ import annotations
 
@@ -135,7 +131,6 @@ from . import sous_utilisation as su
 from . import work
 from . import work_lifecycle as lifecycle
 from .agent_pause import FILE_DECOUPAGE_ACTOR as SLEEP_ACTOR
-from .roles import AUDITOR_ROLES
 
 #: identité du lot de découpage d'un projet (un seul ouvert)
 SOURCE_PREFIX = "file-decoupage:"
@@ -158,8 +153,6 @@ RECOVERY_NOTE_PREFIX = "split child source recovered:"
 DECOUPAGE_ACTOR = SLEEP_ACTOR
 #: repli de l'auditeur : une heure après le dernier mouvement (§2.2, 3)
 FALLBACK_S = 3600.0
-#: marque du repli, posée une fois sur le lot de découpage
-FALLBACK_MARK = "repli " + AUDITOR_ROLES[0]
 #: #8198 : le pilote écrit sa raison sous `hold:` (et la levée sous
 #: `unhold:`), et la sentinelle de feuille de route vit dans cette raison :
 #: `hold: roadmap: épuisée nexlink — …`. Le préfixe de retenue est donc
@@ -260,11 +253,6 @@ _ARTIFACT_NOTE_RE = re.compile(
     r"^\S+\s+([A-Za-z0-9_.:@-]+)\s+sha256:([0-9a-fA-F]{8,64})\b")
 #: état du notifieur : `{projet: début de la condition}`
 STATE_KEY = "queue_fill"
-#: #9569 : refus déjà journalisé par projet (une ligne par épisode, pas par
-#: passe tant qu'un hold ou le gel tient)
-REFUSED_KEY = "queue_fill_refused"
-
-
 def is_sleep_reason(reason) -> bool:
     """#4525 : la raison est-elle exactement celle du sommeil automatique ?
 
@@ -1180,59 +1168,6 @@ def sleeping_projects(listing: list) -> set:
             out.add(project)
     return out
 
-
-def body_of(project: str, item: Measure, since_ts: float, now: float,
-            losses: list) -> str:
-    lines = [
-        "Lot de découpage (#3256 A, canon §4) : la file de %s est vide alors que la "
-        "capacité est là." % project,
-        "",
-        "Mesure : %d agent(s) réveillable(s) au repos sur %d (%d %%), depuis %s, "
-        "sans lot démarrable : %s." % (
-            len(item.idle), len(item.wakeable), round(100 * item.share()),
-            su._duration(now - since_ts), ", ".join(item.idle)),
-    ]
-    if losses:
-        lines.append("Quota perdu au reset si rien ne change : %s." % "; ".join(losses))
-    lines += [
-        "Feuille de route : le plan du projet dans le canon (fiches WorkPackage "
-        "sous `plan/%s/`) et les décisions owner (`ameesh decide`)." % project,
-        "",
-        "Attendu du pilote : des lots démarrables, d'au plus une journée chacun et de "
-        "classe conforme au §1 du canon, pour %d agent(s) ; ce lot se ferme quand la "
-        "file en compte assez. Rien à découper : notez « %s %s » avec sa source "
-        "(seule ou comme raison d'un hold, fenêtre comprise : « hold: fenêtre : "
-        "roadmap: épuisée <projet> … ») et laissez ce lot ouvert (les agents en trop passent en sommeil jusqu'au "
-        "prochain lot démarrable, l'owner reçoit une alerte). Pour rouvrir : notez "
-        "« %s %s » sur ce lot, le sommeil est levé à la passe suivante." % (
-            len(item.idle), EXHAUSTED_PREFIX, project, REOPENED_PREFIX, project),
-        "Repli : sans lot démarrable créé dans l'heure, l'%s crée les lots."
-        % AUDITOR_ROLES[0],
-    ]
-    return "\n".join(lines)
-
-
-def _losses(db, now: float) -> list:
-    """« claude/primaire five_hour 78 % » : la part de fenêtre perdue au reset
-    si rien ne change, par jauge de compte de forfait (`Gauge.expiring`, L74) ;
-    vide si illisible."""
-    out = []
-    try:
-        gauges = su.latest_account_gauges(db, now)
-    except Exception:  # noqa: BLE001 - le corps se passe de la perte
-        return out
-    for (harness, account), items in sorted(gauges.items(), key=lambda kv: str(kv[0])):
-        for gauge, _observed in items:
-            try:
-                lost = su.expiring(gauge, now)
-            except Exception:  # noqa: BLE001
-                continue
-            if lost and lost[1] > 0:
-                out.append("%s/%s %s %d %%" % (harness, account or "default", gauge.key,
-                                               round(100 * float(lost[1]))))
-    return out[:6]
-
-
 def _open_split(db, project: str):
     """Le lot de découpage ouvert du projet, jamais un enfant qui aurait
     hérité de la source exacte (#10708) ; un enfant plus ancien ne bloque pas
@@ -1252,361 +1187,6 @@ def _open_split(db, project: str):
             if found is None or int(candidate["id"]) < int(found["id"]):
                 found = candidate
     return found
-
-
-def _create(cfg, db, project: str, item: Measure, since_ts: float, now: float, *,
-            listing: list, canons, actor: str) -> dict:
-    """Crée le lot de découpage, assigné au pilote, sous un verrou par projet :
-    deux passes concurrentes n'en ouvrent qu'un."""
-    from . import alert_briefs
-    pilots = alert_briefs.project_pilots(project, listing, cfg=cfg, db=db, canons=canons)
-    pilot = pilots[0] if pilots else None
-    source = source_of(project)
-    with db.transaction() as tx:
-        tx.query("SELECT pg_advisory_xact_lock(hashtextextended(lower(%s), 0))",
-                 (source,))
-        existing = _open_split(tx, project)
-        if existing is not None:
-            return {"lot": int(existing["id"]), "created": False}
-        # #9569 : le gel de la file et l'attente motivée du pilote sont relus
-        # sous le verrou de la porte, dans la transaction qui écrit le lot :
-        # aucune création ne se glisse entre l'aperçu de la passe et l'INSERT.
-        creation_gate.assert_clear(tx, hold_project=project, cfg=cfg, now=now)
-        created = storage.of(tx).work.add(
-            type="evolution", source=source, app=project,
-            title=title_of(project, len(item.idle)),
-            body=body_of(project, item, since_ts, now, _losses(tx, now)),
-            issue_ref=None, workstream=None, assignee=None, budget_usd=None,
-            note="created (#3256 A: %d/%d agents idle, no startable lot)"
-                 % (len(item.idle), len(item.wakeable)),
-            actor=actor, priority=1)
-    lot = int(created["id"])
-    out = {"lot": lot, "created": True, "pilot": pilot}
-    if pilot:
-        try:
-            work.assign(db, lot, pilot, actor=actor)
-        except Exception as exc:  # noqa: BLE001 - le lot reste ouvert, le pilote le voit
-            out["assign_error"] = "%s: %s" % (type(exc).__name__, str(exc)[:160])
-        else:
-            # #4756 : une attribution sans erreur qui n'a pas posé l'assigné
-            # (file d'équipe, #540) est aussi un refus.
-            row = work.get(db, lot) or {}
-            if (row.get("assignee") or "").strip() != pilot:
-                out["assign_error"] = "not assigned (now: %s)" % (
-                    (row.get("assignee") or "").strip() or "nobody")
-    else:
-        # #4965 : sans pilote, l'attribution n'est pas tentée ; le refus est
-        # tout de même dit au journal du lot, avec sa raison.
-        out["assign_error"] = "aucun pilote disponible"
-    if out.get("assign_error"):
-        _tell_refusal(db, lot, project, pilot, out["assign_error"], actor=actor)
-    return out
-
-
-def _tell_refusal(db, lot: int, project: str, pilot: str | None, why: str, *,
-                  actor: str) -> None:
-    """#4756 : un refus d'attribution du lot de découpage est dit au pilote
-    (courrier et journal du lot) au lieu de rester dans le rendu du passage ;
-    sans pilote, le journal le dit et le repli de l'auditeur suit."""
-    from . import mail
-    text = ("lot de découpage #%d de %s non attribué au pilote %s : %s"
-            % (lot, project, pilot or "(aucun)", why))
-    if pilot:
-        mail.send(db, actor, pilot,
-                  "%s. Prenez-le (ameesh work assign %d %s) ou dites qui le prend ; "
-                  "il n'est pas pris par un exécutant au repos (#4756)."
-                  % (text, lot, pilot),
-                  work_item_id=str(lot), idempotency_key="file-decoupage-refus-%d" % lot)
-    work.note(db, lot, text, actor=actor)
-
-
-#: la note d'attribution d'un lot qui n'avait pas d'assigné (`work.assign`)
-TAKEN_FROM_NOBODY = "(before: nobody)"
-
-
-def _note_ts(row) -> float:
-    """L'instant d'une ligne du journal (`created_ts`) ou d'une lecture SQL
-    (`at_ts`) ; 0.0 sans date."""
-    return float((row or {}).get("created_ts")
-                 or (row or {}).get("at_ts") or 0.0)
-
-
-def last_reopened(notes: list, project: str) -> dict | None:
-    """#8388 : la dernière note `roadmap: rouverte <projet>`, ou None.
-
-    C'est le geste qui réarme le repli : une marque antérieure à cet
-    événement ne compte plus, et le délai du repli court depuis lui. L'ordre
-    du journal (`id`, monotone) fait foi, pas l'horloge."""
-    found = None
-    for row in _roadmap_order(notes):
-        match = REOPENED_RE.match(str((row or {}).get("note") or ""))
-        if match and match.group(1).strip(".,;:") == project:
-            found = row
-    return found
-
-
-def last_movement(split: dict, notes: list, lots: list) -> float:
-    """#7848/#8199 : le dernier mouvement utile du lot de découpage.
-
-    Seule une note `roadmap:` de son assigné — le préfixe `hold:`/`unhold:`
-    est déjà admis par `roadmap_notes` — ou un lot créé qui cite `#<id>`
-    compte ; une note de retenue ordinaire ou de veille ne remet pas le
-    délai à zéro. Jamais avant la création du lot : une date incohérente ne
-    rajeunit rien."""
-    start = float(split.get("created_ts") or 0.0)
-    moved = start
-    assignee = str(split.get("assignee") or "").strip()
-    for row in _roadmap_order(notes):
-        actor = str((row or {}).get("actor") or "").strip()
-        if assignee and actor != assignee:
-            continue
-        moved = max(moved, _note_ts(row))
-    ident = int(split["id"])
-    cited = re.compile(r"#%d(?!\d)" % ident)
-    for lot in lots or ():
-        if int((lot or {}).get("id") or 0) == ident:
-            continue
-        created = float((lot or {}).get("created_ts") or 0.0)
-        if created < start:
-            continue
-        text = " ".join(str((lot or {}).get(key) or "")
-                        for key in ("title", "body", "source"))
-        if cited.search(text):
-            moved = max(moved, created)
-    return moved
-
-
-def split_since(split: dict, notes: list, lots: list, project: str) -> tuple:
-    """#8388 : `(départ du délai du repli, id de la réouverture)`.
-
-    Le délai court depuis le dernier mouvement utile ou la dernière
-    réouverture, jamais depuis la seule création d'un sentinelle ancien ;
-    c'est aussi le début du compte des lots que le découpage a produits.
-    La réouverture est rendue par son `id` : c'est lui qui décide si une
-    marque de repli est antérieure (`_fallback`), sans dépendre d'une
-    horloge."""
-    reopened = last_reopened(notes, project)
-    return (max(float(split.get("created_ts") or 0.0),
-                last_movement(split, notes, lots), _note_ts(reopened)),
-            int((reopened or {}).get("id") or 0))
-
-
-def _created_since(db, lots: list, project: str, split: dict, waits: dict, *,
-                   since: float | None = None, footprint: dict | None = None) -> list:
-    """Les lots du projet arrivés démarrables depuis le dernier mouvement du
-    lot de découpage (`since`, #8388 ; son seul `created_ts` avant) :
-    créés depuis, qu'aucune attente ni la garde d'empreinte ne retient, et
-    créés SANS assigné — encore sans assigné, ou pris depuis
-    (`assigned to … (before: nobody)`).
-
-    Un lot créé déjà assigné n'est pas passé par la file ; un lot retenu par
-    empreinte n'est pas un lot démarrable produit (#8388, même lecture que
-    le débit #4561/#4699) : le compter laissait le repli muet pendant que
-    tous les lots créés attendaient un bloqueur."""
-    from . import projects as projects_mod
-    start = float(since if since is not None
-                  else (split.get("created_ts") or 0.0))
-    footprint = footprint or {}
-    out = []
-    for lot in lots:
-        ident = int(lot["id"])
-        if (ident == int(split["id"]) or ident in waits or ident in footprint
-                or projects_mod.lot_project(lot) != project
-                or float(lot.get("created_ts") or 0.0) < start):
-            continue
-        if not (lot.get("assignee") or "").strip():
-            out.append(ident)
-            continue
-        taken = work.events_noted(db, ident, "assigned to")
-        if any(TAKEN_FROM_NOBODY in (row.get("note") or "") for row in taken):
-            out.append(ident)
-    return out
-
-
-def _observation_until(db, lot: int, now: float, *, cfg=None) -> float | None:
-    """#8199 : l'échéance d'une fenêtre d'observation non échue sur le lot.
-
-    La lecture est celle du débit (`planned_waits.active_holds` sur le journal
-    ciblé du lot, puis `open_window`) : une seule règle pour les deux replis.
-    Une lecture en échec ne devine rien — pas de fenêtre — et le repli garde
-    son cours."""
-    from . import planned_waits
-    try:
-        events = list(storage.of(db).progress.lot_hold_events(
-            [int(lot)], planned_waits.HOLD_NOTE_PATTERNS))
-        holds = planned_waits.active_holds(db, events, cfg=cfg)
-    except Exception:  # noqa: BLE001 - lecture nommée ailleurs, sens sûr
-        return None
-    return planned_waits.open_window(holds.get(int(lot)), now, events=events)
-
-
-def _fallback(db, project: str, split: dict, created: list, now: float, *,
-              since_ts: float, reopened_id: int = 0, actor: str,
-              listing: list, canons=None, cfg=None, startable=(),
-              auditor: str | None = None) -> dict | None:
-    """Repli (§2.2, 3) : un seul courrier à l'auditeur par silence, marqué
-    sur le lot.
-
-    #7661 : l'auditeur est l'agent dont la fiche du canon déclare le rôle
-    (`roles: [auditeur]`), jamais un nom de persona. Sans ce rôle, le repli
-    n'a pas de destinataire : rien n'est inventé et rien n'est marqué.
-    #8199 : une fenêtre d'observation non échue sur le lot tient le repli
-    jusqu'à son échéance — le pilote a daté l'attente.
-    #8388 : le délai court depuis `since_ts` (dernier mouvement ou dernière
-    réouverture), jamais depuis la seule création d'un sentinelle ancien.
-    Une marque de repli dont l'`id` est antérieur à `reopened_id` ne compte
-    plus : une `roadmap: rouverte` réarme le repli. La clé d'idempotence
-    porte l'id de réouverture, donc les deux déclencheurs (passe de
-    découpage, alerte de capacité) adressent le même courrier. Le corps est
-    constant pour une même époque : une réponse perdue est rejouée sans
-    changer le texte. Un lot démarrable qui attend encore un preneur tient
-    le repli : le découpage a produit du travail."""
-    from . import alert_briefs, mail
-    lot = int(split["id"])
-    since_ts = float(since_ts)
-    if created or startable or now - since_ts < FALLBACK_S:
-        return None
-    # #9569 : une attente motivée du pilote sur le lot de découpage suspend
-    # le repli vers l'auditeur. Une autorité illisible refuse (sens sûr).
-    try:
-        if creation_gate.project_hold(db, project, cfg=cfg, now=now) is not None:
-            return None
-    except creation_gate.CreationRefused:
-        return None
-    if _observation_until(db, lot, now, cfg=cfg) is not None:
-        return None
-    marks = work.events_noted(db, lot, FALLBACK_MARK)
-    if any(int((row or {}).get("id") or 0) > int(reopened_id)
-           for row in marks):
-        return None
-    if auditor is None:
-        names = alert_briefs.auditors(listing, canons)
-        if not names:
-            return None
-        auditor = names[0]
-    body = ("Repli du lot de découpage #%d (#3256 A, canon §4) : sans mouvement "
-            "utile depuis plus d'une heure, il n'a donné lieu à aucun lot "
-            "démarrable de %s. Geste de niveau 1 : créez vous-même "
-            "les lots démarrables (au plus une journée chacun, classe du §1), sans toucher "
-            "au code ni à la priorité des lots du pilote ; puis notez-les sur #%d."
-            % (lot, project, lot))
-    mark = ("%s : aucun lot démarrable créé en %s, %s prévenu"
-            % (FALLBACK_MARK, su._duration(now - since_ts), auditor))
-    # #9569 : la retenue du pilote, la marque de repli, le courrier et la note
-    # sont vus et écrits sous le verrou du lot — le même que `work.note` prend
-    # pour une pose de hold. Un hold qui arrive pendant la passe attend le
-    # commit, et aucun repli ne part sous une attente posée.
-    with db.transaction() as tx:
-        if storage.of(tx).work.lock(lot) is None:
-            return None
-        try:
-            if creation_gate.project_hold(tx, project, cfg=cfg, now=now) is not None:
-                return None
-        except creation_gate.CreationRefused:
-            return None
-        if creation_gate.refusal(tx, lock="share"):
-            return None
-        if any(int((row or {}).get("id") or 0) > int(reopened_id)
-               for row in work.events_noted(tx, lot, FALLBACK_MARK)):
-            return None
-        mail.send(tx, actor, auditor, body, work_item_id=str(lot),
-                  idempotency_key="file-decoupage-repli-%d-%d"
-                                  % (lot, int(reopened_id)))
-        work.note(tx, lot, mark, actor=actor)
-    return {"lot": lot, "auditor": auditor}
-
-
-def fallbacks_from_capacity(db, report, now: float, *, auditor: str | None = None,
-                            actor: str = DECOUPAGE_ACTOR,
-                            cfg=None, dry_run: bool = False) -> list:
-    """#8388 : le repli déclenché par une alerte de capacité persistante.
-
-    `debit.read_capacity` marque `fallback` sur une alerte dont le lot de
-    découpage est sans mouvement depuis plus de `FALLBACK_S` et qu'aucun lot
-    démarrable n'attend. Compter cette alerte ne déclenchait rien : ce
-    passage envoie le courrier de repli, avec la même marque et la même clé
-    d'idempotence que la passe de découpage. Les deux déclencheurs envoient
-    donc un seul courrier par silence, réarmé par `roadmap: rouverte`.
-
-    Le compte des lots produits est refait avec la règle de `run`
-    (`_created_since`, empreinte exclue) : l'alerte seule ne voit pas les
-    lots créés sans porteur puis pris. Une lecture en échec laisse la passe
-    suivante réessayer : le tick ne fait pas de ce repli un échec de sa
-    passe."""
-    report = report or {}
-    if report.get("unreadable"):
-        # Une lecture partielle n'est pas une mesure : le tick suivant réessaie.
-        return []
-    # #9569 : une chute de la file ou une attente du pilote suspend le repli,
-    # y compris sur ce déclencheur de capacité. Le relevé est fait ici quand
-    # la passe de découpage n'a pas tourné sur cet hôte : c'est un créateur
-    # automatique, il ne doit pas travailler sur une file vidée par incident.
-    if not dry_run:
-        if creation_gate.observe(db, now=now, cfg=cfg).get("frozen"):
-            return []
-    if creation_gate.refusal(db, cfg=cfg, now=now):
-        return []
-    alerts = (report.get("capacity") or {}).get("alerts") or ()
-    eligible = [alert for alert in alerts
-                if isinstance(alert, dict) and alert.get("fallback")]
-    if not eligible:
-        return []
-    try:
-        lots = [lot for lot in storage.of(db).operations.open_lots_activity(None)
-                if not lifecycle.is_follow_up(lot)]
-    except Exception:  # noqa: BLE001 - sans les lots, le compte n'est pas sûr
-        return []
-    waits = planned_waits.read(db, lots, now=now) if lots else {}
-    footprint = (su.footprint_blockers(db, su.waiting_project_lots(lots), lots)
-                 if lots else {})
-    out = []
-    for alert in eligible:
-        entry = alert.get("decoupage") or {}
-        try:
-            lot = int(entry.get("lot"))
-        except (TypeError, ValueError):
-            continue
-        project = str(alert.get("project") or "").strip()
-        if not project:
-            continue
-        # #9569 : l'attente motivée du pilote vaut pour les deux déclencheurs.
-        try:
-            if creation_gate.project_hold(db, project, cfg=cfg, now=now) is not None:
-                continue
-        except creation_gate.CreationRefused:
-            continue
-        split = work.get(db, lot)
-        if split is None or str(split.get("state") or "") not in work.OPEN_STATES:
-            continue
-        if not split.get("created_ts"):
-            split = dict(split, created_ts=entry.get("created_ts"))
-        if split.get("created_ts") is None:
-            # Sans date de création, l'âge n'est pas une mesure : pas de repli.
-            continue
-        notes = roadmap_notes(db, lot)
-        if roadmap_state(notes, project) == EXHAUSTED_STATE:
-            # Une feuille de route épuisée n'appelle pas le repli : l'auditeur
-            # est déjà prévenu et les dormeurs attendent une réouverture.
-            continue
-        since, reopened_id = split_since(split, notes, lots, project)
-        created = _created_since(db, lots, project, split, waits,
-                                 since=since, footprint=footprint)
-        if dry_run:
-            if (created or alert.get("startable_lots")
-                    or now - since < FALLBACK_S):
-                continue
-            out.append({"lot": lot, "auditor": auditor, "dry_run": True,
-                        "project": project})
-            continue
-        done = _fallback(db, project, split, created, now,
-                         since_ts=since, reopened_id=reopened_id, actor=actor,
-                         listing=[], canons=None, cfg=cfg,
-                         startable=alert.get("startable_lots") or (),
-                         auditor=auditor)
-        if done:
-            out.append(done)
-    return out
-
 
 def _owner_of(rows: list) -> str | None:
     owner = su._common_responsible(rows)
@@ -2530,7 +2110,7 @@ def _journal_reopen(db, split_id, project: str, notes: list, woken: list) -> Non
 def run(cfg, db, *, now: float | None = None, state: dict | None = None,
         dry_run: bool = False, actor: str = DECOUPAGE_ACTOR,
         listing: list | None = None, canons=None, settings=None) -> list:
-    """Une passe : déclencheur, repli, sommeil et réveil. Rend les gestes
+    """Une passe : sommeil et réveil (#11707 : plus aucune création). Rend les gestes
     (`{"kind": ..., "project": ...}`) ; `state` (celui du notifieur) garde le
     début des conditions en cours sous `STATE_KEY`."""
     now = time.time() if now is None else float(now)
@@ -2589,21 +2169,11 @@ def run(cfg, db, *, now: float | None = None, state: dict | None = None,
     measures = measure(listing, lots, waits, now, canons, configured=configured,
                        footprint=footprint, closed_hosts=closed_hosts,
                        baskets=baskets, projects=sleeping)
-    due, since = held(measures, state.get(STATE_KEY) or {}, now,
-                      settings.repos_part, settings.repos_s)
+    _due, since = held(measures, state.get(STATE_KEY) or {}, now,
+                       settings.repos_part, settings.repos_s)
     state[STATE_KEY] = since
     by_name = {row["name"]: row for row in listing}
     out = []
-    # #11296 : `plan_underused` lu une fois par passe, seulement s'il sert
-    plan_cache: list = []
-
-    def plan_alerts() -> list:
-        if not plan_cache:
-            try:
-                plan_cache.append(su.plan_underused(db, listing, now, cfg=cfg) or [])
-            except Exception:  # noqa: BLE001 - une jauge illisible ne réveille personne
-                plan_cache.append([])
-        return plan_cache[0]
     # #4610 : la levée sur lot attribué ou courrier ne dépend pas du lot de
     # découpage encore ouvert : elle se fait à chaque passe, pour tous les
     # dormeurs du sommeil automatique.
@@ -2647,19 +2217,6 @@ def run(cfg, db, *, now: float | None = None, state: dict | None = None,
                     if reviewed:
                         out.append(dict(reviewed, kind="hold_review",
                                         project=project))
-                    # #11640 : sans lot attendu ni tâche due, le hold est
-                    # daté d'office jusqu'à la prochaine tâche de sous-usage.
-                    try:
-                        dated = (None if item.startable or item.baskets
-                                 else date_hold(db, project, split, hold,
-                                                now=now,
-                                                plan_alerts=plan_alerts(),
-                                                actor=actor))
-                    except Exception:  # noqa: BLE001 - une date ne renverse pas la passe
-                        dated = None
-                    if dated:
-                        out.append(dict(dated, kind="hold_window",
-                                        project=project))
         if item.startable or item.baskets or verdict == REOPENED_STATE:
             reason = REOPEN_REASON % project if verdict == REOPENED_STATE else None
             woken = [] if dry_run else _wake(db, project, listing, reason=reason)
@@ -2667,34 +2224,7 @@ def run(cfg, db, *, now: float | None = None, state: dict | None = None,
                 out.append({"kind": "wake", "project": project, "agents": woken})
             if verdict == REOPENED_STATE and not dry_run:
                 _journal_reopen(db, int(split["id"]), project, notes, woken)
-        if (split is not None and not dry_run and item.idle
-                and not item.startable and not item.baskets):
-            # #11296 (1) : capacité oisive + forfait sous-utilisé = tâche
-            # bornée du pilote, une fois par fenêtre et par projet.
-            try:
-                task = underuse_task(db, project, split, item, plan_alerts(),
-                                     lots, listing=listing, cfg=cfg,
-                                     canons=canons, actor=actor)
-            except Exception:  # noqa: BLE001 - un courrier ne renverse pas la passe
-                task = None
-            if task:
-                out.append(dict(task, kind="underuse_task", project=project))
         if verdict == EXHAUSTED_STATE:
-            # #11296 (2) : une note d'épuisement n'est pas recevable tant
-            # qu'un lot d'intake sans preneur existe ; le pilote en sort la
-            # part code faisable par un agent (une fois par note).
-            if not dry_run:
-                try:
-                    refused = refuse_exhaustion(db, project, split, notes, lots,
-                                                startable=item.startable,
-                                                footprint=footprint,
-                                                listing=listing, cfg=cfg,
-                                                canons=canons, actor=actor)
-                except Exception:  # noqa: BLE001
-                    refused = None
-                if refused:
-                    out.append(dict(refused, kind="exhaustion_refused",
-                                    project=project))
             # #10955 : la note d'épuisement n'est pas un état final ; si un
             # lot libre du projet est né après elle sans y être nommé, le
             # pilote est alerté pour la réexaminer (#11120 : lots libres
@@ -2725,48 +2255,10 @@ def run(cfg, db, *, now: float | None = None, state: dict | None = None,
                     out.append({"kind": "sleep", "project": project,
                                 "lot": int(split["id"]), "agents": slept})
             continue
-        if split is None:
-            if project not in due:
-                state.setdefault(REFUSED_KEY, {}).pop(project, None)
-                continue
-            if dry_run:
-                if creation_gate.refusal(db, hold_project=project, cfg=cfg,
-                                         now=now):
-                    continue
-                out.append({"kind": "split", "project": project, "lot": None,
-                            "measure": item.to_dict()})
-                continue
-            try:
-                made = _create(cfg, db, project, item, since[project], now,
-                               listing=listing, canons=canons, actor=actor)
-            except creation_gate.CreationRefused as exc:
-                # #9569 : le pilote tient le projet, ou la file est gelée ;
-                # la passe le dit sans créer ni replier. Une ligne par épisode
-                # seulement : le refus se répète à chaque passe tant que la
-                # condition tient.
-                why = str(exc)
-                refused = state.setdefault(REFUSED_KEY, {})
-                if refused.get(project) != why:
-                    refused[project] = why
-                    out.append({"kind": "split_refused", "project": project,
-                                "reason": why})
-                continue
-            state.setdefault(REFUSED_KEY, {}).pop(project, None)
-            out.append(dict(made, kind="split", project=project,
-                            measure=item.to_dict()))
-            continue
-        state.setdefault(REFUSED_KEY, {}).pop(project, None)
-        if split.get("created_ts") is None or dry_run:
-            continue
-        since_ts, reopened_id = split_since(split, notes, lots, project)
-        done = _fallback(db, project, split,
-                         _created_since(db, lots, project, split, waits,
-                                        since=since_ts, footprint=footprint),
-                         now, since_ts=since_ts, reopened_id=reopened_id,
-                         actor=actor, listing=listing,
-                         canons=canons, cfg=cfg, startable=item.startable)
-        if done:
-            out.append(dict(done, kind="fallback", project=project))
+        # #11707 (canon §4, 01/01/2027) : un agent libre dort. La capacité au
+        # repos n'ouvre plus aucun lot (ni découpage, ni repli de l'auditeur) ;
+        # un plan de projet absent ou illisible est une alerte à l'owner
+        # (`plan_alerts`), jamais un lot.
     return out
 
 
@@ -2892,19 +2384,59 @@ def exhausted_alerts(db, listing: list) -> list:
     return out
 
 
+#: #11707 : dossier du plan d'un projet dans le canon (canon §4 : « un lot
+#: vient de `plan/<projet>/` validé par l'owner »)
+PLAN_DIR = "plan/%s/"
+
+
+def project_plan(canons, project: str) -> list:
+    """#11707 : les fiches WorkPackage du plan de `project`, celles dont le
+    chemin (relatif au bundle) est sous `plan/<projet>/`."""
+    prefix = PLAN_DIR % project
+    out = []
+    for canon in canons or ():
+        for package in getattr(canon, "packages", ()) or ():
+            fiche = getattr(package, "fiche", None)
+            path = str(getattr(fiche, "bundle_path", "") or getattr(fiche, "path", "")
+                       or "")
+            if path.startswith(prefix) or ("/" + prefix) in path:
+                out.append(package)
+    return out
+
+
+def plan_alerts(db, listing: list, canons, *, canon_error: str | None = None) -> list:
+    """#11707 : `roadmap_plan_missing`, une alerte à l'owner par projet dont le
+    plan est absent du canon (aucune fiche sous `plan/<projet>/`) ou illisible
+    (canon en échec de chargement). Jamais de lot : le notifieur la pousse une
+    fois (dédoublonnage par clé) tant qu'elle dure. Sans canon configuré ni
+    erreur de chargement, rien n'est dit : l'absence n'est pas une mesure."""
+    from . import projects as projects_mod
+    if not canons and not canon_error:
+        return []
+    out = []
+    projects = sorted({p for row in listing for p in projects_mod.agent_projects(row)})
+    for project in projects:
+        if canon_error:
+            why = "unreadable (canon load failed: %s)" % str(canon_error)[:160]
+        elif project_plan(canons, project):
+            continue
+        else:
+            why = "absent (no WorkPackage card under %s in the canon)" % (
+                PLAN_DIR % project)
+        rows = [row for row in listing if project in projects_mod.agent_projects(row)]
+        out.append(su._alert(
+            "roadmap_plan_missing", None, None, 1, None,
+            "plan of %s %s: no lot is opened for idle capacity (canon §4); idle "
+            "agents sleep. Action: add the plan cards (%s) or a decision "
+            "(ameesh decide)" % (project, why, PLAN_DIR % project),
+            project=project, responsible=_owner_of(rows)))
+    return out
+
 # --------------------------------------------------------------------------
-# #11296 : capacité oisive et forfait sous-utilisé appellent une correction
+# #11296, #11577 : lots d'intake sans preneur, revue d'un hold de découpage
+# (#11707 : la tâche de sous-usage et le refus d'épuisement sont retirés)
 # --------------------------------------------------------------------------
 
-#: #11296 : marque, sur le lot de découpage, de la tâche bornée « produire N
-#: lots démarrables » envoyée au pilote ; la suite porte la clé de fenêtre.
-UNDERUSE_NOTE_PREFIX = "underuse task:"
-#: #11296 : marque du refus d'une note d'épuisement tant que des lots
-#: d'intake non démarrés et sans preneur existent ; la suite porte l'id de la
-#: note refusée.
-REFUSED_NOTE_PREFIX = "exhausted note refused:"
-#: #11296 : lots nommés dans le courrier du pilote
-TASK_LOT_LIMIT = 12
 #: #11577 : marque, sur le lot de découpage, de la revue de hold envoyée au
 #: pilote quand tous les lots cités par le hold sont pris, livrés ou validés.
 HOLD_REVIEW_NOTE_PREFIX = "split hold review:"
@@ -2916,12 +2448,6 @@ HOLD_REVIEW_STATE_KEY = "split_hold_waited"
 #: réveil armé à l'heure où la tâche de sous-usage peut repartir. Le débit la
 #: lit comme une fenêtre d'observation du pilote (#4235).
 HOLD_WINDOW_NOTE_PREFIX = "split hold window:"
-#: #11640 : borne de la fenêtre posée d'office ; au-delà, le hold redevient
-#: une attente ordinaire et le pilote est relancé (canon §4 : file vide, il
-#: découpe), même si la prochaine fenêtre du forfait est plus loin.
-HOLD_WINDOW_MAX_S = 24 * 3600.0
-
-
 def unclaimed_intake(lots: list, project: str, *, exclude=()) -> list:
     """#11296 : les lots d'intake de `project` qu'aucun agent du mesh ne
     démarrera de lui-même : sans assignee, ou réservés à un exécuteur externe
@@ -3021,87 +2547,6 @@ def _send_task(db, project: str, split: dict, body: str, *, prefix: str,
         pass
     return alerted
 
-
-def _lot_lines(db, lots: list, project: str, *, exclude=()) -> str:
-    """Les lots réservés et leur blocage (`intake_reasons`, #10570), sinon
-    leurs numéros."""
-    try:
-        _count, text = intake_reasons(db, lots, project, exclude=exclude,
-                                      limit=TASK_LOT_LIMIT)
-        return text
-    except Exception:  # noqa: BLE001
-        return ""
-
-
-def underuse_window_key(plan_alerts: list) -> str:
-    """#11296 : la clé de fenêtre de la tâche bornée — les jauges sous-utilisées
-    et leur échéance (`harnais/compte/jauge@reset`), triées. Une même fenêtre
-    ne sert la tâche qu'une fois par projet ; la fenêtre suivante (reset passé)
-    porte une autre clé."""
-    parts = sorted({
-        "%s/%s/%s@%d" % (alert.get("harness") or "?",
-                         alert.get("account") or "default",
-                         alert.get("gauge") or "?",
-                         int(float(alert.get("resets_at") or 0.0)))
-        for alert in plan_alerts or ()})
-    return ",".join(parts)
-
-
-def underuse_task(db, project: str, split: dict, item: Measure,
-                  plan_alerts: list, lots: list, *, listing=(), cfg=None,
-                  canons=None, actor: str = DECOUPAGE_ACTOR) -> dict | None:
-    """#11296 (1) : `plan_underused` et `idle_capacity` vrais en même temps
-    dans `project` → le pilote reçoit une tâche bornée « produire N lots
-    démarrables », N = agents au repos du projet. Au plus une fois par fenêtre
-    de forfait et par projet (`underuse_window_key`). Rend le geste ou None."""
-    if not plan_alerts or not item.idle or split is None:
-        return None
-    lot = int(split["id"])
-    # Une fenêtre déjà servie ne repart pas, même si une autre jauge s'ajoute :
-    # la clé retenue est celle de chaque jauge, la tâche part si une jauge au
-    # moins est nouvelle.
-    keys = underuse_window_key(plan_alerts).split(",")
-    fresh = [key for key in keys if key and not _marked(db, lot, UNDERUSE_NOTE_PREFIX, key)]
-    if not fresh:
-        return None
-    key = fresh[0]
-    count = len(item.idle)
-    lost = "; ".join(
-        "%s/%s %s : %d %% perdus au reset" % (
-            alert.get("harness") or "?", alert.get("account") or "default",
-            alert.get("gauge") or "?", int(alert.get("value") or 0))
-        for alert in plan_alerts[:4])
-    reserved = _lot_lines(db, unclaimed_intake(lots, project, exclude=(lot,)),
-                          project, exclude=(lot,))
-    body = (
-        "Tâche bornée (#11296, canon §4) : produire %d lot(s) démarrable(s) pour "
-        "%s dans %s, sur ce lot de découpage #%d.\n\n"
-        "Forfait sous-utilisé : %s. Agents au repos : %s.\n\n"
-        "Sources, dans l'ordre : suites ouvertes ; part code faisable par un "
-        "agent des lots réservés (préparation, outillage, runbook testé à blanc "
-        "du geste) ; ménage de la dette.%s\n\n"
-        "Une note « %s %s » n'est pas recevable tant qu'un lot d'intake sans "
-        "preneur existe. Cette tâche ne repart pas avant la prochaine fenêtre "
-        "du forfait." % (
-            count, ", ".join(item.idle), project, lot, lost or "?",
-            ", ".join(item.idle),
-            (" Lots réservés : %s." % reserved) if reserved else "",
-            EXHAUSTED_PREFIX, project))
-    for other in fresh[1:]:
-        # les autres jauges nouvelles de la même passe sont servies aussi
-        try:
-            work.note(db, lot, "%s %s (same task)" % (UNDERUSE_NOTE_PREFIX, other),
-                      actor=actor)
-        except Exception:  # noqa: BLE001
-            pass
-    alerted = _send_task(db, project, split, body, prefix=UNDERUSE_NOTE_PREFIX,
-                         key=key, summary="N=%d" % count, listing=listing,
-                         cfg=cfg, canons=canons, actor=actor)
-    if not alerted:
-        return None
-    return {"lot": lot, "pilots": alerted, "count": count, "window": key}
-
-
 def _hold_cited_state(db, ident: int, project: str | None = None) -> bool | None:
     """#11577, #11588 : le lot cité `ident` est-il pris, livré ou validé ?
     None s'il n'existe pas (référence étrangère : message, décision) ou s'il
@@ -3163,123 +2608,6 @@ def hold_key(hold: dict) -> str:
     digest = hashlib.sha256(note.encode("utf-8")).hexdigest()[:12]
     return "%d-%s" % (int(float((hold or {}).get("since") or 0.0)), digest)
 
-
-def _earliest_fire(resets_at: float, window_s: float, tail_s: float) -> float:
-    """#11640 : le premier instant où `plan_underused` peut alerter sur la
-    fenêtre qui finit à `resets_at` : le début de la queue (`fin_de_fenetre`),
-    ou le quart écoulé d'une fenêtre d'un jour ou plus (`sous_rythme`)."""
-    tail = min(float(tail_s), su.PLAN_TAIL_MAX_FRACTION * window_s)
-    earliest = resets_at - tail
-    if window_s >= su.PLAN_PACE_MIN_WINDOW_S:
-        earliest = min(earliest, resets_at - window_s
-                       + su.PLAN_PACE_MIN_ELAPSED * window_s)
-    return earliest
-
-
-def _served_windows(db, lot: int) -> set:
-    """#11640 : les clés de fenêtre déjà servies par une tâche de sous-usage
-    sur le lot de découpage (`underuse task: <clé> …`)."""
-    served = set()
-    for row in work.events_noted(db, int(lot), UNDERUSE_NOTE_PREFIX) or ():
-        rest = str((row or {}).get("note") or "")[len(UNDERUSE_NOTE_PREFIX):]
-        head = rest.strip().split(" ", 1)[0]
-        served.update(part for part in head.split(",") if part)
-    return served
-
-
-def next_underuse_at(gauges: dict, served, now: float, *,
-                     tail_s: float = su.DEFAULT_PLAN_TAIL_S
-                     ) -> tuple[float, str] | None:
-    """#11640 : `(instant, clé)` de la prochaine fenêtre où la tâche de
-    sous-usage peut repartir, d'après les jauges des comptes
-    (`latest_account_gauges`) et les fenêtres déjà servies (`served`, clés de
-    `underuse_window_key`). Une fenêtre en cours non servie dont la queue
-    n'est pas encore ouverte compte à l'ouverture de sa queue ; une fenêtre
-    servie, ou dont la queue est ouverte sans alerte, compte à la fenêtre
-    suivante (reset + même règle). Rend None sans jauge datée."""
-    best = None
-    for (harness, account), rows in sorted(
-            (gauges or {}).items(), key=lambda kv: (kv[0][0], kv[0][1] or "")):
-        for gauge, _seen in rows or ():
-            if getattr(gauge, "scope", None):
-                continue
-            span = su.expiring(gauge, now)
-            window_s = float(getattr(gauge, "window_s", 0.0) or 0.0)
-            if span is None or window_s <= 0:
-                continue
-            resets_at = float(span[0])
-            key = "%s/%s/%s@%d" % (harness or "?", account or "default",
-                                   gauge.key or "?", int(resets_at))
-            at = _earliest_fire(resets_at, window_s, tail_s)
-            if key in served or at <= now:
-                at = _earliest_fire(resets_at + window_s, window_s, tail_s)
-            if at > now and (best is None or at < best[0]):
-                best = (at, key)
-    return best
-
-
-def date_hold(db, project: str, split: dict, hold: dict, *, now: float,
-              plan_alerts: list, gauges: dict | None = None,
-              actor: str = DECOUPAGE_ACTOR) -> dict | None:
-    """#11640 : un hold de découpage qui ne cite aucun lot (références
-    étrangères et lots réservés à un exécutant externe ignorés, comme
-    `hold_cited_lots`), posé sans date, alors qu'aucune tâche de sous-usage n'est
-    due, est rangé d'office en fenêtre datée : marque `split hold window:` sur
-    le lot de découpage, réveil armé à l'heure où la tâche peut repartir
-    (`next_underuse_at`, borné à `HOLD_WINDOW_MAX_S`). Le débit la lit comme la
-    fenêtre du pilote : ni attente d'agent, ni alerte de capacité, ni relance
-    horaire avant l'échéance. Le pilote garde le droit de découper plus tôt ;
-    une fois par hold. Rien si le lot a déjà un réveil armé (celui du pilote
-    fait foi) ou si le hold est déjà une fenêtre, une déclaration externe ou
-    une note d'épuisement. Rend le geste ou None."""
-    if split is None or not hold:
-        return None
-    lot = int(split["id"])
-    note = str(hold.get("note") or "")
-    if (EXHAUSTED_RE.match(note)
-            or planned_waits.external_hold(note) is not None):
-        return None
-    from .debit import wake_state
-    try:
-        armed = wake_state(work.events(db, lot, None) or ())
-    except Exception:  # noqa: BLE001 - journal illisible : rien d'office
-        return None
-    # #11651 : une « fenêtre » n'en est une que si le débit la lit comme telle
-    # (#4235 : échéance écrite lisible, ou réveil du même auteur armé après le
-    # hold) et qu'elle tient encore ; sinon (réveil annulé, aucune date), le
-    # hold est daté d'office comme un hold brut.
-    window, window_due = planned_waits.observation_for_hold(hold, wake=armed)
-    if window is not None and window_due is not None and window_due > now:
-        return None
-    # Seul un hold qui ne cite aucun lot connu est daté : un hold qui cite des
-    # lots, même tous pris, relève de `review_hold` (#11577, #11595), dont le
-    # réveil ne doit pas être masqué par une fenêtre.
-    known, _pending = hold_cited_lots(db, lot, note, project)
-    if known:
-        return None
-    if plan_alerts:
-        keys = [key for key in underuse_window_key(plan_alerts).split(",") if key]
-        if any(not _marked(db, lot, UNDERUSE_NOTE_PREFIX, key) for key in keys):
-            return None             # la tâche est due : elle part cette passe
-    key = hold_key(hold)
-    if _marked(db, lot, HOLD_WINDOW_NOTE_PREFIX, key):
-        return None
-    if armed is not None and float(armed.get("due_ts") or 0.0) > now:
-        return None
-    if gauges is None:
-        gauges = su.latest_account_gauges(db, now)
-    found = next_underuse_at(gauges, _served_windows(db, lot), now)
-    if found is None:
-        return None
-    due_ts, window = found
-    due_ts = min(float(due_ts), now + HOLD_WINDOW_MAX_S)
-    work.note(db, lot, "%s %s prochaine tâche de sous-usage (%s), hold sans "
-              "lot attendu de %s ; le pilote peut découper plus tôt"
-              % (HOLD_WINDOW_NOTE_PREFIX, key, window, hold.get("by") or "?"),
-              actor=actor, wake_ts=due_ts)
-    return {"lot": lot, "due_ts": due_ts, "window": window, "hold": key}
-
-
 def review_hold(db, project: str, split: dict, hold: dict, *, listing=(),
                 cfg=None, canons=None, actor: str = DECOUPAGE_ACTOR,
                 state: dict | None = None) -> dict | None:
@@ -3323,45 +2651,3 @@ def review_hold(db, project: str, split: dict, hold: dict, *, listing=(),
     if not alerted:
         return None
     return {"lot": lot, "pilots": alerted, "cited": waited}
-
-
-def refuse_exhaustion(db, project: str, split: dict, notes: list, lots: list, *,
-                      startable=(), footprint=None, listing=(), cfg=None,
-                      canons=None, actor: str = DECOUPAGE_ACTOR) -> dict | None:
-    """#11296 (2) : la note `roadmap: épuisée <projet>` n'est pas recevable
-    tant qu'un lot d'intake sans preneur existe (`unclaimed_intake`) — un lot
-    réservé à un exécuteur externe ou en attente de décision n'est pas un
-    épuisement. Le pilote reçoit, une fois par note, la tâche d'en sortir la
-    part code faisable par un agent. Un lot démarrable (`startable`) n'y
-    entre pas : un agent le prend, et l'alerte « note périmée » (#11120) le
-    signale déjà au pilote. Un lot recouvert par l'empreinte d'un lot en
-    cours (`footprint`, #4717) n'y entre pas non plus : il attend ce lot,
-    pas un preneur, et sa libération réveille les dormeurs (#8364). Rend le
-    geste ou None."""
-    note_row = last_exhausted_note(notes, project)
-    if note_row is None or split is None:
-        return None
-    lot = int(split["id"])
-    taken = {int(i) for i in startable or ()} | {int(i) for i in footprint or ()}
-    waiting = [l for l in unclaimed_intake(lots, project, exclude=(lot,))
-               if int(l["id"]) not in taken]
-    if not waiting:
-        return None
-    key = "#%d" % int(note_row.get("id") or 0)
-    reserved = _lot_lines(db, waiting, project, exclude=(lot,))
-    body = (
-        "Note d'épuisement refusée (#11296, canon §4) : %d lot(s) d'intake de %s "
-        "attendent sans preneur (%s). Une feuille de route n'est pas épuisée "
-        "tant qu'ils existent. Sur #%d, sortez-en la part code faisable par un "
-        "agent (préparation, outillage, runbook testé à blanc, tests à blanc) "
-        "en lots démarrables, puis notez « %s %s »." % (
-            len(waiting), project,
-            reserved or ", ".join("#%d" % int(l["id"]) for l in waiting[:TASK_LOT_LIMIT]),
-            lot, REOPENED_PREFIX, project))
-    alerted = _send_task(db, project, split, body, prefix=REFUSED_NOTE_PREFIX,
-                         key=key, summary="%d unclaimed" % len(waiting),
-                         listing=listing, cfg=cfg, canons=canons, actor=actor)
-    if not alerted:
-        return None
-    return {"lot": lot, "pilots": alerted,
-            "unclaimed": [int(l["id"]) for l in waiting]}
