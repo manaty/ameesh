@@ -26,7 +26,7 @@ _IS_DECISION = ("kind = 'request' AND (payload -> 'decision') IS NOT NULL"
                 " AND jsonb_typeof(payload -> 'decision') = 'object'")
 
 _COLUMNS = """
-    id, sender, recipient, body, payload, work_item_id, status, host,
+    id, sender, recipient, body, payload, meta, work_item_id, status, host,
     extract(epoch from created_at)::float8   AS created_ts,
     extract(epoch from delivered_at)::float8 AS closed_ts,
     (__PROJECT__) AS sender_project
@@ -413,7 +413,11 @@ class Decisions(interface.Decisions):
                    payload = jsonb_set(payload, '{decision}',
                                        (payload -> 'decision') - 'state' - 'answer'),
                    meta = coalesce(meta, '{}'::jsonb)
-                          || jsonb_build_object('proof_sweep', %s::jsonb)
+                          || jsonb_build_object('proof_sweep', %s::jsonb,
+                              'proof_reopen_count',
+                              CASE WHEN coalesce(meta->>'proof_reopen_count', '') ~ '^[0-9]+$'
+                                   THEN (meta->>'proof_reopen_count')::bigint + 1
+                                   WHEN meta ? 'proof_sweep' THEN 2 ELSE 1 END)
              WHERE id = %s AND kind = 'request'
                AND delivered_at IS NOT NULL
                AND payload -> 'decision' ->> 'state' = 'answered'
