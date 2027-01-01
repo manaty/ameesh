@@ -176,6 +176,119 @@ def with_database(dsn: str, name: str) -> str:
     return name
 
 
+def connection_value(dsn: str, key: str) -> str | None:
+    """The value libpq reads for one connection parameter, or None if unset.
+
+    `parameter`, plus a URI's `user` and `dbname` from its userinfo and path
+    when its query does not set them. No default is applied (PGUSER, the OS
+    user, a service file): None means "libpq's default" (#11659)."""
+    value = parameter(dsn, key)
+    if dsn.startswith(_URI_PREFIXES):
+        if value is not None or key not in ("user", "dbname"):
+            return value
+        prefix = next(p for p in _URI_PREFIXES if dsn.startswith(p))
+        body = dsn[len(prefix):]
+        start = _uri_start(body)
+        if key == "user":
+            user = body[:start - 1].partition(":")[0] if start else ""
+            return _uri_decode(user) if user else None
+        end = start
+        while end < len(body) and body[end] not in "/?":
+            end += 1
+        if end < len(body) and body[end] == "/":
+            name = body[end + 1:].partition("?")[0]
+            return _uri_decode(name) if name else None
+        return None
+    if "=" in dsn:
+        return value
+    return dsn if key == "dbname" and dsn else None
+
+
+def endpoints(dsn: str) -> list[tuple[str, str]]:
+    """[(host, port)] in the order libpq tries them; port "" when unset.
+
+    One port applies to every host; otherwise there is one port per host, as
+    libpq requires (a mismatch raises `DsnError`). A URI's authority carries
+    one port per entry; its `host=`/`port=` query parameters win over it."""
+    names = hosts(dsn)
+    if dsn.startswith(_URI_PREFIXES):
+        port = parameter(dsn, "port")
+        if port is not None:
+            ports = _host_list(port)
+        elif parameter(dsn, "host") is not None or parameter(dsn, "hostaddr") is not None:
+            ports = []
+        else:
+            authority = _uri_authority(dsn)
+            ports = [_uri_port(_uri_decode(part)) for part in authority.split(",")] if authority else []
+    else:
+        port = parameter(dsn, "port")
+        ports = [] if port is None else _host_list(port)
+    if not ports:
+        ports = [""]
+    if len(ports) == 1:
+        ports = ports * len(names)
+    if len(ports) != len(names):
+        raise DsnError("the number of ports does not match the number of hosts")
+    return list(zip(names, ports))
+
+
+#: a host `with_hosts` writes without quoting nor percent-encoding
+_PLAIN_HOST = re.compile(r"^(?:[A-Za-z0-9][A-Za-z0-9.-]*|[0-9A-Fa-f:.]+)$")
+
+
+def with_hosts(dsn: str, names: list[str]) -> str:
+    """The same connection string aimed at another host list, in that order.
+
+    Every other part is kept as written. The port stays the one the DSN
+    already uses, written after each host of a URI and once for key/value
+    pairs; a DSN whose hosts use different ports, a `hostaddr`, a service, a
+    URI `host=` query parameter or a bare database name is refused
+    (`DsnError`): the rewrite would not describe the same servers (#11659)."""
+    if not names or any(not _PLAIN_HOST.fullmatch(name or "") for name in names):
+        raise DsnError("invalid host list")
+    if _service(dsn):
+        raise DsnError("a service DSN: its hosts come from the service file")
+    if parameter(dsn, "hostaddr") is not None:
+        raise DsnError("a hostaddr DSN: rewrite it by hand")
+    ports = {port for _host, port in endpoints(dsn)}
+    if len(ports) > 1:
+        raise DsnError("hosts on different ports")
+    port = ports.pop() if ports else ""
+    if dsn.startswith(_URI_PREFIXES):
+        if parameter(dsn, "host") is not None:
+            raise DsnError("a URI whose hosts are in its query")
+        prefix = next(p for p in _URI_PREFIXES if dsn.startswith(p))
+        body = dsn[len(prefix):]
+        start = _uri_start(body)
+        end = start
+        while end < len(body) and body[end] not in "/?":
+            end += 1
+        query_port = parameter(dsn, "port")
+        if query_port is not None and "," in query_port:
+            raise DsnError("a URI whose ports are listed in its query")
+        entries = []
+        for name in names:
+            entry = "[%s]" % name if ":" in name else name
+            entries.append(entry + (":" + port if port and query_port is None else ""))
+        return prefix + body[:start] + ",".join(entries) + body[end:]
+    if "=" not in dsn:
+        raise DsnError("a bare database name has no host")
+    kept = []
+    seen = False
+    for key, value in _tokens(dsn):
+        if key == "host":
+            if seen:
+                continue   # one host entry: the last one was the one read
+            seen = True
+            value = ",".join(names)
+        elif key == "port":
+            value = port
+        kept.append("%s=%s" % (key, _quote(value)))
+    if not seen:
+        kept.append("host=%s" % ",".join(names))
+    return " ".join(kept)
+
+
 # -- URI ---------------------------------------------------------------------
 
 def _uri_decode(text: str) -> str:
@@ -322,6 +435,17 @@ def _uri_host(entry: str) -> str:
     if entry.startswith(("/", "@")):   # a Unix or abstract socket path
         return entry
     return entry.rsplit(":", 1)[0] if ":" in entry else entry
+
+
+def _uri_port(entry: str) -> str:
+    """The port of one URI authority entry, "" when it has none."""
+    entry = entry.strip()
+    if entry.startswith("["):
+        tail = entry[entry.find("]") + 1:] if "]" in entry else ""
+        return tail[1:] if tail.startswith(":") else ""
+    if entry.startswith(("/", "@")):
+        return ""
+    return entry.rsplit(":", 1)[1] if ":" in entry else ""
 
 
 def _host_list(value: str) -> list[str]:
