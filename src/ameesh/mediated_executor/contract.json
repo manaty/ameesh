@@ -5059,6 +5059,7 @@
     "states",
     "status_rows",
     "stop_removed",
+    "sync_external_responsible",
     "write_candidate",
     "write_declared"
    ],

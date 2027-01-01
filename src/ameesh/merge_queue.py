@@ -342,7 +342,8 @@ def _mark_order(mark: dict) -> tuple:
 
 def _gate_completed_ts(on_freeze, eligible: dict, *, required: int,
                       waived: bool, distinct_families: bool, deltas=None,
-                      policy_families=None, carried_families=None):
+                      policy_families=None, carried_families=None,
+                      lifted: bool = False):
     """#2965 : début de la période ouverte courante, relu chronologiquement.
 
     La porte ne retient que le **dernier** verdict de chaque acteur ; relire
@@ -392,7 +393,7 @@ def _gate_completed_ts(on_freeze, eligible: dict, *, required: int,
                 complete = review_deltas.covered(
                     deltas, [family for _order, family in retained], required,
                     distinct=distinct, policy_families=policy_families,
-                    carried_families=carried_families or ())
+                    carried_families=carried_families or (), lifted=lifted)
             elif required >= 2 and distinct_families:
                 families = []
                 for _order, family in retained:
@@ -1291,6 +1292,7 @@ def _review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
     # refus. #10062 : un seul `ok` ne suffit plus à fermer sans lire, car un
     # delta qui mêle plusieurs familles d'auteurs peut n'avoir besoin que d'un
     # avis (`review_deltas.needed_verdicts`) ; la lecture doit alors décider.
+    # #11677 : ce seul avis ne suffit que sous la sortie tracée de la tête.
     # Sans connexion (banc, porte appelée sans base), la lecture est de toute
     # façon impossible : le chemin historique garde son message d'échec fermé.
     latest_ok = [mark for mark in latest.values()
@@ -1911,15 +1913,22 @@ def _review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
     # borne #10062, donc l'avis de **toutes** ses familles éligibles. Sans
     # décision, la porte reste fermée et nomme les deux sorties ; une lecture
     # impossible ne suppose jamais la décision.
+    # #11677 : même chose pour tout delta écrit par plusieurs familles qui
+    # n'en laisse pas `required` éligibles (`short_families`) : la borne
+    # #10062 ne s'applique que levée (`lifted`) par la sortie tracée ; sans
+    # elle, #11666 passait à un avis sur « required 2 ».
     carried_need = global_families if per_delta else ()
+    lifted = False
     provenance_exit = None
-    if per_delta and global_families:
+    if per_delta:
         from . import review_deltas, review_provenance_exit
+        distinct_need = bool(required >= 2 and distinct_families)
         impossible = any(
             review_deltas.provenance_impossible(
-                delta, families or (), required,
-                distinct=bool(required >= 2 and distinct_families),
+                delta, families or (), required, distinct=distinct_need,
                 carried_families=global_families)
+            or review_deltas.short_families(
+                delta, families or (), required, distinct=distinct_need)
             for delta in delta_sets)
         # B cx2 : l'autorisation vaut pour un seul gel ; le gel courant est
         # le dernier jalon de gel de cette tête parmi les jalons lus.
@@ -1947,6 +1956,7 @@ def _review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
                 out["provenance_exit"] = provenance_exit
                 if provenance_exit.get("applies"):
                     carried_need = ()
+                    lifted = True
     # #2965 : la période ouverte courante se lit sur **tous** les avis
     # retenus, pas seulement sur les `required` premiers choisis pour la
     # famille : un avis d'une troisième famille peut être celui qui a rouvert
@@ -1959,7 +1969,7 @@ def _review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
         required=required, waived=False, distinct_families=distinct_families,
         deltas=delta_sets if per_delta else None,
         policy_families=families,
-        carried_families=carried_need)
+        carried_families=carried_need, lifted=lifted)
     # #7745 : la couverture par delta se juge sur tous les avis retenus ; on
     # garde donc toutes les familles contributives, pas seulement les
     # `required` premières, et la troncature historique ne vaut que sans
@@ -1971,7 +1981,7 @@ def _review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
         missing = review_deltas.uncovered(
             delta_sets, [entry["family"] for entry in accepted], required,
             distinct=distinct, policy_families=families,
-            carried_families=carried_need)
+            carried_families=carried_need, lifted=lifted)
         gaps = {row["index"]: row for row in missing}
         reviewer_families = [entry["family"] for entry in accepted]
         out["deltas"] = []
@@ -2006,7 +2016,7 @@ def _review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
                 if review_deltas.covered(
                         delta_sets, [row["family"] for row in kept], required,
                         distinct=distinct, policy_families=families,
-                        carried_families=carried_need):
+                        carried_families=carried_need, lifted=lifted):
                     break
             accepted = kept
     else:

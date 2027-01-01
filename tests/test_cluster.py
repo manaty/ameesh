@@ -149,6 +149,10 @@ CONTENUS = {
 #: listée ici, fait échouer le test : une migration oblige à trancher.
 #: colonnes fermées en attendant leur classement (aucun GRANT modifié)
 FERMEES = {
+    # #11660 (0674) : porteurs de la clé DeepSeek par hôte (pid, unité,
+    # commande masquée, jamais la valeur) ; lus par budget_drift seul,
+    # fermés aux deux rôles superviseur, aucun GRANT modifié.
+    "host_resources": {"key_consumers"},
     # #8344 (0612) : alertes levées par une application, lues par la passe
     # alerts du notificateur et `ameesh notify list` ; le texte est celui que
     # l'application pousse à l'humain. Table fermée aux deux rôles

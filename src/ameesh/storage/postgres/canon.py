@@ -567,6 +567,14 @@ class Canon(interface.Canon):
             "DELETE FROM agent_candidates WHERE name = %s AND host = %s AND canon = %s",
             (name, host, canon))
 
+    def sync_external_responsible(self, name, responsible, owner) -> None:
+        guard, params = _owner(owner)
+        self.db.execute(
+            "UPDATE agent_registry SET responsible = %s, updated_at = now() "
+            "WHERE name = %s AND mode = 'externe' AND NOT ephemeral "
+            "AND responsible IS DISTINCT FROM %s" + guard,
+            (responsible, name, responsible) + params)
+
     def clear_responsible(self, name, host, owner=None) -> None:
         guard, params = _owner(owner)
         self.db.execute(

@@ -15,6 +15,14 @@ class GateBusy(Exception):
     """The host gate is held by another transaction."""
 
 
+# #11676: a measured wake whose interval spans a later stop was measured from an
+# abandoned power-on (ci-1: power-on 14:01Z, stop 17:21Z, "wake" 14 039 s). It is
+# not a wake: readers fall back to the enrolled delay until the next measure.
+VALID_WAKE_DELAY = ("CASE WHEN wake_measured_for IS NOT NULL AND off_since IS NOT NULL "
+                    "AND off_since > wake_measured_for AND off_since < wake_measured_for"
+                    "+make_interval(secs=>wake_delay_s::float8) THEN NULL ELSE wake_delay_s END")
+
+
 class Queue:
     def ci_boot_evidence(self, host, repo):
         from ... import storage
@@ -644,7 +652,8 @@ class Queue:
                  'draining' if target == 'halt intent' else 'halt_authorized')))
 
     def observed_wake_delay(self, host):
-        rows = self.db.query("SELECT wake_delay_s FROM vm_adapter_observations WHERE host=%s", (host,))
+        rows = self.db.query("SELECT " + VALID_WAKE_DELAY + " AS wake_delay_s "
+                             "FROM vm_adapter_observations WHERE host=%s", (host,))
         return rows[0]['wake_delay_s'] if rows else None
 
     def short_drain(self, host, generation, epoch):
@@ -755,14 +764,23 @@ class Queue:
               provider_state=excluded.provider_state,updated_at=clock_timestamp()
             RETURNING extract(epoch FROM on_since)::float8 AS on_ts,
                       extract(epoch FROM off_since)::float8 AS off_ts,
-                      extract(epoch FROM poweron_at)::float8 AS poweron_ts,wake_delay_s,
+                      extract(epoch FROM poweron_at)::float8 AS poweron_ts,
+                      """ + VALID_WAKE_DELAY + """ AS wake_delay_s,
                       min_on_s,wake_measured_for IS NOT NULL AS wake_measured
         """, (host, state, state, state, min_on_s,
               float(max_gap_s), float(max_gap_s)))[0]
 
     def started(self, host):
-        self.db.execute("UPDATE vm_adapter_observations SET "
-                        "poweron_at=coalesce(poweron_at,clock_timestamp()) WHERE host=%s", (host,))
+        """Open (or keep) the wake episode of a power-on intent.
+
+        #11676: a `poweron_at` older than the last observed stop belongs to an
+        abandoned episode (busy superseded, then the VM stopped without
+        `healthy`): this intent opens a new episode, or the wake would be
+        measured from the abandoned power-on (ci-1: 14 039 s for ~24 min)."""
+        self.db.execute("UPDATE vm_adapter_observations SET poweron_at=CASE "
+                        "WHEN poweron_at IS NULL OR (off_since IS NOT NULL "
+                        "AND off_since > poweron_at) THEN clock_timestamp() "
+                        "ELSE poweron_at END WHERE host=%s", (host,))
 
     def wake_measured(self, host):
         """#10475: the wake of this power-on ends now; `poweron_at` stays.

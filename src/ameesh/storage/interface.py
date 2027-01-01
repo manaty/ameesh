@@ -4986,6 +4986,11 @@ class Canon(Domain):
         qui n'est plus admis), sans toucher aux autres candidats."""
 
     @abc.abstractmethod
+    def sync_external_responsible(self, name: str, responsible: str | None,
+                                  owner) -> None:
+        """Update only the responsible of an existing external session."""
+
+    @abc.abstractmethod
     def clear_responsible(self, name: str, host: str,
                           owner: tuple[str, bool] | None = None) -> None:
         """Vide le responsable d'un agent non éphémère de l'hôte ; `owner`
@@ -7038,6 +7043,12 @@ class HostResources(Domain):
     @abc.abstractmethod
     def latest(self, host: str) -> dict | None:
         """Le dernier relevé de l'hôte, ou None s'il n'y en a jamais eu."""
+
+    def key_consumers(self, since_s: float) -> list[dict]:
+        """#11660 : la dernière lecture des porteurs de clé de chaque hôte
+        (`resources.key_consumers`) des `since_s` dernières secondes : host,
+        sampled_ts, scanned_ts, providers, unreadable. Jamais de valeur."""
+        raise NotImplementedError("key holders per host are unavailable")
 
     @abc.abstractmethod
     def history(self, host: str, limit: int) -> list[dict]:

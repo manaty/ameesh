@@ -345,6 +345,21 @@ class ConfigurationTest(unittest.TestCase):
         self.assertNotEqual(resultat.returncode, 0)
         self.assertIn("nosync", resultat.stderr)
 
+    def test_topologie_revisee_hub_candidat_sans_nosync(self):
+        # #11658 : proposition pour #8027, qualifiée au banc hub-primaire.sh.
+        topologie = json.loads(self.topologie_fichier.read_text(encoding="utf-8"))
+        priorites = {"manaty-mesh-1": 100, "ameesh-agents-1": 90, "ameesh-agents-2": 80}
+        for noeud in topologie["noeuds"]:
+            noeud.update(nofailover=False, nosync=False, priorite=priorites[noeud["nom"]])
+        topologie["primaire_prefere"] = "manaty-mesh-1"
+        self.topologie_fichier.write_text(json.dumps(topologie), encoding="utf-8")
+        resultat = self.generer("--tous", "--verifier")
+        self.assertEqual(resultat.returncode, 0, resultat.stderr)
+        hub = (self.sortie / "manaty-mesh-1" / "patroni.yml").read_text(encoding="utf-8")
+        self.assertIn("failover_priority: 100", hub)
+        self.assertNotIn("nofailover: true", hub)
+        self.assertNotIn("nosync: true", hub)
+
     def test_liste_noeuds(self):
         resultat = _run([sys.executable, str(GENERATEUR), "--topologie",
                          str(self.topologie_fichier), "--liste-noeuds"])

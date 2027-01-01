@@ -2187,6 +2187,18 @@ def sync(db: Db, canon: Canon, host: str, findings: list[Finding] | None = None,
         if admis:
             other_admitted[agent.title] = [h for h in admis if h != host]
 
+    # Une session externe non placée ne dispose d'aucun exécuteur : seul son
+    # responsable est synchronisé, sans créer de ligne ni modifier son hôte.
+    if not host_wide:
+        for agent in canon.agents:
+            if (placement_mod.admission_of(canon, agent.title) is not None
+                    or agent.fiche.member not in loaded
+                    or not NAME_RE.match(agent.title)):
+                continue
+            responsible = (None if block.by_agent.get(agent.title)
+                           else canon.resolve_human(agent.responsible))
+            storage.of(db).canon.sync_external_responsible(agent.title, responsible, owner)
+
     # L165 (EP1) : la relève et les candidats sont déclaratifs, comme le
     # placement. Écrits avant la lecture pour que `_same` voie la fiche du
     # jour ; `set_election` ne déplace jamais l'agent et retire les verdicts

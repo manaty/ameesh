@@ -180,8 +180,10 @@ def valider_topologie(topologie: dict) -> None:
     synchrones = [n for n in noeuds if not n["nosync"]]
     if len(synchrones) < 2:
         raise Erreur("noeuds : au moins deux candidats synchrones attendus")
-    if len([n for n in noeuds if n["nosync"]]) != 1:
-        raise Erreur("noeuds : un seul nœud nosync attendu")
+    # #11658 : la topologie révisée (hub candidat préféré, #8027) n'a aucun
+    # nœud nosync ; la topologie livrée en garde un, le hub.
+    if len([n for n in noeuds if n["nosync"]]) > 1:
+        raise Erreur("noeuds : au plus un nœud nosync attendu")
 
     prefere = topologie["primaire_prefere"]
     if not isinstance(prefere, str) or prefere not in noms:
