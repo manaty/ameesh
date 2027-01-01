@@ -131,6 +131,21 @@ class AlerteTourSansCourrierTest(_Base):
         self.assertIn("porteur", out["pilote"])
         self.assertNotIn("etranger", out)
 
+    def test_porteur_externe_en_tour_signale(self):
+        self._en_tour("bureau", 31)
+        self.db.execute("UPDATE agent_registry SET mode = 'externe' WHERE name = 'bureau'")
+        alerte, = self._alertes()
+        self.assertEqual(alerte["agent"], "bureau")
+
+    def test_attente_sans_courrier_signalee_par_long_turn(self):
+        # point (a) : sans courrier en souffrance, `long_turn` porte le signal
+        self._en_tour("attend")
+        self.db.execute("UPDATE spend_pending SET created_at = now() - interval '31 minutes'")
+        types = [a["type"] for a in exploitation.alerts(self.cfg, self.db)
+                 if a["agent"] == "attend"]
+        self.assertIn("long_turn", types)
+        self.assertNotIn("turn_with_mail", types)
+
     def test_tour_actif_non_signale(self):
         self._en_tour("actif")
         self._en_tour("recent", 5)
