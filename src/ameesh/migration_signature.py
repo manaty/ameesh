@@ -18,10 +18,13 @@ Read-only: Git reads at exact commits, and the decision proof reader.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
+import json
 import posixpath
 import re
 import subprocess
+from urllib.parse import quote
 
 from . import staging_migrations
 
@@ -227,22 +230,280 @@ def _has_commit(repo: str, sha: str) -> bool:
         return False
 
 
-def lot_repository(cfg, app: str, sha: str) -> str | None:
-    """A local clone of the lot's project holding `sha`: the declared radar
-    repository, else the radar's private clone; None when neither has it (a
-    host without the project cannot apply the rule, the gate still does)."""
-    import os
-    from . import radar
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_ISSUE_REF_RE = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#\d+$")
+
+
+def _repo_slug(value) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if _REPO_RE.fullmatch(text):
+        return text
     try:
-        project = radar.settings_of(cfg).projects.get(app)
-    except Exception:  # noqa: BLE001 - unreadable settings: no repository
+        from . import migrations
+        return migrations.github_repo(text) or ""
+    except Exception:  # noqa: BLE001 - unusual URL: not a repository
+        return ""
+
+
+def _item_slug(item: dict | None) -> str:
+    for key in ("issue_ref", "pr_ref"):
+        match = _ISSUE_REF_RE.match(str((item or {}).get(key) or "").strip())
+        if match and _REPO_RE.fullmatch(match.group(1)):
+            return match.group(1)
+    return ""
+
+
+def _project_entries(cfg) -> list[dict]:
+    """Declarations naming a project on this host, in reading order: radar,
+    release, packet_watch. An unreadable block adds nothing."""
+    entries = []
+    if cfg is None:
+        return entries
+    try:
+        from . import radar
+        projects = radar.settings_of(cfg).projects
+    except Exception:  # noqa: BLE001 - unreadable settings: no radar clones
+        projects = {}
+    for name, project in (projects or {}).items():
+        entries.append({
+            "source": "radar", "name": str(name),
+            "repo": str(getattr(project, "repo", "") or ""),
+            "target": str(getattr(project, "target", "") or ""),
+            "github": str(getattr(project, "github", "") or ""),
+        })
+    for source in ("release", "packet_watch"):
+        block = getattr(cfg, source, None)
+        declared = block.get("projects") if isinstance(block, dict) else None
+        if not isinstance(declared, dict):
+            continue
+        for name, entry in sorted(declared.items()):
+            if not isinstance(entry, dict):
+                continue
+            entries.append({
+                "source": source, "name": str(name),
+                "repo": str(entry.get("repo") or ""),
+                "target": str(entry.get("target") or ""),
+                "github": str(entry.get("github") or ""),
+            })
+    return entries
+
+
+def _project_slugs(cfg, app: str, entries, item: dict | None = None) -> list[str]:
+    slugs: list[str] = []
+
+    def add(value) -> None:
+        slug = _repo_slug(value)
+        if slug and slug.casefold() not in [known.casefold() for known in slugs]:
+            slugs.append(slug)
+
+    want = str(app or "").strip().casefold()
+    for entry in entries:
+        if entry["name"].strip().casefold() == want:
+            add(entry["github"])
+    if cfg is not None:
+        try:
+            from . import plan_github
+            add(plan_github.settings_of(cfg).repo_for(app))
+        except Exception:  # noqa: BLE001 - unreadable settings: other declarations
+            pass
+    if not slugs:
+        add(_item_slug(item))
+    if not slugs:
+        import os
+        try:
+            from . import migrations
+            for entry in entries:
+                if entry["name"].strip().casefold() != want:
+                    continue
+                path = os.path.expanduser(entry["repo"])
+                if entry["repo"] and os.path.isdir(path):
+                    add(migrations.origin_repo(path))
+        except Exception:  # noqa: BLE001 - unreadable origin: no slug
+            pass
+    return slugs
+
+
+def _matched_entries(entries, app: str, slugs) -> list[dict]:
+    want = str(app or "").strip().casefold()
+    keys = {slug.casefold() for slug in slugs}
+    matched = []
+    for entry in entries:
+        github = _repo_slug(entry["github"])
+        if entry["name"].strip().casefold() == want or (
+                github and github.casefold() in keys):
+            matched.append(entry)
+    return matched
+
+
+def _declared_clones(cfg, app: str, item: dict | None = None) -> list[tuple[str, str]]:
+    """(clone path, declared target) of the project's local clones declared on
+    this host: radar, release then packet_watch, plus radar's private clone
+    and a checkout declared for the project's GitHub repository."""
+    import os
+    entries = _project_entries(cfg)
+    slugs = _project_slugs(cfg, app, entries, item)
+    matched = _matched_entries(entries, app, slugs)
+    if not matched and slugs:
+        try:
+            from . import migrations
+            wanted = {slug.casefold() for slug in slugs}
+            for entry in entries:
+                if not entry["repo"]:
+                    continue
+                origin = migrations.origin_repo(os.path.expanduser(entry["repo"]))
+                if origin and migrations.repo_key(origin) in wanted:
+                    matched.append(entry)
+        except Exception:  # noqa: BLE001 - unreadable origin: next clone
+            pass
+    paths: list[tuple[str, str]] = []
+
+    def add(value, target="") -> None:
+        text = os.path.expanduser(str(value or "").strip())
+        if text and os.path.isdir(text) and all(path != text for path, _ in paths):
+            paths.append((text, str(target or "")))
+
+    for entry in matched:
+        add(entry["repo"], entry["target"])
+    if cfg is not None and getattr(cfg, "state_dir", ""):
+        try:
+            from . import radar
+            names = [app] + [entry["name"] for entry in matched
+                             if entry["source"] == "radar"]
+            for name in names:
+                if not name:
+                    continue
+                target = next((entry["target"] for entry in matched
+                               if entry["name"] == name), "")
+                add(radar.clone_dir(cfg, name), target)
+        except Exception:  # noqa: BLE001 - no private clone directory
+            pass
+    if slugs and cfg is not None:
+        try:
+            from . import migrations
+            for slug in slugs:
+                found = migrations.checkout_for(slug, cfg)
+                if found:
+                    add(found)
+        except Exception:  # noqa: BLE001 - unreadable declarations: no checkout
+            pass
+    return paths
+
+
+def _project_target(cfg, app: str, slugs, item: dict | None = None) -> str:
+    try:
+        from . import intake_neighbors
+        target = intake_neighbors.project_target(
+            cfg, app, slugs[0] if slugs else "")
+    except Exception:  # noqa: BLE001 - unreadable target declaration
+        target = ""
+    target = str(target or "").strip()
+    if target:
+        return target
+    branch = (item or {}).get("branch_target")
+    return branch.strip() if isinstance(branch, str) else ""
+
+
+def lot_repository(cfg, app: str, sha: str) -> str | None:
+    """A local clone of the lot's project holding `sha`: a clone declared on
+    this host (radar, release, packet_watch), else the radar's private clone;
+    None when none has it (a host without the project cannot apply the rule,
+    the gate still does)."""
+    import os
+    if not sha:
         return None
-    if project is None:
-        return None
-    for repo in (project.repo, radar.clone_dir(cfg, app)):
-        if repo and os.path.isdir(repo) and sha and _has_commit(repo, sha):
+    for repo, _target in _declared_clones(cfg, app):
+        if repo and os.path.isdir(repo) and _has_commit(repo, sha):
             return repo
     return None
+
+
+def _github_read(cfg, path: str):
+    from . import github_cli
+    return github_cli.read_path(cfg, path)
+
+
+def _github_target_sha(cfg, slug: str, target: str) -> str:
+    ref = str(target or "").strip()
+    for prefix in ("refs/remotes/origin/", "refs/heads/", "origin/"):
+        if ref.startswith(prefix):
+            ref = ref[len(prefix):]
+            break
+    if not ref or ref == "HEAD":
+        data = _github_read(cfg, "/repos/%s" % slug)
+        branch = data.get("default_branch") if isinstance(data, dict) else None
+        if not isinstance(branch, str) or not branch.strip():
+            raise ValueError("default branch unreadable")
+        ref = branch.strip()
+    if re.fullmatch(r"[0-9a-fA-F]{40}", ref):
+        return ref.lower()
+    if any(char.isspace() for char in ref):
+        raise ValueError("invalid target ref")
+    data = _github_read(cfg, "/repos/%s/commits/%s" % (slug, quote(ref, safe="")))
+    sha = data.get("sha") if isinstance(data, dict) else None
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise ValueError("commit SHA unreadable")
+    return sha
+
+
+def _github_policy_enabled(cfg, slug: str, sha: str) -> bool:
+    path = "/repos/%s/contents/%s?ref=%s" % (
+        slug, quote(staging_migrations.POLICY_PATH, safe="/"), quote(sha, safe=""))
+    try:
+        data = _github_read(cfg, path)
+    except Exception as exc:  # noqa: BLE001 - only an absent policy file is off
+        if getattr(exc, "status", None) == 404:
+            return staging_migrations.load_policy(None).get(POLICY_KEY) is True
+        raise
+    if isinstance(data, str):
+        return staging_migrations.load_policy(data).get(POLICY_KEY) is True
+    if not isinstance(data, dict):
+        raise ValueError("policy response unreadable")
+    encoding = data.get("encoding")
+    content = data.get("content")
+    if "content" not in data and "encoding" not in data and "schema" in data:
+        return staging_migrations.load_policy(
+            json.dumps(data)).get(POLICY_KEY) is True
+    if encoding not in (None, "base64") or not isinstance(content, str):
+        raise ValueError("policy response unreadable (encoding %r)" % (encoding,))
+    if encoding is None and content.lstrip().startswith("{"):
+        text = content
+    else:
+        try:
+            text = base64.b64decode(content).decode("utf-8")
+        except (ValueError, UnicodeError) as exc:
+            raise ValueError("policy content unreadable") from exc
+    return staging_migrations.load_policy(text).get(POLICY_KEY) is True
+
+
+def _remote_target_rule(cfg, app: str, item: dict | None = None):
+    """(readable, enabled, reason) of the project's migration rule at its
+    target, read through the GitHub API when no local clone holds the target.
+    An unreadable target (missing repository declaration, API error, invalid
+    policy) is not a disabled rule: it stays in doubt."""
+    if cfg is None:
+        return False, False, "no configuration on this host"
+    entries = _project_entries(cfg)
+    slugs = _project_slugs(cfg, app, entries, item)
+    if not slugs:
+        return False, False, (
+            "no GitHub repository declared for %s (github.projects, or "
+            "radar/release/packet_watch projects)" % (app or "?"))
+    slug = slugs[0]
+    target = _project_target(cfg, app, slugs, item)
+    if not target:
+        for entry in _matched_entries(entries, app, slugs):
+            if entry["target"]:
+                target = entry["target"]
+                break
+    try:
+        sha = _github_target_sha(cfg, slug, target or "origin/HEAD")
+        enabled = _github_policy_enabled(cfg, slug, sha)
+    except Exception as exc:  # noqa: BLE001 - unreadable target: doubt, refused
+        return False, False, "GitHub %s at %s unreadable (%s)" % (
+            slug, target or "origin/HEAD", exc)
+    return True, enabled, ""
 
 
 def ask_for_lot(cfg, db, item: dict, question: str, approved) -> dict[str, str] | None:
@@ -255,14 +516,30 @@ def ask_for_lot(cfg, db, item: dict, question: str, approved) -> dict[str, str] 
         # An unfrozen lot: the project's rule is read on its target, and the
         # request is refused if the rule applies there. A target that cannot
         # be read leaves the rule in doubt: refused too (B2 ameesh-cx2).
-        repo = _target_repository(cfg, str(item.get("app") or ""))
-        if repo is None:
+        app = str(item.get("app") or "")
+        repo = _target_repository(cfg, app, item)
+        if repo is not None:
+            return ask_sums(question, approved, repo=repo[0], frozen_sha="",
+                            policy_sha=repo[1])
+        readable, enabled, reason = _remote_target_rule(cfg, app, item)
+        if not readable:
+            host = str(getattr(cfg, "host", "") or "") or "?"
+            name = app or "?"
             raise SignatureError(
                 "the request cites %s but the project %s cannot be read on its "
-                "target (configuration or clone unavailable): whether its signed "
-                "sums are required is unknown" % (", ".join(cited(question)),
-                                                 item.get("app") or "?"))
-        return ask_sums(question, approved, repo=repo[0], frozen_sha="", policy_sha=repo[1])
+                "target (host %s; configuration or clone unavailable: declare "
+                "radar.projects.%s.repo, release.projects.%s.repo or "
+                "packet_watch.projects.%s.repo, or authenticate github.projects"
+                ".%s with a GitHub token/gh; %s): whether its signed sums are "
+                "required is unknown"
+                % (", ".join(cited(question)), name, host, name, name, name,
+                   name, reason))
+        if enabled:
+            raise SignatureError(
+                "the request cites %s but the lot is not frozen: freeze it "
+                "first, the approved SHA-256 is read at the frozen SHA"
+                % ", ".join(cited(question)))
+        return None
     repo = lot_repository(cfg, str(item.get("app") or ""), frozen)
     if repo is None:
         raise SignatureError(
@@ -272,20 +549,18 @@ def ask_for_lot(cfg, db, item: dict, question: str, approved) -> dict[str, str] 
     return ask_sums(question, approved, repo=repo, frozen_sha=frozen)
 
 
-def _target_repository(cfg, app: str):
+def _target_repository(cfg, app: str, item: dict | None = None):
     import os
     from . import radar
-    try:
-        project = radar.settings_of(cfg).projects.get(app)
-    except Exception:  # noqa: BLE001 - unreadable settings: no repository
-        return None
-    if project is None:
-        return None
-    for repo in (project.repo, radar.clone_dir(cfg, app)):
-        if not repo or not os.path.isdir(repo):
+    entries = _project_entries(cfg)
+    slugs = _project_slugs(cfg, app, entries, item)
+    target = _project_target(cfg, app, slugs, item)
+    for repo, declared in _declared_clones(cfg, app, item):
+        use = target or declared or "origin/HEAD"
+        if not os.path.isdir(repo):
             continue
         try:
-            sha = radar.target_commit(repo, project.target or "origin/HEAD")[0]
+            sha = radar.target_commit(repo, use)[0]
         except Exception:  # noqa: BLE001 - unreadable target: next clone
             sha = None
         if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha):
