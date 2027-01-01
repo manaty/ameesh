@@ -185,6 +185,28 @@ class KeyConsumersTest(Fixture):
             self.assertTrue(found[pid]["runner"])
             self.assertEqual(found[pid]["unit"], "ameesh-runner-agent@impl.service")
 
+    def test_metadonnees_masquees(self):
+        # revues B de cx2 et mty-amh-impl-06 (1a9ede0c) : un chemin, une
+        # unité, une minuterie, un scope nommés avec la valeur de la clé
+        secret = "hunter2short"
+        write(os.path.join(self.tmp.name, secret, "env"), "DEEPSEEK_API_KEY=%s\n" % secret)
+        write(os.path.join(self.units, "x-%s.service" % secret),
+              "[Service]\nEnvironmentFile=%s\n" % os.path.join(self.tmp.name, secret, "env"))
+        write(os.path.join(self.units, "x-%s.timer" % secret), "[Timer]\nOnCalendar=daily\n")
+        proc(self.proc, 600, env=["DEEPSEEK_API_KEY=" + KEY],
+             argv=["python3"], cgroup="0::/user.slice/run-%s.scope\n" % KEY)
+        found = self.scan()
+        dumped = json.dumps(found)
+        self.assertNotIn(secret, dumped)
+        self.assertNotIn(KEY, dumped)
+        units = {u["unit"]: u for u in found["providers"]["deepseek"]["units"]}
+        masked = units["x-<masqué>.service"]
+        self.assertEqual(masked["timers"], ["x-<masqué>.timer"])
+        self.assertIn("/<masqué>/env", masked["via"])
+        self.assertTrue(masked["path"].endswith("x-<masqué>.service"))
+        [holder] = [p for p in found["providers"]["deepseek"]["processes"] if p["pid"] == 600]
+        self.assertEqual(holder["unit"], "run-<masqué>.scope")
+
     def test_jamais_la_valeur_ni_un_hachage(self):
         text = json.dumps(self.scan())
         for secret in (KEY, KEY[3:], "hunter2secret", "pw123"):

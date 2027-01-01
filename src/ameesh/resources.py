@@ -1416,7 +1416,7 @@ KEY_COMMANDS = frozenset({
     "codex", "deepseek", "dsh", "ameesh", "agent-runner", "agent-mail",
     "agent-mesh", "curl", "wget", "git", "gh", "psql", "systemd", "sleep"})
 
-#: `python3.12`, `python3.12-dbg` : un interpréteur versionné de la liste
+#: `python3.12`, `node22` : un interpréteur versionné de la liste
 _VERSIONED = re.compile(r"^(python[23]?|ruby|perl|node)[0-9][0-9.]*$")
 
 
@@ -1510,7 +1510,8 @@ def _runner_unit(unit: str | None) -> bool:
 
 
 def key_processes(prefix: str, *, proc_root: str = platform.PROC,
-                  boot: float | None = None) -> tuple[list[dict], int]:
+                  boot: float | None = None,
+                  secrets: set | None = None) -> tuple[list[dict], int]:
     """#11660 : les processus lisibles dont l'environnement porte `prefix`
     (non vide) : pid, ppid, comm, commande masquée, unité, démarrage,
     `runner` (dans l'unité d'un exécuteur : ses tours entrent au grand livre,
@@ -1554,9 +1555,11 @@ def key_processes(prefix: str, *, proc_root: str = platform.PROC,
         ppid, started = _proc_start(proc_root, pid, boot)
         parts = _proc_cgroup(proc_root, pid)
         unit = _cgroup_unit(parts)
-        secrets = [v.decode("utf-8", "replace") for v in values]
-        out.append({"pid": int(pid), "ppid": ppid, "comm": allowed_command(comm, secrets),
-                    "command": mask_command(argv, secrets, exe), "unit": unit,
+        known = [v.decode("utf-8", "replace") for v in values]
+        if secrets is not None:
+            secrets.update(known)
+        out.append({"pid": int(pid), "ppid": ppid, "comm": allowed_command(comm, known),
+                    "command": mask_command(argv, known, exe), "unit": unit,
                     "started_ts": started,
                     "runner": any(_runner_unit(part) for part in parts or ()),
                     "vars": names})
@@ -1631,9 +1634,11 @@ def _expand_specifiers(value: str, spec: dict[str, str]) -> str | None:
     return "".join(out)
 
 
-def _file_carries(path: str, prefix: str) -> bool | None:
+def _file_carries(path: str, prefix: str, secrets: set | None = None) -> bool | None:
     """Le fichier d'environnement affecte-t-il `prefix[_*]` (non vide) ?
-    None illisible ; la valeur n'est ni gardée ni rendue."""
+    None illisible ; la valeur n'est jamais rendue, seulement ajoutée à
+    `secrets` pour masquer les métadonnées publiées (`_scrub`)."""
+    found = False
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -1641,14 +1646,18 @@ def _file_carries(path: str, prefix: str) -> bool | None:
                 if line.startswith("export "):
                     line = line[7:].lstrip()
                 name, sep, value = line.partition("=")
-                if sep and value.strip().strip("'\"") and _key_var(name.strip(), prefix):
-                    return True
+                value = value.strip().strip("'\"")
+                if sep and value and _key_var(name.strip(), prefix):
+                    found = True
+                    if secrets is not None:
+                        secrets.add(value)
     except OSError:
         return None
-    return False
+    return found
 
 
-def key_units(prefix: str, dirs: list[str] | None = None) -> list[dict]:
+def key_units(prefix: str, dirs: list[str] | None = None,
+              secrets: set | None = None) -> list[dict]:
     """#11660 : les unités systemd utilisateur dont la configuration porte
     `prefix` : `Environment=` qui l'affecte, ou `EnvironmentFile=` qui le
     contient (fragments `*.d/*.conf` compris). Chaque entrée : unit, path
@@ -1693,10 +1702,12 @@ def key_units(prefix: str, dirs: list[str] | None = None) -> list[dict]:
                     for word in _split(value):
                         name, sep, val = word.partition("=")
                         if sep and val and _key_var(name, prefix):
+                            if secrets is not None:
+                                secrets.add(val)
                             via = "Environment"
                 elif key == "EnvironmentFile" and value:
                     target = _expand_specifiers(value.lstrip("-"), spec)
-                    if target and _file_carries(os.path.expanduser(target), prefix):
+                    if target and _file_carries(os.path.expanduser(target), prefix, secrets):
                         via = "EnvironmentFile:" + target
                 if via and (unit, via) not in seen:
                     seen.add((unit, via))
@@ -1724,16 +1735,44 @@ def key_consumers(*, now: float | None = None, proc_root: str = platform.PROC,
     "processes", "units", "truncated"}}, "unreadable"}`."""
     out: dict = {"scanned_ts": time.time() if now is None else float(now),
                  "providers": {}, "unreadable": 0}
+    secrets: set = set()
     for provider, prefix in sorted((KEY_ENVS if envs is None else envs).items()):
-        procs, unreadable = key_processes(prefix, proc_root=proc_root, boot=boot)
-        units = key_units(prefix, unit_dirs)
+        procs, unreadable = key_processes(prefix, proc_root=proc_root, boot=boot,
+                                          secrets=secrets)
+        units = key_units(prefix, unit_dirs, secrets)
         out["unreadable"] = max(out["unreadable"], unreadable)
         shown = procs[:KEY_CONSUMERS_MAX]
         out["providers"][provider] = {
             "var": prefix, "processes": shown, "units": units[:KEY_CONSUMERS_MAX],
             "truncated": max(0, len(procs) - len(shown))
                          + max(0, len(units) - KEY_CONSUMERS_MAX)}
-    return out
+    return _scrub(out, secrets)
+
+
+#: #11660 : ce qui remplace une valeur connue de la clé dans une métadonnée
+KEY_MASK = "<masqué>"
+
+
+def _scrub(obj, secrets: set):
+    """#11660 (revues B de cx2 et mty-amh-impl-06 sur 1a9ede0c) : toute
+    chaîne publiée — unité, chemin de fichier, `via`, minuterie, commande —
+    est choisie par l'appelant et peut contenir la clé (un fichier
+    `/home/u/<valeur>`, un scope nommé avec elle) : chaque valeur connue,
+    lue pendant ce relevé (environ, Environment=, EnvironmentFile=), y est
+    remplacée par `KEY_MASK`, la plus longue d'abord."""
+    ordered = sorted((v for v in secrets if v), key=len, reverse=True)
+    def walk(item):
+        if isinstance(item, str):
+            for value in ordered:
+                if value in item:
+                    item = item.replace(value, KEY_MASK)
+            return item
+        if isinstance(item, list):
+            return [walk(x) for x in item]
+        if isinstance(item, dict):
+            return {k: walk(v) for k, v in item.items()}  # clés fixes
+        return item
+    return walk(obj) if ordered else obj
 
 
 class KeyScanner:
