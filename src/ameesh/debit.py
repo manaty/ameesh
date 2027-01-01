@@ -2679,6 +2679,14 @@ def build(*, items: Iterable[Mapping[str, Any]],
                     rejected_window.append(hold.get("by") or "?")
                     window = None
                 else:
+                    if ((due_ts is None or due_ts <= now)
+                            and _decoupage_project(item) is not None):
+                        # #11651 : « hold: fenêtre : » sans date lisible ni
+                        # réveil, ou échue, datée d'office par la passe de
+                        # découpage (#11640) : cette date fait foi.
+                        auto, auto_due = _split_hold_window(hold, lot_events)
+                        if auto is not None:
+                            window, due_ts = auto, auto_due
                     if due_ts is None:
                         unreadable.append(
                             "lot %d: observation window due date unreadable: %s"

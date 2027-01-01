@@ -3102,12 +3102,13 @@ def underuse_task(db, project: str, split: dict, item: Measure,
     return {"lot": lot, "pilots": alerted, "count": count, "window": key}
 
 
-def _hold_cited_state(db, ident: int) -> bool | None:
+def _hold_cited_state(db, ident: int, project: str | None = None) -> bool | None:
     """#11577, #11588 : le lot cité `ident` est-il pris, livré ou validé ?
     None s'il n'existe pas (référence étrangère : message, décision) ou s'il
     est réservé à un exécutant externe (#3447 : ce n'est pas un lot à confier,
-    il ne retient pas la revue). Une lecture en échec ne conclut pas : False
-    (le doute ne réveille pas)."""
+    il ne retient pas la revue). #11651 : None aussi pour un lot d'un autre
+    projet que `project` (hors de ce découpage). Une lecture en échec ne
+    conclut pas : False (le doute ne réveille pas)."""
     try:
         item = work.get(db, int(ident))
     except Exception:  # noqa: BLE001 - lecture en échec : pas de conclusion
@@ -3116,6 +3117,11 @@ def _hold_cited_state(db, ident: int) -> bool | None:
         return None
     if str(item.get("external_executor") or "").strip():
         return None
+    if project is not None:
+        from . import projects as projects_mod
+        other = projects_mod.lot_project(item)
+        if other is not None and other != project:
+            return None
     if str(item.get("assignee") or "").strip():
         return True
     state = str(item.get("state") or "")
@@ -3127,18 +3133,20 @@ def _hold_cited_state(db, ident: int) -> bool | None:
     return False
 
 
-def hold_cited_lots(db, split_id: int, note: str) -> tuple[list[int], list[int]]:
+def hold_cited_lots(db, split_id: int, note: str, project: str | None = None
+                    ) -> tuple[list[int], list[int]]:
     """#11577, #11588 : `(connus, non résolus)` des lots cités `#N` par un hold
     de découpage. Le lot de découpage lui-même, les références étrangères
-    (numéro qui ne désigne aucun lot : message, décision) et les lots réservés
-    à un exécutant externe (#3447) sont ignorés."""
+    (numéro qui ne désigne aucun lot : message, décision), les lots réservés
+    à un exécutant externe (#3447) et, #11651, les lots d'un autre projet que
+    `project` (le découpage ne les confie pas) sont ignorés."""
     known: list[int] = []
     pending: list[int] = []
     for ident in referenced_lots(note):
         number = int(ident)
         if number == int(split_id) or number in known:
             continue
-        resolved = _hold_cited_state(db, number)
+        resolved = _hold_cited_state(db, number, project)
         if resolved is None:
             continue
         known.append(number)
@@ -3228,13 +3236,25 @@ def date_hold(db, project: str, split: dict, hold: dict, *, now: float,
         return None
     lot = int(split["id"])
     note = str(hold.get("note") or "")
-    if (EXHAUSTED_RE.match(note) or planned_waits.observation_hold(note)
+    if (EXHAUSTED_RE.match(note)
             or planned_waits.external_hold(note) is not None):
+        return None
+    from .debit import wake_state
+    try:
+        armed = wake_state(work.events(db, lot, None) or ())
+    except Exception:  # noqa: BLE001 - journal illisible : rien d'office
+        return None
+    # #11651 : une « fenêtre » n'en est une que si le débit la lit comme telle
+    # (#4235 : échéance écrite lisible, ou réveil du même auteur armé après le
+    # hold) et qu'elle tient encore ; sinon (réveil annulé, aucune date), le
+    # hold est daté d'office comme un hold brut.
+    window, window_due = planned_waits.observation_for_hold(hold, wake=armed)
+    if window is not None and window_due is not None and window_due > now:
         return None
     # Seul un hold qui ne cite aucun lot connu est daté : un hold qui cite des
     # lots, même tous pris, relève de `review_hold` (#11577, #11595), dont le
     # réveil ne doit pas être masqué par une fenêtre.
-    known, _pending = hold_cited_lots(db, lot, note)
+    known, _pending = hold_cited_lots(db, lot, note, project)
     if known:
         return None
     if plan_alerts:
@@ -3243,11 +3263,6 @@ def date_hold(db, project: str, split: dict, hold: dict, *, now: float,
             return None             # la tâche est due : elle part cette passe
     key = hold_key(hold)
     if _marked(db, lot, HOLD_WINDOW_NOTE_PREFIX, key):
-        return None
-    from .debit import wake_state
-    try:
-        armed = wake_state(work.events(db, lot, None) or ())
-    except Exception:  # noqa: BLE001 - journal illisible : rien d'office
         return None
     if armed is not None and float(armed.get("due_ts") or 0.0) > now:
         return None
@@ -3285,7 +3300,7 @@ def review_hold(db, project: str, split: dict, hold: dict, *, listing=(),
         return None
     lot = int(split["id"])
     note = str(hold.get("note") or "")
-    known, pending = hold_cited_lots(db, lot, note)
+    known, pending = hold_cited_lots(db, lot, note, project)
     key = hold_key(hold)
     memo = {} if state is None else state.setdefault(HOLD_REVIEW_STATE_KEY, {})
     entry = memo.get(str(lot))
