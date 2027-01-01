@@ -351,10 +351,13 @@ def snapshot(cfg, db, *,
     readings = store.hosts.current(host) if host else []
     host_reading = readings[0] if readings else None
     runners = store.hosts.runners(host, READING_MAX_AGE_S) if host else []
-    return build(cfg, agents=rows, runner_id=runner_id, socket_path=socket_path,
+    body = build(cfg, agents=rows, runner_id=runner_id, socket_path=socket_path,
                  control_socket=control_socket, host_reading=host_reading,
                  runner_readings=runners, lots=lots,
                  organisations=_organisations(cfg), gate=gate, now=now)
+    from .modules import loaded_external_modules
+    body["runners"][0]["loaded_modules"] = loaded_external_modules()
+    return body
 
 
 # --------------------------------------------------------------------------
