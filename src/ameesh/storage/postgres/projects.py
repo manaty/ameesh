@@ -82,6 +82,9 @@ WITH unread AS (
            extract(epoch from r.operator_pause_until)::float8 AS operator_pause_until_ts,
            (r.lease_owner IS NOT NULL
             AND r.lease_expires_at > clock_timestamp()) AS lease_live,
+           -- #11744 : preuve de vie de l'exécuteur sur l'hôte de l'agent
+           extract(epoch from r.runner_seen_at)::float8 AS runner_seen_ts,
+           r.runner_seen_host, r.runner_seen_owner,
            extract(epoch from p.created_at)::float8     AS turn_started_ts,
            extract(epoch from r.status_since)::float8   AS status_since_ts,
            extract(epoch from r.last_turn_at)::float8   AS last_turn_ts,

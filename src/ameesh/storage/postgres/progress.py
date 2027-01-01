@@ -269,6 +269,9 @@ class Progress(interface.Progress):
                    -- complète du registre par auteur.
                    r.canon,
                    (r.lease_owner IS NOT NULL AND r.lease_expires_at > now()) AS lease_live,
+                   -- #11744 : preuve de vie de l'exécuteur sur l'hôte de l'agent
+                   extract(epoch from r.runner_seen_at)::float8 AS runner_seen_ts,
+                   r.runner_seen_host, r.runner_seen_owner,
                    extract(epoch from r.last_turn_at)::float8 AS last_turn_ts,
                    extract(epoch from r.last_seen)::float8    AS last_seen_ts,
                    extract(epoch from r.updated_at)::float8   AS updated_ts,

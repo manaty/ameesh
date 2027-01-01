@@ -310,6 +310,10 @@ def agent_detail(db, name: str, *, cfg=None, footprint: bool = False, sees=None)
     if row is None:
         return None
     row = dict(row)
+    # #11744 : l'état de l'agent distingue « sans exécuteur » de « idle »
+    now = time.time()
+    row["state"] = progress.agent_state(row, now=now, cfg=cfg)
+    row["executor_live"] = progress.executor_live(row, now=now, cfg=cfg)
     # #1070 : the budget pause reaches `show --json` too, as it does
     # `list --json` and `/api/v1/agents` (set in `_annotate_agents`)
     row["paused_on_budget"] = progress.paused_on_budget(row)
@@ -489,7 +493,7 @@ def cmd_list(cfg: Config, args: argparse.Namespace) -> int:
         # #1782 : la colonne HARNESS fait 10, pas 9 — la valeur étoilée d'un
         # harnais vivant de 9 lettres (`(live or '?')[:9] + '*'`) en fait 10 ;
         # à 9, la ligne entière se décalait d'un caractère.
-        print("%-20s %-12s %-10s %-10s %-11s %-22s %-8s %-5s %-5s %-13s %-4s %s" % (
+        print("%-20s %-12s %-10s %-10s %-14s %-22s %-8s %-5s %-5s %-13s %-4s %s" % (
             "NAME", "PROJECT", "HARNESS", "HOST", "STATUS", "LEASE", "UNREAD", "ITEMS",
             "BUILD", "BUDGET", "KEY", "ACTIVITY"))
         session_differs = False
@@ -507,6 +511,10 @@ def cmd_list(cfg: Config, args: argparse.Namespace) -> int:
             if row.get("mode") == "externe":
                 # L37 (0030) : session humaine, jamais réveillée par ameesh
                 status = "ext/" + status
+            if progress.agent_state(row, now=now, cfg=cfg) == progress.NO_EXECUTOR_STATE:
+                # #11744 : un agent au repos sans exécuteur vivant sur son hôte
+                # n'est pas « idle », personne ne le relèvera.
+                status = "sans exécuteur"
             # #1250 : la colonne dit le harnais de la session VIVANTE (L242b) ;
             # une étoile signale qu'il diffère du harnais déclaré, et le pied
             # explique la marque (la déclaration reste lisible dans `show`).
@@ -529,11 +537,11 @@ def cmd_list(cfg: Config, args: argparse.Namespace) -> int:
                 wrote_from = (row.get("last_mail_host") or "").strip()
                 if wrote_from and wrote_from != (row.get("host") or "").strip():
                     last += " from " + wrote_from
-            print("%-20s %-12s %-10s %-10s %-11s %-22s %-8d %-5d %-5s %-13s %-4s %s" % (
+            print("%-20s %-12s %-10s %-10s %-14s %-22s %-8d %-5d %-5s %-13s %-4s %s" % (
                 row["name"][:20], project_label(agent_project_label(row))[:12],
                 ((live or "?")[:9] + ("*" if starred else "")),
                 (row.get("host") or "")[:10],
-                status[:11], _lease(row), int(row.get("unread") or 0),
+                status[:14], _lease(row), int(row.get("unread") or 0),
                 open_by_agent.get(row["name"], 0),
                 "%d!" % wip if cap is not None and wip > cap else str(wip), _budget(row),
                 ("owner" if row.get("has_owner_key")
@@ -1596,6 +1604,8 @@ def cmd_show(cfg: Config, args: argparse.Namespace) -> int:
         status = row.get("status")
         if pause and status not in ("stopped", "dead", "blocked"):
             status = "pause-next" if pause.get("after_turn") else "op-paused"
+        elif row.get("state") == progress.NO_EXECUTOR_STATE:
+            status = "sans exécuteur"
         if row.get("footprint"):
             print(host_idle.line(row["footprint"]))
         elif row.get("footprint_unavailable"):
@@ -1604,7 +1614,9 @@ def cmd_show(cfg: Config, args: argparse.Namespace) -> int:
         print("workspace: %s" % (row.get("chantier") or "—"))
         print("harness  : %-9s host: %-12s status: %s%s" % (
             row.get("harness") or "?", row.get("host") or "—", status,
-            (" (%s)" % row["status_text"]) if row.get("status_text") else ""))
+            (" (%s)" % row["status_text"])
+            if row.get("status_text")
+            and row.get("state") != progress.NO_EXECUTOR_STATE else ""))
         # L242b/#1250 : le harnais DÉCLARÉ ne dit pas sous lequel la session
         # tourne (harnais emprunté) ; quand la session vivante en a un autre,
         # la ligne le dit — c'est la lecture qui a produit le cas #1024.
