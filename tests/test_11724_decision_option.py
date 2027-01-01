@@ -1,3 +1,5 @@
+import json
+from pathlib import Path
 import unittest
 from unittest import mock
 
@@ -9,6 +11,17 @@ class DecisionOptionTest(unittest.TestCase):
         self.view = {'id': 42, 'owner': None, 'state': 'pending',
                      'question': 'Autoriser ?', 'project': 'p',
                      'options': [{'key': 'a'}, {'key': 'b'}]}
+
+    def test_shared_request_digest_vectors(self):
+        path = Path(__file__).parent / 'vectors' / 'decision_request_digest.json'
+        vectors = json.loads(path.read_text(encoding='utf-8'))
+        for vector in vectors:
+            with self.subTest(id=vector['view']['id']):
+                self.assertEqual(decisions.request_digest(vector['view']),
+                                 vector['request_digest'])
+        reordered = dict(vectors[1]['view'])
+        reordered['options'] = list(reversed(reordered['options']))
+        self.assertNotEqual(decisions.request_digest(reordered), vectors[1]['request_digest'])
 
     def test_option_shaped_free_answer_refused_before_signing(self):
         with mock.patch.object(decisions, 'get', return_value=self.view), \

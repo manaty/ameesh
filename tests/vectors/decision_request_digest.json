@@ -1,0 +1,54 @@
+[
+  {
+    "view": {
+      "id": 42,
+      "owner": "human:élise",
+      "project": "projet",
+      "lot": 7,
+      "lot_title": "Décision 🐈",
+      "requester": "agent",
+      "question": "Autoriser l’accès ?",
+      "options": [
+        {
+          "key": "a",
+          "label": "Oui — déjà prêt"
+        },
+        {
+          "key": "b",
+          "label": "Non"
+        }
+      ],
+      "recommend": "a",
+      "why": "Vérifié",
+      "supersedes": null,
+      "supersedes_option": null
+    },
+    "request_digest": "sha256:10b7e0b6deb391d0c7dcca0c7369a744870004ddba1bcc309bf293339e064f8c"
+  },
+  {
+    "view": {
+      "id": 43,
+      "owner": null,
+      "project": "test",
+      "lot": null,
+      "lot_title": null,
+      "requester": "worker",
+      "question": "Pick an option",
+      "options": [
+        {
+          "key": "b",
+          "label": "Second"
+        },
+        {
+          "key": "a",
+          "label": "First"
+        }
+      ],
+      "recommend": null,
+      "why": null,
+      "supersedes": 41,
+      "supersedes_option": "a"
+    },
+    "request_digest": "sha256:8d3152ef94a4b5f48f49a9eb13de9fc7cac5adf63e15b02c3d7b36b861116cdd"
+  }
+]
