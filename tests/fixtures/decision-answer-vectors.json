@@ -1,0 +1,296 @@
+{
+  "schema": "ameesh-decision-answer-vectors/1",
+  "source": "#11665; decisions.answer_document, json.dumps(sort_keys=True, separators=(',', ':'), ensure_ascii=False), sha256 of UTF-8",
+  "vectors": [
+    {
+      "choice": {
+        "by": "human:owner",
+        "option": "a",
+        "text": "a"
+      },
+      "document": "{\"answer\":\"a\",\"by\":\"human:owner\",\"decision\":1,\"kind\":\"ameesh-decision-answer\",\"option\":\"a\",\"request\":{\"created\":1798758000,\"lot\":11665,\"options\":[{\"key\":\"a\",\"label\":\"oui\"},{\"key\":\"b\",\"label\":\"non\"}],\"question\":\"Allumer le canal ?\",\"requester\":\"mesh-design\"},\"v\":1}",
+      "name": "simple",
+      "sha256": "be3e42bba0e89ef5a4ab7792c6dc46d1b49caa7f97e9aee8600410d4e5d233db",
+      "view": {
+        "created_ts": 1798758000.0,
+        "id": 1,
+        "lot": 11665,
+        "options": [
+          {
+            "key": "a",
+            "label": "oui"
+          },
+          {
+            "key": "b",
+            "label": "non"
+          }
+        ],
+        "question": "Allumer le canal ?",
+        "requester": "mesh-design"
+      }
+    },
+    {
+      "choice": {
+        "by": "human:owner",
+        "option": "a",
+        "text": "a"
+      },
+      "document": "{\"answer\":\"a\",\"by\":\"human:owner\",\"decision\":2,\"kind\":\"ameesh-decision-answer\",\"option\":\"a\",\"request\":{\"created\":1798758000,\"lot\":11665,\"options\":[{\"key\":\"a\",\"label\":\"Oui, déjà prêt\"},{\"key\":\"b\",\"label\":\"Non — après Noël\"}],\"question\":\"Déployer l'été à Genève ? « çà »\",\"requester\":\"mesh-design\"},\"v\":1}",
+      "name": "accents",
+      "sha256": "f6dac7256bb88df774a52415bffe15c81558c1a8cf066542cf23ed86205e1b9f",
+      "view": {
+        "created_ts": 1798758000.0,
+        "id": 2,
+        "lot": 11665,
+        "options": [
+          {
+            "key": "a",
+            "label": "Oui, déjà prêt"
+          },
+          {
+            "key": "b",
+            "label": "Non — après Noël"
+          }
+        ],
+        "question": "Déployer l'été à Genève ? « çà »",
+        "requester": "mesh-design"
+      }
+    },
+    {
+      "choice": {
+        "by": "human:owner",
+        "option": "b",
+        "text": "b"
+      },
+      "document": "{\"answer\":\"b\",\"by\":\"human:owner\",\"decision\":3,\"kind\":\"ameesh-decision-answer\",\"option\":\"b\",\"request\":{\"created\":1798758000,\"lot\":11665,\"options\":[{\"key\":\"a\",\"label\":\"✅ oui\"},{\"key\":\"b\",\"label\":\"❌ non 🙅\"}],\"question\":\"Go prod 🚀 ?\",\"requester\":\"mesh-design\"},\"v\":1}",
+      "name": "emoji",
+      "sha256": "21aa7e7505cb43249cfdf4032098407b923dda311fcb245ea26e477e43d04704",
+      "view": {
+        "created_ts": 1798758000.0,
+        "id": 3,
+        "lot": 11665,
+        "options": [
+          {
+            "key": "a",
+            "label": "✅ oui"
+          },
+          {
+            "key": "b",
+            "label": "❌ non 🙅"
+          }
+        ],
+        "question": "Go prod 🚀 ?",
+        "requester": "mesh-design"
+      }
+    },
+    {
+      "choice": {
+        "by": "human:owner",
+        "option": "a",
+        "text": "a"
+      },
+      "document": "{\"answer\":\"a\",\"by\":\"human:owner\",\"decision\":4,\"kind\":\"ameesh-decision-answer\",\"option\":\"a\",\"request\":{\"created\":1798758000,\"lot\":11665,\"options\":[{\"key\":\"a\",\"label\":\"dire \\\"oui\\\"\"}],\"question\":\"Texte \\\"cité\\\" et 'apostrophe' \\\\ barre\",\"requester\":\"mesh-design\"},\"v\":1}",
+      "name": "guillemets",
+      "sha256": "2bcfa84462dc764663f01cbef55004c735b99df4df8fa0f926aae299716881c3",
+      "view": {
+        "created_ts": 1798758000.0,
+        "id": 4,
+        "lot": 11665,
+        "options": [
+          {
+            "key": "a",
+            "label": "dire \"oui\""
+          }
+        ],
+        "question": "Texte \"cité\" et 'apostrophe' \\ barre",
+        "requester": "mesh-design"
+      }
+    },
+    {
+      "choice": {
+        "by": "human:owner",
+        "option": null,
+        "text": "faites au mieux"
+      },
+      "document": "{\"answer\":\"faites au mieux\",\"by\":\"human:owner\",\"decision\":5,\"kind\":\"ameesh-decision-answer\",\"option\":null,\"request\":{\"created\":1798758000,\"lot\":11665,\"options\":[],\"question\":\"Allumer le canal ?\",\"requester\":\"mesh-design\"},\"v\":1}",
+      "name": "options_vides",
+      "sha256": "4e1913378e4a456d190ddfb325f8e20bde116d89149f9eba43bea60fd73064ac",
+      "view": {
+        "created_ts": 1798758000.0,
+        "id": 5,
+        "lot": 11665,
+        "options": [],
+        "question": "Allumer le canal ?",
+        "requester": "mesh-design"
+      }
+    },
+    {
+      "choice": {
+        "by": "human:owner",
+        "option": null,
+        "text": "ni a ni b :\nattendre lundi\ttab"
+      },
+      "document": "{\"answer\":\"ni a ni b :\\nattendre lundi\\ttab\",\"by\":\"human:owner\",\"decision\":6,\"kind\":\"ameesh-decision-answer\",\"option\":null,\"request\":{\"created\":1798758000,\"lot\":11665,\"options\":[{\"key\":\"a\",\"label\":\"oui\"},{\"key\":\"b\",\"label\":\"non\"}],\"question\":\"Allumer le canal ?\",\"requester\":\"mesh-design\"},\"v\":1}",
+      "name": "reponse_libre",
+      "sha256": "7105786ce563083a53620869ba99bc42e2de9a023c88e802eae6a2679fe497cd",
+      "view": {
+        "created_ts": 1798758000.0,
+        "id": 6,
+        "lot": 11665,
+        "options": [
+          {
+            "key": "a",
+            "label": "oui"
+          },
+          {
+            "key": "b",
+            "label": "non"
+          }
+        ],
+        "question": "Allumer le canal ?",
+        "requester": "mesh-design"
+      }
+    },
+    {
+      "choice": {
+        "by": "human:owner",
+        "option": "a",
+        "text": "a"
+      },
+      "document": "{\"answer\":\"a\",\"by\":\"human:owner\",\"decision\":7,\"kind\":\"ameesh-decision-answer\",\"option\":\"a\",\"request\":{\"created\":1798758000,\"lot\":11665,\"options\":[{\"key\":\"a\",\"label\":\"oui\"},{\"key\":\"b\",\"label\":\"non\"}],\"question\":\"Allumer le canal ?\",\"requester\":\"mesh-design\",\"supersedes\":6,\"supersedes_option\":\"a\"},\"v\":1}",
+      "name": "supersedes",
+      "sha256": "9dc026703763cbd41e58ba772d3fdcf5c97079a1fb222280fea9b5042bd7c727",
+      "view": {
+        "created_ts": 1798758000.0,
+        "id": 7,
+        "lot": 11665,
+        "options": [
+          {
+            "key": "a",
+            "label": "oui"
+          },
+          {
+            "key": "b",
+            "label": "non"
+          }
+        ],
+        "question": "Allumer le canal ?",
+        "requester": "mesh-design",
+        "supersedes": 6,
+        "supersedes_option": "a"
+      }
+    },
+    {
+      "choice": {
+        "by": "human:owner",
+        "option": "a",
+        "text": "a"
+      },
+      "document": "{\"answer\":\"a\",\"by\":\"human:owner\",\"decision\":8,\"kind\":\"ameesh-decision-answer\",\"option\":\"a\",\"request\":{\"created\":1798758000,\"lot\":11665,\"options\":[{\"key\":\"a\",\"label\":\"oui\"},{\"key\":\"b\",\"label\":\"non\"}],\"question\":\"Allumer le canal ?\",\"repair_plan\":{\"digest\":\"abababababababababababababababababababababababababababababababab\",\"key\":\"plan-11665\"},\"requester\":\"mesh-design\"},\"v\":1}",
+      "name": "repair_plan",
+      "sha256": "b22b17d56d823ac4661ee02b94e167a5fae80d65f75d44f79f240cae50abbaf7",
+      "view": {
+        "created_ts": 1798758000.0,
+        "id": 8,
+        "lot": 11665,
+        "options": [
+          {
+            "key": "a",
+            "label": "oui"
+          },
+          {
+            "key": "b",
+            "label": "non"
+          }
+        ],
+        "question": "Allumer le canal ?",
+        "repair_plan": {
+          "digest": "abababababababababababababababababababababababababababababababab",
+          "key": "plan-11665"
+        },
+        "requester": "mesh-design"
+      }
+    },
+    {
+      "choice": {
+        "by": "human:owner",
+        "option": "a",
+        "text": "a"
+      },
+      "document": "{\"answer\":\"a\",\"by\":\"human:owner\",\"decision\":9,\"kind\":\"ameesh-decision-answer\",\"option\":\"a\",\"request\":{\"checksum_fields\":{\"options.0.approved_checksums\":[\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"],\"request.sha256\":\"fefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefe\"},\"created\":1798758000,\"lot\":11665,\"options\":[{\"approved_checksums\":[\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"],\"key\":\"a\",\"label\":\"appliquer\"},{\"key\":\"b\",\"label\":\"refuser\"}],\"question\":\"Allumer le canal ?\",\"requester\":\"mesh-design\"},\"v\":1}",
+      "name": "checksum_fields",
+      "sha256": "684429009248740d503c03563a6a6a2a34fb0868b79b9118c530dd0d11afde60",
+      "view": {
+        "created_ts": 1798758000.0,
+        "id": 9,
+        "lot": 11665,
+        "options": [
+          {
+            "approved_checksums": [
+              "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            ],
+            "key": "a",
+            "label": "appliquer"
+          },
+          {
+            "key": "b",
+            "label": "refuser"
+          }
+        ],
+        "question": "Allumer le canal ?",
+        "requester": "mesh-design",
+        "sha256": "fefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefe"
+      }
+    },
+    {
+      "choice": {
+        "by": "human:owner",
+        "option": "b",
+        "text": "b"
+      },
+      "document": "{\"answer\":\"b\",\"by\":\"human:owner\",\"decision\":10,\"kind\":\"ameesh-decision-answer\",\"option\":\"b\",\"request\":{\"created\":1798761599,\"lot\":null,\"options\":[{\"key\":\"a\",\"label\":\"oui\"},{\"key\":\"b\",\"label\":\"non\"}],\"question\":\"Allumer le canal ?\",\"requester\":\"pilote-ameesh\"},\"v\":1}",
+      "name": "lot_texte_sans_lot",
+      "sha256": "4469fee0004f9b4d0fe2a7ac719fcb0db30b7cec83374d8d5baa83a1e167f1d8",
+      "view": {
+        "created_ts": 1798761599.75,
+        "id": 10,
+        "lot": null,
+        "options": [
+          {
+            "key": "a",
+            "label": "oui"
+          },
+          {
+            "key": "b",
+            "label": "non"
+          }
+        ],
+        "question": "Allumer le canal ?",
+        "requester": "pilote-ameesh"
+      }
+    },
+    {
+      "choice": {
+        "by": "human:owner",
+        "option": "x",
+        "text": "x"
+      },
+      "document": "{\"answer\":\"x\",\"by\":\"human:owner\",\"decision\":11,\"kind\":\"ameesh-decision-answer\",\"option\":\"x\",\"request\":{\"created\":1798758000,\"lot\":11665,\"options\":[{\"key\":\"x\",\"label\":\"是\"}],\"question\":\"決定 ? \\u0000 fin\",\"requester\":\"mesh-design\"},\"v\":1}",
+      "name": "cjk_et_nul",
+      "sha256": "4677d58e469d573aff6efcfe3e4f61ea8ff9017ed6206b209b12b63020a96184",
+      "view": {
+        "created_ts": 1798758000.0,
+        "id": 11,
+        "lot": 11665,
+        "options": [
+          {
+            "key": "x",
+            "label": "是"
+          }
+        ],
+        "question": "決定 ? \u0000 fin",
+        "requester": "mesh-design"
+      }
+    }
+  ]
+}
