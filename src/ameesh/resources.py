@@ -1709,7 +1709,9 @@ def key_units(prefix: str, dirs: list[str] | None = None,
                     target = _expand_specifiers(value.lstrip("-"), spec)
                     if target and _file_carries(os.path.expanduser(target), prefix, secrets):
                         via = "EnvironmentFile"
-                        file = os.path.expanduser(target)
+                        # résolu ICI, avant _scrub : un lien vers une cible
+                        # nommée avec la clé est masqué (revue B sur 5d665dec)
+                        file = os.path.realpath(os.path.expanduser(target))
                 if via and (unit, via, file) not in seen:
                     seen.add((unit, via, file))
                     out.append({"unit": unit, "file": file, "via": via,
@@ -1970,10 +1972,9 @@ def _safe_identifiers(out: dict, aliases: KeyAliases,
             file = entry.pop("file", None)
             entry["unit"] = unit_name(entry["unit"])
             entry["timers"] = [unit_name(t) for t in entry.get("timers") or ()]
-            if file:
-                real = os.path.realpath(file)
+            if file:  # déjà résolu et masqué (key_units, _scrub)
                 entry["via"] = "EnvironmentFile:" + (
-                    "ameesh-env" if real == ameesh_env else aliases("file", real))
+                    "ameesh-env" if file == ameesh_env else aliases("file", file))
     return out
 
 

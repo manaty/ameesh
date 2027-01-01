@@ -275,6 +275,21 @@ class KeyConsumersTest(Fixture):
         self.assertNotIn(KEY, stored)
         self.assertIn("job-<masqué>", stored)
 
+    def test_lien_symbolique_vers_la_cle(self):
+        # revue B de mty-amh-impl-06 (5d665dec) : EnvironmentFile est un lien
+        # dont la cible porte la clé ; ni le relevé ni la table ne la reçoivent
+        path = os.path.join(self.tmp.name, "state", "ameesh", "aliases.json")
+        write(os.path.join(self.tmp.name, KEY, "env"), "DEEPSEEK_API_KEY=%s\n" % KEY)
+        link = os.path.join(self.tmp.name, "envlink")
+        os.symlink(os.path.join(self.tmp.name, KEY, "env"), link)
+        write(os.path.join(self.units, "lien.service"), "[Service]\nEnvironmentFile=%s\n" % link)
+        found = self.scan(aliases=resources.KeyAliases(path, now=NOW))
+        self.assertNotIn(KEY, json.dumps(found))
+        with open(path, encoding="utf-8") as fh:
+            stored = fh.read()
+        self.assertNotIn(KEY, stored)
+        self.assertIn("<masqué>", stored)
+
     def test_table_partagee_sous_verrou(self):
         # deux exécuteurs chargent la table avant l'écriture de l'autre :
         # relecture sous verrou, pas de numéro réattribué ni d'écrasement
