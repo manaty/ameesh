@@ -1809,13 +1809,21 @@ def _in_place_corrections(repo: str, ancestor: str, head: str,
     """Number of in-place corrections between an ancestor receipt and the
     delivered head, or 0 when the receipt cannot be carried to `head`.
 
-    Plain commits with no merge and no composition trailer, or (#11567) a
-    forward composition merge of a lot already a unit of the receipt. #10700
-    accepted test-only corrections (§3); #11686: §11 bis lets the review
-    correct the packet on the spot, `src/` included (v2.61.0). Neither adds a
-    unit, so the receipted lots are still the ones delivered. Anything else
-    (a trailer, a merge citing another lot) cannot be attributed to the
-    earlier receipt.
+    Plain commits citing no composition (neither an `ameesh-work:` trailer
+    nor a `composition :` header), or (#11567) a forward composition merge of
+    a lot already a unit of the receipt. #10700 accepted test-only
+    corrections (§3); #11686: §11 bis lets the review correct the packet on
+    the spot, `src/` included (v2.61.0).
+
+    What proves an unmarked commit is a correction: a lot enters a packet
+    only through a composition commit, and the composer always marks it
+    (trailer or header, the same markers `_composition_cited_lots` reads).
+    An unmarked commit can change the packet's content, never its units, so
+    the receipted lots are still the ones delivered; the note counts such
+    commits so the notes say the head moved past the receipt. A single-parent
+    commit carrying either marker is a composition (a squashed or rebased
+    one), even of a receipted lot: it moves a source head, so the receipt is
+    no longer exact.
     """
     if not ancestor or not head or ancestor == head:
         return 0
@@ -1834,7 +1842,7 @@ def _in_place_corrections(repo: str, ancestor: str, head: str,
         if len(parents) != 2:
             return 0
         message = _git(repo, "log", "-1", "--format=%B", sha)
-        if message.returncode != 0 or _TRAILER.search(message.stdout or ""):
+        if message.returncode != 0 or _composition_cited_lots(message.stdout or ""):
             return 0
     return len(commits)
 

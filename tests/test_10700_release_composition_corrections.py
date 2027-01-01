@@ -92,9 +92,11 @@ class ReleaseCorrectionsTest(unittest.TestCase):
     def rev(self, ref):
         return self.git("rev-parse", ref).strip()
 
-    def deliver(self, corrections: list[dict[str, str]], trailer: int = 0) -> str:
+    def deliver(self, corrections: list[dict[str, str]], trailer: int = 0,
+                subject: str = "") -> str:
         """Push corrections on the carrier, then merge it into main; a
-        `trailer` lot makes them composition commits, not corrections."""
+        `trailer` lot or a `composition :` `subject` makes them composition
+        commits, not corrections."""
         for index, files in enumerate(corrections):
             for path, content in files.items():
                 target = Path(self.repo, path)
@@ -102,7 +104,7 @@ class ReleaseCorrectionsTest(unittest.TestCase):
                 with target.open("a", encoding="utf-8") as stream:
                     stream.write(content)
                 self.git("add", path)
-            message = "test(#10692): correction %d" % index
+            message = subject or "test(#10692): correction %d" % index
             if trailer:
                 message += "\n\nameesh-work: %d" % trailer
             self.git("commit", "-q", "-m", message)
@@ -192,6 +194,23 @@ class ReleaseCorrectionsTest(unittest.TestCase):
         self.assertIn("(units not named)", text)
         self.assertIn("exact composition missing", text)
         self.assertNotIn("#2813", text)
+
+    def test_a_single_parent_composition_header_is_not_a_correction(self):
+        # #11686 review (ameesh-cx2): no trailer, but the `composition :`
+        # header cites #9999, whether or not it is a receipted unit.
+        for lot in (9999, 10686):
+            with self.subTest(lot=lot):
+                self.setUp()
+                merge = self.deliver([{"src/release_fix.py": "fix = True\n"}],
+                                     subject="composition : #%d 137e2ad67c1d" % lot)
+                packets, direct = self.packets(merge, self.receipt)
+                packet = packets[0]
+                self.assertEqual([], packet.units)
+                self.assertEqual("", packet.manifest)
+                self.assertIn("exact composition missing", packet.note)
+                text, included = self.notes(merge, packets, direct)
+                self.assertEqual([], included)
+                self.assertNotIn("#9999", text)
 
     def test_no_receipt_never_takes_merge_prose_as_delivered_lots(self):
         merge = self.deliver([{"tests/test_base.py": "correction\n"}])
