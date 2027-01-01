@@ -2373,6 +2373,13 @@ def _collect_approved_checksums(source, found, invalid):
             take(value)
 
 
+def _selected_signed_option(view):
+    """Interpret historical free answers without altering their signed payload."""
+    from .review_provenance import option_of_signed_answer
+    answer = view.get("answer") or {}
+    return answer.get("option") or option_of_signed_answer(view)
+
+
 def _approved_decision_checksums(view):
     """Return (explicit approved SHA-256 sums, invalid approved field values).
 
@@ -2389,7 +2396,7 @@ def _approved_decision_checksums(view):
     if not isinstance(view, dict):
         return (), tuple(invalid)
     answer = view.get("answer")
-    selected = answer.get("option") if isinstance(answer, dict) else None
+    selected = _selected_signed_option(view)
     if selected is not None:
         for option in view.get("options") or []:
             if isinstance(option, dict) and option.get("key") == selected:
@@ -2422,7 +2429,7 @@ def _legacy_decision_checksums(view):
         return ()
     _sha256_sums_in_value(view.get("question"), found)
     answer = view.get("answer") if isinstance(view.get("answer"), dict) else {}
-    selected = answer.get("option")
+    selected = _selected_signed_option(view)
     if selected is not None:
         for option in view.get("options") or []:
             if isinstance(option, dict) and option.get("key") == selected:
@@ -2582,7 +2589,7 @@ def decision_finder(db, project, *, public_only=False):
                 continue
             identifier = int(view["id"])
             answer = view.get("answer") if isinstance(view.get("answer"), dict) else {}
-            selected = answer.get("option")
+            selected = _selected_signed_option(view)
             sums = next((staging_signed_sums(option) for option in options
                          if option.get("key") == selected), None)
             issue = None
@@ -2737,7 +2744,7 @@ def decision_verifier(db, project, *, public_only=False, include_date=False):
             if view.get("project") != project:
                 return refuse("decision project %r is not migration project %r"
                               % (view.get("project"), project))
-            if answer.get("option") != option:
+            if _selected_signed_option(view) != option:
                 return refuse("answer does not select option %s" % option)
             if option not in {entry.get("key") for entry in (view.get("options") or [])
                               if isinstance(entry, dict)}:
@@ -2772,7 +2779,7 @@ def decision_verifier(db, project, *, public_only=False, include_date=False):
                 "signed owner agreement attached to carrier lot required: "
                 "decision #%d belongs to project %r, not %r"
                 % (int(identifier), view.get("project"), project))
-        if answer.get("option") != option:
+        if _selected_signed_option(view) != option:
             return _SignedDecisionRefusal(
                 "signed owner agreement attached to carrier lot required: "
                 "decision #%d answer selects option %r, not %r"

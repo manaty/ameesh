@@ -406,6 +406,18 @@ def _proof_reopen_count(row: dict) -> int:
     return 1 if "proof_sweep" in meta else 0
 
 
+REQUEST_DIGEST_FIELDS = ("id", "owner", "project", "lot", "lot_title", "requester",
+                         "question", "options", "recommend", "why", "supersedes",
+                         "supersedes_option")
+
+
+def request_digest(view: dict) -> str:
+    """Digest the displayed request fields, using RFC 8785 canonical JSON."""
+    from . import jcs
+    return "sha256:" + hashlib.sha256(jcs.canonicalize(
+        {key: view.get(key) for key in REQUEST_DIGEST_FIELDS}, doubles=True)).hexdigest()
+
+
 def view_of(row: dict, now: float | None = None) -> dict:
     """La demande d'une ligne de `agent_mailbox` (schéma `ameesh-decision/1`)."""
     now = time.time() if now is None else float(now)
@@ -2860,6 +2872,9 @@ def _release_lot(db, view: dict, *, actor: str, note: str, replay: bool = False)
     item = work.get(db, int(lot))
     if item is None:
         return {"lot": lot, "state": None, "moved": False, "others": 0}
+    if (view.get("state") == "answered" and view.get("options")
+            and not (view.get("answer") or {}).get("option")):
+        return {"lot": int(lot), "state": item["state"], "moved": False, "others": 0}
     others = [r for r in storage.of(db).decisions.pending_for_lot(str(lot))
               if int(r["id"]) != int(view["id"])]
     if replay and (item["state"] != "waiting_human" or others):
@@ -3211,7 +3226,7 @@ def _recheck_production_review(db, cfg, lot: int) -> None:
 def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel: str,
            key_path: str | None = None, approver: str | None = None, signed: bool = False,
            now: float | None = None, signer: dict | None = None,
-           receipt=None, ledger: dict | None = None) -> dict:
+           receipt=None, ledger: dict | None = None, expect: str | None = None) -> dict:
     """Enregistre la réponse de `human` (déjà identifié : `answering_human`).
 
     #3892 : la réponse et la libération du lot sont UNE transaction ; le
@@ -3243,6 +3258,8 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
     view = get(db, decision_id, now)
     if view is None:
         raise DecisionError("decision #%s not found (ameesh decisions)" % decision_id)
+    if expect is not None and request_digest(view) != expect:
+        raise DecisionError("decision request changed: --expect digest differs")
     if receipt is not None:
         if key_path or signed or signer is not None:
             raise DecisionError("a device-signed answer carries its own proof (no --key, "
@@ -3265,6 +3282,12 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
     if reason:
         raise DecisionError("unreadable answer — %s" % reason)
     option = match_option(view, text)
+    if option is None and view.get("options"):
+        from .review_provenance import option_of_signed_answer
+        candidate = option_of_signed_answer({**view, "answer": {"text": text, "option": None}})
+        if candidate:
+            raise DecisionError("utiliser l'option : ameesh decide %s %s [\"commentaire\"]"
+                                % (view["id"], candidate))
     from . import prod_go
     try:
         if prod_go.validate_request(cfg, view["question"], view["options"], view["project"], now=now):
@@ -3359,6 +3382,8 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
         return "\"%s\"" % fil.excerpt(text, 160)
 
     if storage.is_remote(db):
+        if expect is not None:
+            raise DecisionError("--expect requires a direct transactional session")
         if signer and signer.get("by") == SIGNED_BY_DELEGATED:
             raise DecisionError("delegation requires a direct transactional session")
         if prod_go.parse(view["question"], view["options"]) or prod_go.parse_op(view["question"]):
@@ -3398,6 +3423,13 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
                           or prod_go.parse_op(view["question"]))
             if production:
                 storage.of(tx).work.lock(int(view["lot"]))
+            if expect is not None:
+                tx.query("SELECT id FROM agent_mailbox WHERE id = %s FOR UPDATE",
+                         (int(view["id"]),))
+                locked = get(tx, int(view["id"]), max(now, time.time()))
+                if locked is None or request_digest(locked) != expect:
+                    raise DecisionError("decision request changed: --expect digest differs")
+                view = locked
             if receipt is not None:
                 # #11667 (revue ameesh-cx2) : la décision est verrouillée et
                 # relue ICI, à l'heure réelle ; validité, échéance et
@@ -4236,6 +4268,7 @@ def cmd_answer(cfg: Config, argv: list[str]) -> int:
     parser.add_argument("--delegation", action="store_true",
                         help="sign an eligible staging migration, or a free decision the "
                              "pilot marked delegable (#11513), under delegation")
+    parser.add_argument("--expect", default=None, metavar="DIGEST")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     decision_id = _decision_id(args.id)
@@ -4259,7 +4292,7 @@ def cmd_answer(cfg: Config, argv: list[str]) -> int:
             who = answering_human(cfg, db)
         result = answer(cfg, db, decision_id, " ".join(args.answer), human=who.human,
                         channel=who.channel, key_path=args.key, approver=args.as_name,
-                        signed=args.signed, signer=signer)
+                        signed=args.signed, signer=signer, expect=args.expect)
     finally:
         db.close()
     if args.json:
@@ -4530,6 +4563,7 @@ def cmd_show(cfg: Config, argv: list[str]) -> int:
     if proof is not None:
         view["proof_check"] = {"ok": proof[0], "detail": proof[1]}
     if args.json:
+        view["request_digest"] = request_digest(view)
         _dump(view)
         return 0
     now = time.time()

@@ -955,6 +955,26 @@ class GitInventoryTests(unittest.TestCase):
 
 
 class DecisionTests(unittest.TestCase):
+    def test_historical_free_answer_requires_current_proven_signature(self):
+        from ameesh import decisions
+        view = {'state': 'answered', 'project': 'project', 'lot': 17,
+                'options': [{'key': 'a'}, {'key': 'b'}],
+                'answer': {'option': None, 'text': 'a — réponse signée'}}
+        verify = sm.decision_verifier(object(), 'project')
+        with mock.patch.object(decisions, 'get', return_value=view), \
+             mock.patch.object(decisions, 'require_current') as current, \
+             mock.patch.object(decisions, 'verify_proof', return_value=(True, 'verified')) as proof:
+            self.assertTrue(verify(42, 17, 'a'))
+            current.assert_called_with(mock.ANY, view, public_only=False)
+            view['answer']['text'] = 'ab'
+            self.assertFalse(verify(42, 17, 'a'))
+            view['answer']['text'] = 'a) accord'
+            proof.return_value = (False, 'invalid')
+            self.assertFalse(verify(42, 17, 'a'))
+            proof.return_value = (True, 'verified')
+            current.side_effect = decisions.DecisionError('superseded')
+            self.assertFalse(verify(42, 17, 'a'))
+
     def test_only_current_signed_agreement_on_carrier_lot_and_project_passes(self):
         from ameesh import decisions
         view={'state':'answered','project':'project','lot':17,'options':[{'key':'approve'},{'key':'reject'}],
