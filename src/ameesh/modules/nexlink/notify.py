@@ -34,7 +34,7 @@ KINDS = ("nexlink",)
 
 #: Options admitted for the kind, read by the core's configuration parser.
 OPTIONS = {"nexlink": ("type", "timeout", "url", "token_env", "token_file",
-                       "fallback")}
+                       "fallback", "decisions")}
 
 #: #3383: the kind reaches a human from ANY host — the alerts role timer
 #: pushes from whichever candidate holds the lease.
@@ -320,3 +320,59 @@ def activation_problem(channel, env, ncfg):
         return ""
     return ("the `cryptography` module is missing (install the "
             "`ameesh[psycopg,crypto]` extra)")
+
+
+def decisions_enabled(channel) -> bool:
+    """#11665: the decision feed is opt-in per channel (`decisions: true`),
+    turned on where the hub knows `kind=decision` (staging first;
+    production is an owner go, §10)."""
+    value = channel.options.get("decisions")
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return value is True
+
+
+def publish_decisions(sender, channel, views, ledger, now, timeout=None):
+    """#11665: push the owner's decisions (one envelope per decision state)
+    on `POST /mesh/alerts` with `kind=decision` (contract #11668).
+
+    `views` are decision views (`decisions.view_of`) of the channel's human;
+    :func:`decision_feed.events` keeps each one's current state. `ledger`
+    maps ``<channel>|<alert_id>`` to the send instant, so a state already
+    accepted is not sent again; the hub keeps the first envelope per
+    ``alert_id`` after a lost ledger. Without an active key nothing is sent
+    nor marked (a content-free envelope would win the hub's deduplication for
+    ever): `ChannelError` says the decisions wait. Returns the number of
+    envelopes accepted; the first failure stops the channel for this pass."""
+    from . import decision_feed as feed
+    if not decisions_enabled(channel):
+        return 0
+    if timeout is None:
+        timeout = float(channel.options.get("timeout") or sender.timeout)
+    sent = 0
+    keys = None
+    for view, state in feed.events(views, now):
+        if sent >= feed.MAX_PER_PASS:
+            break
+        ident = feed.alert_id(view["id"], state)
+        mark = "%s|%s" % (channel.name, ident)
+        if mark in ledger:
+            continue
+        if keys is None:
+            keys = _keys_for(sender, channel, timeout)
+        try:
+            envelope = feed.envelope(view, state, keys, iso_utc=core.iso_utc)
+        except alerts.CryptoUnavailable as exc:
+            raise core.ChannelError(str(exc), permanent=True) from None
+        except (ValueError, TypeError) as exc:
+            raise core.ChannelError("nexlink encryption: %s" % core._clean(exc, 120),
+                                    permanent=True) from None
+        if envelope is None:
+            raise core.ChannelError("no active key-wrap key: decisions wait for one")
+        raw = _post(sender, channel, envelope, ident, timeout)
+        accepted = _json_object(raw, "mesh decision accepted")
+        if accepted.get("accepted") is False:
+            raise core.ChannelError("mesh decision not accepted", permanent=True)
+        ledger[mark] = round(float(now), 3)
+        sent += 1
+    return sent

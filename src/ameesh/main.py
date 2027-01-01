@@ -84,6 +84,11 @@
         cite with `--accord agent#seq`; read-only, never republished;
   ameesh cost …               turn cost, per-turn usage, gauges and their
         history, pay-per-token provider balance (`cost turns|gauges|balance`);
+  ameesh db client-dsn --hosts HUB,R1,R2 [--home DIR] [--pgpass F] [--json]
+        [--apply --lot N]   this host's client DSN: hub first, every host,
+        target_session_attrs, one .pgpass entry per host (counted, no password
+        read); exit 1 when non-conforming; --apply: dated copy, atomic 0600
+        write, restarts nothing (#11659);
   ameesh db status [--json]   the mesh database: primary, standbys, replay lag,
         Patroni state if `patroni_url` is configured; exit 1 when a `db_*`
         cluster alert is active (EP8.5a, #6871);
@@ -590,6 +595,10 @@ def _dispatch(argv: list[str] | None) -> int:
         # à jouer ; le saut est journalisé, sans courrier.
         from . import auditor_pass
         return auditor_pass.main(rest[1:])
+    if command == "db" and rest[:1] == ["client-dsn"]:
+        # #11659 (EP8.5, #8556) : DSN client de l'hôte vers la grappe, sans la base
+        from . import client_dsn
+        return client_dsn.main(rest[1:])
     if command == "db":
         # #6871 (EP8.5a) : primaire, secours, retard, Patroni — la lecture que
         # le doctor et les alertes db_* partagent.
