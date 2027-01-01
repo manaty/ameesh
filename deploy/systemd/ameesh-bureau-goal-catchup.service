@@ -29,9 +29,8 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 UMask=0022
-# Même fichier que le worker de l'adaptateur : aucune connexion ni droit
-# nouveau. Le helper relit lui-même AMEESH_CONFIG dans ce fichier privé.
-EnvironmentFile=/etc/ameesh-vm-adapter/database.env
+# Le helper contrôle et lit lui-même le fichier de l'adaptateur. Ne pas le
+# charger dans l'environnement root : l'adaptateur peut modifier ce fichier.
 ExecStart=/usr/local/sbin/ameesh-bureau-goal-catchup
 # Borne au-dessus du budget global du helper (155 min : 110 min de
 # travail + 45 min réservées aux retours arrière et à une relance

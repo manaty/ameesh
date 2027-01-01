@@ -1526,8 +1526,7 @@ class InstallationFilesTest(unittest.TestCase):
                  ).read_text()
         self.assertIn("ExecStart=/usr/local/sbin/ameesh-bureau-goal-catchup",
                       service)
-        self.assertIn("EnvironmentFile=/etc/ameesh-vm-adapter/database.env",
-                      service)
+        self.assertNotIn("EnvironmentFile=", service)
         self.assertIn("OnUnitInactiveSec=60s", timer)
         self.assertIn("Unit=ameesh-bureau-goal-catchup.service", timer)
         self.assertIn("TimeoutStartSec=160min", service)
