@@ -609,6 +609,11 @@ HORS_CONTRAT = {
     # superviseur, aucun GRANT ajouté.
     "decision_proof_sweep": {"id", "since", "checked_at"},
     "decision_proof_checks": {"decision_id", "digest", "checked_at"},
+    # #11667 (0675) : registre des réponses signées sur l'appareil (answer_id,
+    # empreinte du pli, décision, résultat) ; état interne de la relève, sans
+    # lecteur superviseur, aucun GRANT ajouté.
+    "decision_device_answers": {"answer_id", "fingerprint", "decision_id", "approver",
+                                "result", "code", "reason", "created_at"},
     "host_release_operations": {"operation", "host", "manifest_digest", "created_at"},
     # #9654 (0626) : les liens aux travaux et leurs décisions, comme
     # work_item_links, restent internes et fermés aux deux rôles superviseur.

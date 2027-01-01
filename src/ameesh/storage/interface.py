@@ -5875,6 +5875,19 @@ class Decisions(Domain):
     def proof_sweep_mark(self, now: float) -> None:
         raise NotImplementedError
 
+    # #11667 : registre des réponses signées sur l'appareil, relevées chez
+    # Nexlink (`decision_device_answers`, 0675) : answer_id lié pour toujours
+    # à l'empreinte du pli et à son résultat. Opérations serveur seules, hors
+    # contrat médié (une réponse d'appareil exige une session directe).
+    def device_answer(self, answer_id: str) -> dict | None:
+        raise NotImplementedError
+
+    def record_device_answer(self, answer_id: str, *, fingerprint: str, decision_id: int,
+                             approver: str, result: str, code: str,
+                             reason: str = "") -> bool:
+        """Inscrit le pli s'il ne l'est pas ; faux si answer_id l'est déjà."""
+        raise NotImplementedError
+
     def proof_sweep_lock(self) -> None:
         raise NotImplementedError
 

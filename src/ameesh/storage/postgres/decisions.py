@@ -402,6 +402,23 @@ class Decisions(interface.Decisions):
             " VALUES (%s, %s) ON CONFLICT (decision_id, digest) DO NOTHING",
             (int(decision_id), str(digest)))
 
+    def device_answer(self, answer_id):
+        rows = self.db.query(
+            "SELECT answer_id::text AS answer_id, fingerprint, decision_id, approver,"
+            " result, code, reason FROM decision_device_answers WHERE answer_id = %s",
+            (str(answer_id),))
+        return rows[0] if rows else None
+
+    def record_device_answer(self, answer_id, *, fingerprint, decision_id, approver,
+                             result, code, reason=""):
+        return bool(self.db.query(
+            "INSERT INTO decision_device_answers"
+            " (answer_id, fingerprint, decision_id, approver, result, code, reason)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s)"
+            " ON CONFLICT (answer_id) DO NOTHING RETURNING answer_id",
+            (str(answer_id), str(fingerprint), int(decision_id), str(approver),
+             str(result), str(code), str(reason or "")[:500])))
+
     def proof_reopen(self, decision_id, *, expected_digest, marker):
         # #11290 : rouvre la demande EN ATTENTE sous verrou de ligne, sans
         # toucher la question ni `previous_state` ; une preuve inchangée est

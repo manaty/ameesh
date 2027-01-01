@@ -53,12 +53,14 @@ recalculer (vecteur : `tests/fixtures/decision-receipt-vectors.json`).
 étranger ou chiffré altéré : ``format`` ; ``subject_id`` ou reçu sur une autre
 décision : ``digest_mismatch``.
 
-**Idempotence** (même note, point b) : ``answer_id`` est lié au contenu du
-pli et à son résultat dans ``api_idempotency`` (portée : l'approbateur, purge
-après un jour) ; il entre aussi dans la preuve de la réponse, dans la
-transaction de la clôture. Même ``answer_id``, même pli : le résultat gardé,
-rien n'est réappliqué. Même ``answer_id``, autre pli, ou même nonce sous un
-autre ``answer_id`` : ``replay``.
+**Idempotence** (même note, point b) : ``answer_id`` est lié pour toujours,
+pour tout le mesh, à l'empreinte du pli et à son résultat dans
+``decision_device_answers`` (migration 0675, jamais purgée) ; une réponse
+appliquée y est inscrite dans la transaction de la clôture (et ``answer_id``
+entre dans sa preuve), un refus seul. Même ``answer_id``, même pli : le
+résultat gardé, rien n'est réappliqué. Même ``answer_id``, autre pli (autre
+décision, autre approbateur), ou même nonce sous un autre ``answer_id`` :
+``replay``.
 """
 from __future__ import annotations
 
@@ -95,10 +97,6 @@ _CODE_MAP = {
     "unknown_approver": "revoked_authenticator", "canon_ref": "revoked_authenticator",
     "facade_refused": "operation",
 }
-#: durée de garde d'un answer_id traité (purge de api_idempotency)
-LEDGER_RETENTION_S = 86400
-#: une réservation sans résultat plus vieille est reprise (panne au milieu)
-LEDGER_STALE_S = 300
 _ENVELOPE_KEYS = frozenset({"v", "answer_id", "subject_id", "kid", "nonce",
                             "ciphertext", "wrap"})
 _PLAIN_KEYS = frozenset({"v", "kind", "decision_id", "text", "receipt"})
@@ -277,8 +275,18 @@ def _outcome(answer_id, decision, code, reason="") -> dict:
             "reason": reason}
 
 
-def _decide(cfg, db, opened: dict, approver: str, *, now) -> dict:
-    """Vérifie et applique un pli ouvert, non encore traité."""
+def _stored(row: dict, answer_id: str, ident: int, mark: str) -> dict:
+    """Le résultat d'un answer_id déjà inscrit : le même pour le même pli,
+    `replay` pour tout autre."""
+    if row["fingerprint"] != mark:
+        return _outcome(answer_id, ident, "replay",
+                        "answer %s already used for another sealed answer" % answer_id)
+    return dict(_outcome(answer_id, int(row["decision_id"]), row["code"]),
+                reason="already processed")
+
+
+def _decide(cfg, db, opened: dict, approver: str, mark: str, *, now) -> dict:
+    """Vérifie et applique un pli ouvert dont l'answer_id n'est pas inscrit."""
     from ... import decisions
     ident, receipt, answer_id = (opened["decision_id"], opened["receipt"],
                                  opened["answer_id"])
@@ -286,13 +294,12 @@ def _decide(cfg, db, opened: dict, approver: str, *, now) -> dict:
     kept_request = (kept.get("receipt") or {}).get("request") or {}
     if kept_request.get("nonce") and kept_request.get("nonce") == (
             receipt.get("request") or {}).get("nonce"):
-        if kept.get("answer_id") == answer_id:
-            return _outcome(answer_id, ident, APPLIED, "already applied")
         return _outcome(answer_id, ident, "replay",
                         "receipt already applied under answer %s" % kept.get("answer_id"))
     try:
         decisions.answer(cfg, db, ident, opened["text"], human=approver, channel="signed",
-                         now=now, receipt=receipt, answer_id=answer_id)
+                         now=now, receipt=receipt,
+                         ledger={"answer_id": answer_id, "fingerprint": mark})
     except decisions.DeviceAnswerRefused as exc:
         return _outcome(answer_id, ident, exc.code, str(exc))
     except decisions.DecisionError as exc:
@@ -302,10 +309,9 @@ def _decide(cfg, db, opened: dict, approver: str, *, now) -> dict:
 
 def apply(cfg, db, private: bytes, envelope, *, now: float | None = None) -> dict:
     """Ouvre, vérifie et applique UNE réponse scellée. Rend
-    `{answer_id, result, code, decision, reason}` avec un code du contrat ;
-    `result` vaut None quand le pli est en cours ailleurs (rien n'est rendu
-    au hub, il revient au passage suivant). Une erreur de base remonte
-    (réservation libérée) : le pli sera relevé de nouveau."""
+    `{answer_id, result, code, decision, reason}` avec un code du contrat.
+    Une erreur de base remonte, rien n'est inscrit : le pli sera relevé de
+    nouveau."""
     from ... import storage
     answer_id = envelope.get("answer_id") if isinstance(envelope, dict) else None
     try:
@@ -316,27 +322,22 @@ def apply(cfg, db, private: bytes, envelope, *, now: float | None = None) -> dic
     approver = (opened["receipt"].get("request") or {}).get("approver")
     if not isinstance(approver, str) or not approver.startswith("human:"):
         return _outcome(answer_id, ident, "format", "receipt without approver")
-    ledger = storage.of(db).api_requests
+    store = storage.of(db).decisions
     mark = fingerprint(envelope)
-    seen = ledger.reserve(approver, answer_id, mark, retention_s=LEDGER_RETENTION_S)
-    if seen is not None:
-        if seen["fingerprint"] != mark:
-            return _outcome(answer_id, ident, "replay",
-                            "answer %s already used for another sealed answer" % answer_id)
-        if seen["status"] is not None:
-            kept = dict(seen["response"] or {})
-            return dict(kept, answer_id=answer_id, decision=ident,
-                        reason="already processed")
-        if not ledger.retake(approver, answer_id, LEDGER_STALE_S):
-            return {"answer_id": answer_id, "decision": ident, "result": None,
-                    "code": None, "reason": "answer being processed"}
-    try:
-        outcome = _decide(cfg, db, opened, approver, now=now)
-    except BaseException:
-        ledger.release(approver, answer_id)
-        raise
-    ledger.complete(approver, answer_id, 200 if outcome["result"] == APPLIED else 409,
-                    {"result": outcome["result"], "code": outcome["code"]})
+    row = store.device_answer(answer_id)
+    if row is not None:
+        return _stored(row, answer_id, ident, mark)
+    outcome = _decide(cfg, db, opened, approver, mark, now=now)
+    if outcome["result"] == APPLIED:
+        return outcome      # inscrit dans la transaction de la clôture
+    if not store.record_device_answer(answer_id, fingerprint=mark, decision_id=ident,
+                                      approver=approver, result=REFUSED,
+                                      code=outcome["code"], reason=outcome["reason"]):
+        # inscrit entre-temps (autre passe, ou la réponse appliquée qui a
+        # gagné) : c'est ce résultat qui vaut
+        row = store.device_answer(answer_id)
+        if row is not None:
+            return _stored(row, answer_id, ident, mark)
     return outcome
 
 

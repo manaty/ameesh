@@ -2373,8 +2373,10 @@ def _device_gate(db, view: dict) -> None:
                                   % exc) from exc
     refusal = device_refusal(view)
     if refusal:
-        raise DeviceAnswerRefused("operation", "device-signed answer refused: %s"
-                                  % refusal)
+        # note mesh-design #275527 : une décision de remplacement rend
+        # `superseded`, les autres décisions réservées au PC `operation`
+        code = "superseded" if view.get("supersedes") is not None else "operation"
+        raise DeviceAnswerRefused(code, "device-signed answer refused: %s" % refusal)
 
 
 def _sign_receipt(db, view: dict, text: str, option: str | None, human: str,
@@ -3190,7 +3192,7 @@ def _recheck_production_review(db, cfg, lot: int) -> None:
 def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel: str,
            key_path: str | None = None, approver: str | None = None, signed: bool = False,
            now: float | None = None, signer: dict | None = None,
-           receipt=None, answer_id: str | None = None) -> dict:
+           receipt=None, ledger: dict | None = None) -> dict:
     """Enregistre la réponse de `human` (déjà identifié : `answering_human`).
 
     #3892 : la réponse et la libération du lot sont UNE transaction ; le
@@ -3212,9 +3214,10 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
     opération decision-sign) au lieu de la clé owner ; le reçu est vérifié
     contre la vue courante et consommé dans la transaction de la clôture.
     Une décision close, remplacée ou échue est refusée (DeviceAnswerRefused,
-    jamais rejouée comme une re-saisie). `answer_id` (le pli relevé chez
-    Nexlink) est écrit dans la preuve, dans la même transaction que la
-    clôture : la relève reconnaît ensuite une reprise du même pli."""
+    jamais rejouée comme une re-saisie). `ledger` ({answer_id, fingerprint} du
+    pli relevé chez Nexlink) : answer_id est écrit dans la preuve et inscrit
+    au registre `decision_device_answers` dans la même transaction que la
+    clôture ; s'il y est déjà, tout est annulé (nonce compris) : `replay`."""
     now = time.time() if now is None else float(now)
     if channel not in CHANNELS:
         raise DecisionError("unknown channel: %r" % channel)
@@ -3393,8 +3396,8 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
                                         "answer it" % (locked["id"], locked["owner"], human))
                 view = locked
                 proof = _sign_receipt(tx, view, text, option, human, receipt, now=now)
-                if answer_id is not None:
-                    proof["answer_id"] = str(answer_id)
+                if ledger is not None:
+                    proof["answer_id"] = str(ledger["answer_id"])
             else:
                 proof = _sign(tx, view, text, option, human, key_path=key_path,
                               approver=approver, signer=signer,
@@ -3405,6 +3408,14 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
                 # Une autre réponse a gagné : la transaction est annulée (y
                 # compris une approbation consommée), puis on relit.
                 raise _DecisionRace()
+            if ledger is not None and not storage.of(tx).decisions.record_device_answer(
+                    ledger["answer_id"], fingerprint=ledger["fingerprint"],
+                    decision_id=int(view["id"]), approver=human, result="applied",
+                    code="applied"):
+                # #11667 (revue ameesh-cx2) : answer_id déjà inscrit (autre
+                # pli, autre décision ou autre approbateur) : rien n'est gardé
+                raise DeviceAnswerRefused("replay", "device-signed answer refused: answer "
+                                          "%s already processed" % ledger["answer_id"])
             view = view_of(closed, now)
             if production:
                 _recheck_production_review(tx, cfg, int(view["lot"]))

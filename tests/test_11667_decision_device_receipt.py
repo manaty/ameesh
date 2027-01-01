@@ -239,6 +239,16 @@ class DeviceAnswerTest(_Device):
                 err = self.refused("operation", view, "a", "a")
                 self.assertIn("ameesh decide %d" % view["id"], str(err))
 
+    def test_replacement_decision_is_refused_as_superseded(self):
+        """Note mesh-design #275527 : code `superseded`, renvoi vers le PC."""
+        old, view = self.pending(), self.pending()
+        self.db.execute(
+            "UPDATE agent_mailbox SET payload = jsonb_set(payload, '{decision,supersedes}',"
+            " to_jsonb(%s::bigint)) WHERE id = %s", (old["id"], view["id"]))
+        view = decisions.get(self.db, view["id"])
+        err = self.refused("superseded", view, "a", "a")
+        self.assertIn("ameesh decide %d" % view["id"], str(err))
+
     def test_key_provenance_and_enrollment_decisions_stay_on_the_pc(self):
         view = self.pending(key_provenance=True)
         err = self.refused("operation", view, "a", "a")
@@ -334,25 +344,63 @@ class TransportTest(_Device):
         self.assertEqual((once["code"], twice["code"]), ("closed", "closed"))
         self.assertEqual(twice["reason"], "already processed")
 
-    def test_pending_reservation_is_not_reported_then_taken_over(self):
+    def test_answer_id_reused_after_a_day_on_another_decision_is_a_replay(self):
+        """Revue ameesh-cx2 #275532 : le registre n'est jamais purgé."""
+        first = self.pending()
+        envelope = self.sealed(first, "a", "a")
+        self.assertEqual(da.apply(self.cfg, self.db, self.private, envelope)["code"],
+                         da.APPLIED)
+        self.db.execute("UPDATE decision_device_answers SET created_at = now() - "
+                        "interval '400 days' WHERE answer_id = %s",
+                        (envelope["answer_id"],))
+        later = self.pending()
+        reused = da.seal(self.public, answer_id=envelope["answer_id"],
+                         decision_id=later["id"], text="a",
+                         receipt=self.device.receipt(decision_request(later, "a", "a")))
+        self.assertEqual(da.apply(self.cfg, self.db, self.private, reused)["code"], "replay")
+        self.assertEqual(decisions.get(self.db, later["id"])["state"], "pending")
+
+    def test_same_answer_id_from_another_approver_is_a_replay(self):
         view = self.pending()
         envelope = self.sealed(view, "a", "a")
-        ledger = storage.of(self.db).api_requests
-        ledger.reserve(ALICE, envelope["answer_id"], da.fingerprint(envelope),
-                       retention_s=da.LEDGER_RETENTION_S)
-        out = da.apply(self.cfg, self.db, self.private, envelope)
-        self.assertIsNone(out["result"])
-        self.assertEqual(decisions.get(self.db, view["id"])["state"], "pending")
-        with mock.patch.object(da, "LEDGER_STALE_S", 0):
-            out = da.apply(self.cfg, self.db, self.private, envelope)
-        self.assertEqual(out["code"], da.APPLIED)
+        da.apply(self.cfg, self.db, self.private, envelope)
+        bob_device = SoftDevice()
+        other = self.pending()
+        receipt = bob_device.receipt(decision_request(other, "a", "a", human="human:bob"))
+        reused = da.seal(self.public, answer_id=envelope["answer_id"],
+                         decision_id=other["id"], text="a", receipt=receipt)
+        self.assertEqual(da.apply(self.cfg, self.db, self.private, reused)["code"], "replay")
+        self.assertEqual(decisions.get(self.db, other["id"])["state"], "pending")
 
-    def test_database_error_releases_the_reservation(self):
+    def test_ledger_conflict_in_the_transaction_rolls_everything_back(self):
+        """answer_id inscrit entre la lecture et la clôture (autre passe) :
+        la réponse, la clôture et le nonce sont annulés, replay."""
+        view = self.pending()
+        envelope = self.sealed(view, "a", "a")
+        store = storage.of(self.db).decisions
+        original = store.device_answer
+        receipt = da.open_answer(self.private, envelope)["receipt"]
+
+        def racing(answer_id):
+            row = original(answer_id)
+            storage.of(self.db).decisions.record_device_answer(
+                answer_id, fingerprint="0" * 64, decision_id=view["id"], approver=ALICE,
+                result="refused", code="format")
+            return row
+        with mock.patch.object(type(store), "device_answer", side_effect=racing):
+            out = da.apply(self.cfg, self.db, self.private, envelope)
+        self.assertEqual(out["code"], "replay")
+        self.assertEqual(decisions.get(self.db, view["id"])["state"], "pending")
+        self.assertIsNone(storage.of(self.db).nonces.state(
+            ALICE, receipt["request"]["nonce"]))
+
+    def test_database_error_records_nothing(self):
         view = self.pending()
         envelope = self.sealed(view, "a", "a")
         with mock.patch.object(decisions, "answer", side_effect=RuntimeError("db down")), \
                 self.assertRaises(RuntimeError):
             da.apply(self.cfg, self.db, self.private, envelope)
+        self.assertIsNone(storage.of(self.db).decisions.device_answer(envelope["answer_id"]))
         self.assertEqual(da.apply(self.cfg, self.db, self.private, envelope)["code"],
                          da.APPLIED)
 
