@@ -224,9 +224,25 @@ class DeviceAnswerTest(_Device):
                 latest = decisions.get(self.db, view["id"])
                 self.assertNotEqual((latest.get("answer") or {}).get("option"), "a")
 
+    def test_malformed_production_declaration_is_refused_not_raised(self):
+        """Revue mty-amh-docs-01 : ProdGoError ne fait jamais tomber la relève."""
+        for marker in ("prod-go/1 until=demain", "prod-op/1 ???"):
+            with self.subTest(marker):
+                # `ask` refuse une telle déclaration : décision ancienne ou
+                # écrite hors de ask, relue telle quelle
+                view = self.pending()
+                self.db.execute(
+                    "UPDATE agent_mailbox SET payload = jsonb_set(payload, "
+                    "'{decision,question}', to_jsonb(%s::text)) WHERE id = %s",
+                    ("Déployer ?\n%s" % marker, view["id"]))
+                view = decisions.get(self.db, view["id"])
+                err = self.refused("operation", view, "a", "a")
+                self.assertIn("ameesh decide %d" % view["id"], str(err))
+
     def test_key_provenance_and_enrollment_decisions_stay_on_the_pc(self):
         view = self.pending(key_provenance=True)
-        self.refused("operation", view, "a", "a")
+        err = self.refused("operation", view, "a", "a")
+        self.assertIn("owner key on the PC: ameesh decide %d" % view["id"], str(err))
         fp = dd.fingerprint(SoftDevice().public_key())
         enroll = self.pending(question=dd.question(ALICE, "device:x", fp),
                               options=dd.OPTIONS)
@@ -267,7 +283,8 @@ class TransportTest(_Device):
         self.assertEqual(decisions.get(self.db, view["id"])["answer"]["option"], "b")
         again = da.apply(self.cfg, self.db, self.private, envelope)
         self.assertEqual(again["result"], da.APPLIED)
-        self.assertEqual(again["reason"], "already applied")
+        self.assertEqual(again["reason"], "already processed")
+        self.assertEqual(again["code"], da.APPLIED)
         self.assertEqual(da.result_body(out), {"result": "applied", "code": "applied"})
 
     def test_tampered_or_misdirected_answer_is_refused(self):
@@ -277,15 +294,75 @@ class TransportTest(_Device):
         raw[0] ^= 1
         tampered = dict(envelope, ciphertext=base64.b64encode(bytes(raw)).decode())
         self.assertEqual(da.apply(self.cfg, self.db, self.private, tampered)["code"],
-                         "undecryptable")
+                         "format")
         moved = dict(envelope, subject_id=decision_feed.subject_id(view["id"] + 1))
         self.assertEqual(da.apply(self.cfg, self.db, self.private, moved)["code"],
-                         "undecryptable")
+                         "format")
         other = da.public_of(os.urandom(32))
         foreign = da.seal(other, answer_id=str(uuid.uuid4()), decision_id=view["id"],
                           text="a", receipt={"request": {"decision_id": view["id"]}})
-        self.assertEqual(da.apply(self.cfg, self.db, self.private, foreign)["code"], "key")
+        self.assertEqual(da.apply(self.cfg, self.db, self.private, foreign)["code"], "format")
         self.assertEqual(decisions.get(self.db, view["id"])["state"], "pending")
+
+    def test_answer_id_is_bound_to_its_content_and_result(self):
+        """Note mesh-design 11:22 point b ; revues mty-amh-docs-01, ameesh-cx2."""
+        view = self.pending()
+        receipt = self.device.receipt(decision_request(view, "a", "a"))
+        first = da.seal(self.public, answer_id=str(uuid.uuid4()), decision_id=view["id"],
+                        text="a", receipt=receipt)
+        self.assertEqual(da.apply(self.cfg, self.db, self.private, first)["code"],
+                         da.APPLIED)
+        proof = decisions.get(self.db, view["id"])["answer"]["proof"]
+        self.assertEqual(proof["answer_id"], first["answer_id"])
+        # même reçu (même nonce) sous un autre answer_id : replay
+        other_id = da.seal(self.public, answer_id=str(uuid.uuid4()),
+                           decision_id=view["id"], text="a", receipt=receipt)
+        out = da.apply(self.cfg, self.db, self.private, other_id)
+        self.assertEqual(da.result_body(out), {"result": "refused", "code": "replay"})
+        # même answer_id pour un autre pli : replay, rien n'est appliqué
+        second = self.pending()
+        reused = self.sealed(second, "b", "b")
+        reused = da.seal(self.public, answer_id=first["answer_id"], decision_id=second["id"],
+                         text="b", receipt=self.device.receipt(
+                             decision_request(second, "b", "b")))
+        self.assertEqual(da.apply(self.cfg, self.db, self.private, reused)["code"], "replay")
+        self.assertEqual(decisions.get(self.db, second["id"])["state"], "pending")
+        # un refus gardé est rendu tel quel au second passage
+        closed = self.sealed(view, "b", "b")
+        once = da.apply(self.cfg, self.db, self.private, closed)
+        twice = da.apply(self.cfg, self.db, self.private, closed)
+        self.assertEqual((once["code"], twice["code"]), ("closed", "closed"))
+        self.assertEqual(twice["reason"], "already processed")
+
+    def test_pending_reservation_is_not_reported_then_taken_over(self):
+        view = self.pending()
+        envelope = self.sealed(view, "a", "a")
+        ledger = storage.of(self.db).api_requests
+        ledger.reserve(ALICE, envelope["answer_id"], da.fingerprint(envelope),
+                       retention_s=da.LEDGER_RETENTION_S)
+        out = da.apply(self.cfg, self.db, self.private, envelope)
+        self.assertIsNone(out["result"])
+        self.assertEqual(decisions.get(self.db, view["id"])["state"], "pending")
+        with mock.patch.object(da, "LEDGER_STALE_S", 0):
+            out = da.apply(self.cfg, self.db, self.private, envelope)
+        self.assertEqual(out["code"], da.APPLIED)
+
+    def test_database_error_releases_the_reservation(self):
+        view = self.pending()
+        envelope = self.sealed(view, "a", "a")
+        with mock.patch.object(decisions, "answer", side_effect=RuntimeError("db down")), \
+                self.assertRaises(RuntimeError):
+            da.apply(self.cfg, self.db, self.private, envelope)
+        self.assertEqual(da.apply(self.cfg, self.db, self.private, envelope)["code"],
+                         da.APPLIED)
+
+    def test_only_contract_codes_leave(self):
+        for code in ("undecryptable", "key", "decision_mismatch", "bad_signature",
+                     "facade_refused", "overdue", "unknown_authenticator", "weird"):
+            with self.subTest(code):
+                self.assertIn(da.code_of(code), da.CODES)
+        self.assertEqual(da.code_of("decision_mismatch"), "digest_mismatch")
+        self.assertEqual(da.code_of("facade_refused"), "operation")
 
     def test_refusal_code_goes_back_to_the_hub(self):
         view = self.pending()
@@ -427,6 +504,10 @@ class VectorsTest(unittest.TestCase):
                 self.assertEqual(receipts.challenge(request).hex(), case["challenge_hex"])
                 receipt = receipts.parse_receipt(case["receipt"])
                 self.assertTrue(key.verify(receipt.challenge, receipt.proof_bytes["signature"]))
+        self.assertEqual(fixture["enrollment_code"]["kid"], str(uuid.uuid5(
+            uuid.uuid5(uuid.NAMESPACE_URL, "ameesh:decision-answer-key:v1"),
+            hashlib.sha256(base64.b64decode(
+                fixture["enrollment_code"]["answer_key"])).hexdigest())))
         sealed = fixture["sealed_answer"]
         answer_private = base64.b64decode(sealed["answer_key_private"])
         public = da.public_of(answer_private)

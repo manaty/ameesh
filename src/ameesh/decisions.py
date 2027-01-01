@@ -2327,24 +2327,32 @@ def device_refusal(view: dict) -> str | None:
     d'appareil (elle se signe sur le PC, `ameesh decide <id> … --key`), sinon
     None."""
     from . import decision_device, prod_go
+    ident = int(view["id"])
+    # la voie qui reste (note mesh-design 11:22, point d)
+    remedy = ("answer it with the owner key on the PC: ameesh decide %d <option> --key "
+              "<owner key>" % ident)
     if decision_operation(view) == OP_DECISION_SIGN_KEY:
         return ("decision #%d concerns the owner key or a provenance attestation "
-                "(decision-sign-key): owner key of the PC only" % int(view["id"]))
+                "(decision-sign-key): %s" % (ident, remedy))
     try:
         enrollment = decision_device.parse_declaration(view.get("question"))
     except decision_device.DeviceError:
         enrollment = True
     if enrollment is not None:
-        return ("decision #%d enrolls a device key: signed with the owner key of the PC "
-                "only" % int(view["id"]))
-    if (prod_go.parse(view.get("question"), view.get("options") or ())
-            or prod_go.parse_op(view.get("question"))):
-        return ("decision #%d is a production go (prod-go/1, prod-op/1): signed with the "
-                "owner key of the PC" % int(view["id"]))
+        return "decision #%d enrolls a device key: %s" % (ident, remedy)
+    try:
+        production = (prod_go.parse(view.get("question"), view.get("options") or ())
+                      or prod_go.parse_op(view.get("question")))
+    except prod_go.ProdGoError:
+        # revue mty-amh-docs-01 : une déclaration prod-go/prod-op malformée
+        # est une décision de production au doute, jamais une exception
+        production = True
+    if production:
+        return ("decision #%d is a production go (prod-go/1, prod-op/1): %s"
+                % (ident, remedy))
     if view.get("supersedes") is not None:
-        return ("decision #%d replaces decision #%s (needs a live owner approval): "
-                "signed with the owner key of the PC" % (int(view["id"]),
-                                                         view["supersedes"]))
+        return ("decision #%d replaces decision #%s (a live owner approval is required): "
+                "%s" % (ident, view["supersedes"], remedy))
     return None
 
 
@@ -3182,7 +3190,7 @@ def _recheck_production_review(db, cfg, lot: int) -> None:
 def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel: str,
            key_path: str | None = None, approver: str | None = None, signed: bool = False,
            now: float | None = None, signer: dict | None = None,
-           receipt=None) -> dict:
+           receipt=None, answer_id: str | None = None) -> dict:
     """Enregistre la réponse de `human` (déjà identifié : `answering_human`).
 
     #3892 : la réponse et la libération du lot sont UNE transaction ; le
@@ -3204,7 +3212,9 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
     opération decision-sign) au lieu de la clé owner ; le reçu est vérifié
     contre la vue courante et consommé dans la transaction de la clôture.
     Une décision close, remplacée ou échue est refusée (DeviceAnswerRefused,
-    jamais rejouée comme une re-saisie)."""
+    jamais rejouée comme une re-saisie). `answer_id` (le pli relevé chez
+    Nexlink) est écrit dans la preuve, dans la même transaction que la
+    clôture : la relève reconnaît ensuite une reprise du même pli."""
     now = time.time() if now is None else float(now)
     if channel not in CHANNELS:
         raise DecisionError("unknown channel: %r" % channel)
@@ -3383,6 +3393,8 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
                                         "answer it" % (locked["id"], locked["owner"], human))
                 view = locked
                 proof = _sign_receipt(tx, view, text, option, human, receipt, now=now)
+                if answer_id is not None:
+                    proof["answer_id"] = str(answer_id)
             else:
                 proof = _sign(tx, view, text, option, human, key_path=key_path,
                               approver=approver, signer=signer,

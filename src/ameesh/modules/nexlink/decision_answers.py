@@ -17,8 +17,14 @@ consommé par `decision:<id>`, décision déjà répondue, `exp` ≤ 15 min).
 
 **Clé de réponse** : 32 octets X25519, fichier 0600 (`answer_key_file` du
 canal), tiré une fois (`ameesh decide device answer-key init`, jamais
-réécrit ; en production : go owner, nouveau secret §10). Son identifiant
-``kid = UUIDv5(NAMESPACE_URL "ameesh:decision-answer-key:v1", hex sha256(pub))``.
+réécrit ; en production : go owner, nouveau secret §10). Son identifiant,
+au bit près (même schéma que les identifiants de A1) ::
+
+    KEY_NAMESPACE = uuid5(NAMESPACE_URL, "ameesh:decision-answer-key:v1")
+    kid = uuid5(KEY_NAMESPACE, hex(sha256(answer_key 32 o)))
+
+L'application lit `kid` dans le code d'enrôlement ; elle n'a pas à le
+recalculer (vecteur : `tests/fixtures/decision-receipt-vectors.json`).
 
 **Code d'enrôlement** (affiché en texte, et en QR si `qrencode` est là) ::
 
@@ -40,6 +46,19 @@ réécrit ; en production : go owner, nouveau secret §10). Son identifiant
 /mesh/alerts``) → ``{"answers": [scellées…]}`` ; puis ``POST
 /mesh/alerts/answers/<answer_id>/result`` ``{"result": "applied"|"refused",
 "code": <code court>}``.
+
+**Codes** (liste fermée, note mesh-design du 01/01 11:22) : ``applied``,
+``replay``, ``expired``, ``digest_mismatch``, ``superseded``, ``closed``,
+``revoked_authenticator``, ``operation``, ``format``. Pli illisible, kid
+étranger ou chiffré altéré : ``format`` ; ``subject_id`` ou reçu sur une autre
+décision : ``digest_mismatch``.
+
+**Idempotence** (même note, point b) : ``answer_id`` est lié au contenu du
+pli et à son résultat dans ``api_idempotency`` (portée : l'approbateur, purge
+après un jour) ; il entre aussi dans la preuve de la réponse, dans la
+transaction de la clôture. Même ``answer_id``, même pli : le résultat gardé,
+rien n'est réappliqué. Même ``answer_id``, autre pli, ou même nonce sous un
+autre ``answer_id`` : ``replay``.
 """
 from __future__ import annotations
 
@@ -64,6 +83,22 @@ MAX_PER_PASS = 20
 MAX_PLAINTEXT = 64 * 1024
 APPLIED = "applied"
 REFUSED = "refused"
+#: codes rendus au hub (liste fermée confirmée par mesh-design)
+CODES = ("applied", "replay", "expired", "digest_mismatch", "superseded", "closed",
+         "revoked_authenticator", "operation", "format")
+#: codes internes (reçus, décisions) → code du contrat ; le reste → format
+_CODE_MAP = {
+    "iat_future": "expired", "overdue": "expired",
+    "decision_mismatch": "digest_mismatch",
+    "unknown_authenticator": "revoked_authenticator",
+    "foreign_authenticator": "revoked_authenticator",
+    "unknown_approver": "revoked_authenticator", "canon_ref": "revoked_authenticator",
+    "facade_refused": "operation",
+}
+#: durée de garde d'un answer_id traité (purge de api_idempotency)
+LEDGER_RETENTION_S = 86400
+#: une réservation sans résultat plus vieille est reprise (panne au milieu)
+LEDGER_STALE_S = 300
 _ENVELOPE_KEYS = frozenset({"v", "answer_id", "subject_id", "kid", "nonce",
                             "ciphertext", "wrap"})
 _PLAIN_KEYS = frozenset({"v", "kind", "decision_id", "text", "receipt"})
@@ -179,7 +214,7 @@ def open_answer(private: bytes, envelope) -> dict:
     public = public_of(private)
     kid = key_id(public)
     if envelope["kid"] != kid:
-        raise AnswerError("key", "sealed answer for key %s, not ameesh's answer key %s"
+        raise AnswerError("format", "sealed answer for key %s, not ameesh's answer key %s"
                           % (envelope["kid"], kid))
     try:
         answer_id = str(uuid.UUID(str(envelope["answer_id"])))
@@ -190,7 +225,7 @@ def open_answer(private: bytes, envelope) -> dict:
                                     alerts.b64d(envelope["ciphertext"]),
                                     answer_aad(answer_id, subject, kid))
     except Exception as exc:  # noqa: BLE001 - InvalidTag, ValueError…
-        raise AnswerError("undecryptable", "sealed answer undecryptable (%s)"
+        raise AnswerError("format", "sealed answer undecryptable (%s)"
                           % type(exc).__name__) from None
     if len(plain) > MAX_PLAINTEXT:
         raise AnswerError("format", "sealed answer too large")
@@ -206,62 +241,107 @@ def open_answer(private: bytes, envelope) -> dict:
     if type(decision_id) is not int or decision_id <= 0:
         raise AnswerError("format", "answer: decision_id expected")
     if decision_feed.subject_id(decision_id) != subject:
-        raise AnswerError("decision_mismatch", "answer for decision #%d under another "
+        raise AnswerError("digest_mismatch", "answer for decision #%d under another "
                           "subject" % decision_id)
     if not isinstance(data["text"], str) or not isinstance(data["receipt"], dict):
         raise AnswerError("format", "answer: text and receipt expected")
     request = data["receipt"].get("request")
     if not isinstance(request, dict) or request.get("decision_id") != decision_id:
-        raise AnswerError("decision_mismatch", "the receipt signs another decision")
+        raise AnswerError("digest_mismatch", "the receipt signs another decision")
     return {"answer_id": answer_id, "decision_id": decision_id, "text": data["text"],
             "receipt": data["receipt"]}
 
 
-def _already_applied(view: dict | None, receipt: dict) -> bool:
-    """Vrai si la décision porte déjà la réponse de CE reçu (même nonce) : une
-    relève reprise après une panne rend `applied`, sans second effet."""
+def code_of(code) -> str:
+    """Le code court du contrat pour un code interne (jamais hors liste)."""
+    code = _CODE_MAP.get(code, code)
+    return code if code in CODES else "format"
+
+
+def fingerprint(envelope: dict) -> str:
+    """L'empreinte du pli tel que relevé (lie answer_id à son contenu)."""
+    return hashlib.sha256(json.dumps(envelope, ensure_ascii=False, sort_keys=True,
+                                     separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _kept_proof(view: dict | None) -> dict:
     answer = (view or {}).get("answer") or {}
     proof = answer.get("proof") or {}
-    kept = (proof.get("receipt") or {}).get("request") or {}
-    signed = receipt.get("request") or {}
-    return (proof.get("signed_by") == "device" and bool(kept.get("nonce"))
-            and kept.get("nonce") == signed.get("nonce")
-            and kept.get("approver") == signed.get("approver"))
+    return proof if proof.get("signed_by") == "device" else {}
+
+
+def _outcome(answer_id, decision, code, reason="") -> dict:
+    code = code_of(code)
+    return {"answer_id": answer_id, "decision": decision,
+            "result": APPLIED if code == APPLIED else REFUSED, "code": code,
+            "reason": reason}
+
+
+def _decide(cfg, db, opened: dict, approver: str, *, now) -> dict:
+    """Vérifie et applique un pli ouvert, non encore traité."""
+    from ... import decisions
+    ident, receipt, answer_id = (opened["decision_id"], opened["receipt"],
+                                 opened["answer_id"])
+    kept = _kept_proof(decisions.get(db, ident, now))
+    kept_request = (kept.get("receipt") or {}).get("request") or {}
+    if kept_request.get("nonce") and kept_request.get("nonce") == (
+            receipt.get("request") or {}).get("nonce"):
+        if kept.get("answer_id") == answer_id:
+            return _outcome(answer_id, ident, APPLIED, "already applied")
+        return _outcome(answer_id, ident, "replay",
+                        "receipt already applied under answer %s" % kept.get("answer_id"))
+    try:
+        decisions.answer(cfg, db, ident, opened["text"], human=approver, channel="signed",
+                         now=now, receipt=receipt, answer_id=answer_id)
+    except decisions.DeviceAnswerRefused as exc:
+        return _outcome(answer_id, ident, exc.code, str(exc))
+    except decisions.DecisionError as exc:
+        return _outcome(answer_id, ident, "format", str(exc))
+    return _outcome(answer_id, ident, APPLIED)
 
 
 def apply(cfg, db, private: bytes, envelope, *, now: float | None = None) -> dict:
     """Ouvre, vérifie et applique UNE réponse scellée. Rend
-    `{answer_id, result, code, decision, reason}` ; jamais d'exception pour
-    une réponse refusée (le code court part au hub)."""
-    from ... import decisions
+    `{answer_id, result, code, decision, reason}` avec un code du contrat ;
+    `result` vaut None quand le pli est en cours ailleurs (rien n'est rendu
+    au hub, il revient au passage suivant). Une erreur de base remonte
+    (réservation libérée) : le pli sera relevé de nouveau."""
+    from ... import storage
     answer_id = envelope.get("answer_id") if isinstance(envelope, dict) else None
     try:
         opened = open_answer(private, envelope)
     except AnswerError as exc:
-        return {"answer_id": answer_id, "result": REFUSED, "code": exc.code,
-                "decision": None, "reason": str(exc)}
-    ident = opened["decision_id"]
-    receipt = opened["receipt"]
-    out = {"answer_id": opened["answer_id"], "decision": ident}
-    approver = (receipt.get("request") or {}).get("approver")
-    if _already_applied(decisions.get(db, ident, now), receipt):
-        return dict(out, result=APPLIED, code=APPLIED, reason="already applied")
+        return _outcome(answer_id, None, exc.code, str(exc))
+    answer_id, ident = opened["answer_id"], opened["decision_id"]
+    approver = (opened["receipt"].get("request") or {}).get("approver")
     if not isinstance(approver, str) or not approver.startswith("human:"):
-        return dict(out, result=REFUSED, code="format", reason="receipt without approver")
+        return _outcome(answer_id, ident, "format", "receipt without approver")
+    ledger = storage.of(db).api_requests
+    mark = fingerprint(envelope)
+    seen = ledger.reserve(approver, answer_id, mark, retention_s=LEDGER_RETENTION_S)
+    if seen is not None:
+        if seen["fingerprint"] != mark:
+            return _outcome(answer_id, ident, "replay",
+                            "answer %s already used for another sealed answer" % answer_id)
+        if seen["status"] is not None:
+            kept = dict(seen["response"] or {})
+            return dict(kept, answer_id=answer_id, decision=ident,
+                        reason="already processed")
+        if not ledger.retake(approver, answer_id, LEDGER_STALE_S):
+            return {"answer_id": answer_id, "decision": ident, "result": None,
+                    "code": None, "reason": "answer being processed"}
     try:
-        decisions.answer(cfg, db, ident, opened["text"], human=approver, channel="signed",
-                         now=now, receipt=receipt)
-    except decisions.DeviceAnswerRefused as exc:
-        return dict(out, result=REFUSED, code=exc.code, reason=str(exc))
-    except decisions.DecisionError as exc:
-        return dict(out, result=REFUSED, code="refused", reason=str(exc))
-    return dict(out, result=APPLIED, code=APPLIED, reason="")
+        outcome = _decide(cfg, db, opened, approver, now=now)
+    except BaseException:
+        ledger.release(approver, answer_id)
+        raise
+    ledger.complete(approver, answer_id, 200 if outcome["result"] == APPLIED else 409,
+                    {"result": outcome["result"], "code": outcome["code"]})
+    return outcome
 
 
 def result_body(outcome: dict) -> dict:
-    code = outcome.get("code") or ""
-    return {"result": outcome["result"], "code": code if _CODE_RE.fullmatch(code)
-            else "refused"}
+    return {"result": outcome["result"], "code": code_of(outcome.get("code"))}
 
 
 # --------------------------------------------------------------------------

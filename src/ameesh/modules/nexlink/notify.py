@@ -417,8 +417,15 @@ def fetch_answers(sender, channel, cfg, db, now, timeout=None):
             outcome = answers.apply(cfg, db, private, envelope, now=now)
         except alerts.CryptoUnavailable as exc:
             raise core.ChannelError(str(exc), permanent=True) from None
+        except Exception as exc:  # noqa: BLE001 - base, bug: retried, never a crash
+            # review mty-amh-docs-01: the notify pass never falls on one
+            # answer; nothing is reported, the hub keeps it for the next pass
+            raise core.ChannelError("decision answer not processed (%s): %s"
+                                    % (type(exc).__name__, core._clean(exc, 120))) from None
         outcomes.append(outcome)
         ident = outcome.get("answer_id")
+        if outcome.get("result") is None:
+            continue   # being processed elsewhere: reported by that pass
         if not isinstance(ident, str) or not _UUID_RE.match(ident):
             continue   # unreadable envelope: nothing to report it under
         signed_call(sender, channel, "POST", "/mesh/alerts/answers/%s/result" % ident,
