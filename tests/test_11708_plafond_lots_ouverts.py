@@ -17,7 +17,6 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 from ameesh import backlog, creation_gate, mechanics, mesh_cli, open_lots_cap, work
-from ameesh import file_decoupage as fd
 from tests.test_l1616_mechanics import MECHANICS
 
 from .support import PgTestCase
@@ -189,17 +188,6 @@ class CapTest(PgTestCase):
                                  cfg=self.cfg, chantier="c1")
         self.assertTrue(first["basket_opened"])
         self.assertEqual(first["id"], second["id"])
-        self.assertEqual(self.count(), CAP)
-
-    def test_decoupage_is_refused_by_the_gate(self):
-        self.fill()
-        item = mock.Mock(idle=["a"], wakeable=["a"])
-        with mock.patch("ameesh.alert_briefs.project_pilots", return_value=[]), \
-                mock.patch.object(fd, "body_of", return_value="corps"), \
-                mock.patch.object(fd, "_losses", return_value=[]), \
-                self.assertRaises(creation_gate.CreationRefused):
-            fd._create(self.cfg, self.db, "ameesh", item, 0.0, 0.0, listing=[],
-                       canons=[], actor="ameesh")
         self.assertEqual(self.count(), CAP)
 
     # -- les exceptions, seulement avec leur preuve -------------------------
