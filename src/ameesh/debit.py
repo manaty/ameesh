@@ -67,7 +67,10 @@ lever »), hors `slow_waits` et hors `--check` ; seul un hold de déploiement
 staging (canon §11 bis). #11053 : un hold n'est actif que s'il n'est suivi ni
 d'une levée, ni d'un rendu à la file, ni d'un changement d'assigné ; le débit
 relit le journal complet du lot, le flux ciblé des holds ne voyant que les
-transitions et les notes hold/levée.
+transitions et les notes hold/levée. #11695 : une attente `qa_designation`
+portant sur la provenance d'un auteur et couverte par une décision owner
+ouverte qui cite le lot ou le commit est listée dans `decision_waits`, hors
+`slow_waits` et hors `--check`, comme un hold qui cite une décision.
 
 Un lot relu (tous ses avis rendus) dont `branch_target` est la branche d'un
 autre lot **ouvert** n'est pas une attente de paquet : il ne peut entrer
@@ -259,6 +262,12 @@ GESTURES = {
     "qa_designation": "désignation en attente : {cause} — traiter la cause puis "
                       "relancer la désignation (`ameesh work reviewers {lot} "
                       "--apply`)",
+    #: #11695 : la provenance bloquée est déjà soumise à une décision owner
+    #: ouverte qui cite le lot ou le commit : aucun geste d'agent avant elle.
+    "qa_designation_decision":
+        "désignation en attente : {cause} — décision owner {decisions} en "
+        "attente sur ce lot ou ce commit : aucun geste d'agent avant la "
+        "réponse ; la décision a sa propre relance",
     "blocking_review": "relancer l'auteur {who} sur l'avis bloquant ; sans "
                        "mouvement, le pilote réassigne (canon §9 ×2)",
     "blocking_review_decision":
@@ -1008,6 +1017,11 @@ _HUMAN_WAIT_RE = re.compile("|".join(_HUMAN_WAIT_PATTERNS), re.I)
 #: attente humaine : rien ne prouve qu'elle est finie.
 _LOT_REF_RE = re.compile(r"#(\d+)\b")
 _DECISION_REF_RE = re.compile(r"(?:#|d[ée]cision\s+)(\d+)\b", re.I)
+#: #11695 : un SHA de commit cité par une demande owner (7 à 40 hexadécimaux
+#: isolés). Une provenance inconnue est nommée par son préfixe de 12 dans la
+#: marque de désignation ; la demande peut citer le commit entier ou son
+#: préfixe : le lien se prouve par préfixe, jamais par une sous-chaîne nue.
+_COMMIT_REF_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])")
 #: #9888 : une retenue de l'assigné qui réclame une décision de l'owner, même
 #: quand la formule n'est pas celle que `_HUMAN_WAIT_RE` reconnaît (« décision
 #: owner sur … »). Une telle note n'est humaine que si une demande `ameesh
@@ -2199,9 +2213,16 @@ def build(*, items: Iterable[Mapping[str, Any]],
     #: #11479 : les demandes ouvertes qui citent chaque lot, par son champ
     #: `lot` ou par un `#N` de leur texte.
     decisions_citing: dict[int, set[int]] = {}
+    #: #11695 : toutes les demandes ouvertes, par identifiant, pour prouver
+    #: qu'une décision cite le commit dont la provenance bloque un gel.
+    open_requests: dict[int, dict] = {}
     for request in decisions or ():
         try:
             decision_states[int(request.get("id"))] = "pending"
+        except (TypeError, ValueError):
+            pass
+        try:
+            open_requests.setdefault(int(request.get("id")), dict(request))
         except (TypeError, ValueError):
             pass
         # #11479 : une demande cite aussi les lots qu'elle débloque dans son
@@ -2364,6 +2385,36 @@ def build(*, items: Iterable[Mapping[str, Any]],
             if isinstance(option, Mapping):
                 parts.append(str(option.get("label") or ""))
         return " ".join(parts).casefold()
+
+    def provenance_decision_ids(ident: int, wait: Mapping[str, Any]) -> list[int]:
+        """#11695 : les décisions owner ouvertes qui couvrent cette provenance.
+
+        Une demande ouverte couvre le lot par son champ `lot` ou un `#N` de
+        son texte (même lecture que #11479), et couvre le commit quand son
+        texte cite l'un des SHA de provenance inconnue de la désignation
+        (7 caractères au moins, l'un préfixe de l'autre). Hors provenance,
+        aucune décision ne couvre l'attente : une indisponibilité technique
+        reste un geste d'agent.
+        """
+        if not wait.get("provenance"):
+            return []
+        unknown = [str(sha).strip().casefold()
+                   for sha in (wait.get("unknown_authors") or ())
+                   if str(sha or "").strip()]
+        if not unknown:
+            unknown = [sha.casefold()
+                       for sha in _provenance_shas(wait.get("why"))]
+        unknown = [sha for sha in unknown if len(sha) >= 7]
+        found = set(decisions_citing.get(ident) or ())
+        if unknown:
+            for decision_id, request in open_requests.items():
+                if decision_id in found:
+                    continue
+                tokens = _COMMIT_REF_RE.findall(_decision_text(request))
+                if any(token.startswith(sha) or sha.startswith(token)
+                       for sha in unknown for token in tokens):
+                    found.add(decision_id)
+        return sorted(found)
 
     def decision_links_fix(decision: Mapping[str, Any],
                            blocked: Mapping[str, Any],
@@ -3039,20 +3090,36 @@ def build(*, items: Iterable[Mapping[str, Any]],
             # indisponibilité technique reste une attente d'agent.
             cause = " ".join(str(wait.get("why") or "").split())
             human = _human_wait(state, cause) or owner_provenance
-            gesture = GESTURES["qa_designation"].format(
-                lot=row["lot"], cause=cause or "cause non lisible")
+            #: #11695 : une provenance soumise à une décision owner ouverte
+            #: qui cite le lot ou le commit est couverte par cette décision,
+            #: comme un hold qui cite une décision (`decision_waits`, hors
+            #: --check) ; le bucket humain existant (état `waiting_human` ou
+            #: voie owner consignée) garde sa priorité.
+            decisions_here = provenance_decision_ids(int(row["lot"]), wait)
+            if decisions_here:
+                gesture = GESTURES["qa_designation_decision"].format(
+                    cause=cause or "cause non lisible",
+                    decisions=", ".join("#%d" % ident
+                                        for ident in decisions_here))
+            else:
+                gesture = GESTURES["qa_designation"].format(
+                    lot=row["lot"], cause=cause or "cause non lisible")
             if recorded_owner:
                 #: la voie owner consignée porte déjà le geste attendu (#3498) :
                 #: le citer rend la ligne lisible sans ouvrir le hold.
                 route = " ".join(str(declared.get("gesture") or "").split())
                 if route:
                     gesture += " — voie owner consignée : %s" % route[:240]
+            extra = ({"decided": True, "decision_ids": decisions_here}
+                     if decisions_here else {})
             add_wait("qa_designation", row,
                      wait.get("since_ts") or row["frozen_ts"],
-                     "owner" if recorded_owner else "désignation",
+                     "owner" if (recorded_owner or decisions_here)
+                     else "désignation",
                      gesture, human=human, cause=cause or None,
                      provenance=bool(wait.get("provenance")),
-                     unavailable=bool(wait.get("unavailable")))
+                     unavailable=bool(wait.get("unavailable")),
+                     **extra)
         elif held_here:
             #: #10357 : la retenue déclarée porte l'attente ; même sans
             #: désignation à dire, aucun geste de relecteur n'est ajouté.
