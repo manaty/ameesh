@@ -472,8 +472,12 @@ WALLED_OUTPUT_MAX_BYTES = 1 << 20
 WALL_GRACE_S = 30
 FREEZE_TIMEOUT = 600
 GIT_TIMEOUT = 300
-#: #4245 : `RESTART_RESERVE_S` (90 s) de l'élection, plus la lecture
-EPOCH_CHECK_TIMEOUT = 150
+#: #4245 : `RESTART_RESERVE_S` de l'élection, plus la lecture ; #11693 : la
+#: réservation est passée à 240 s (#4253) et la borne de 150 s coupait l'attente
+#: de la reprise (rc 1 du tic) ; 60 s de marge pour l'import et la base sous
+#: charge. Littéral (le script n'importe pas `ameesh` au chargement), tenu au-dessus
+#: de la réservation par `tests/test_11693_epoch_check_timeout.py`.
+EPOCH_CHECK_TIMEOUT = 300
 #: #4237 : la tête testée gardée sur un refus de geste, et sa marque au journal
 TESTED_REF_PREFIX = "refs/ameesh/paquet-auto/teste/"
 TESTED_MARK = "paquet-auto: tête testée "
