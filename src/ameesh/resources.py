@@ -1407,15 +1407,17 @@ KEY_SCAN_INTERVAL_S = 600.0
 #: #11660 : au plus tant de porteurs par relevé (le reste est compté)
 KEY_CONSUMERS_MAX = 40
 
-#: #11660 : un nom publiable (basename d'exécutable, de script ou de module)
-_SAFE_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.+@-]{0,63}$")
+#: #11660 : les seuls noms d'exécutable publiés (revue B de cx2 sur
+#: a5023ec1) ; tout autre — script, module, binaire maison — devient
+#: `other` : un nom choisi par l'appelant peut porter un secret.
+KEY_COMMANDS = frozenset({
+    "python", "python3", "node", "nodejs", "deno", "bun", "ruby", "perl",
+    "bash", "sh", "dash", "zsh", "uv", "uvx", "npx", "npm", "pnpm", "claude",
+    "codex", "deepseek", "dsh", "ameesh", "agent-runner", "agent-mail",
+    "agent-mesh", "curl", "wget", "git", "gh", "psql", "systemd", "sleep"})
 
-#: les interpréteurs dont le script (ou `-m module`) dit ce qui tourne
-_INTERPRETERS = re.compile(r"^(python[0-9.]*|node|nodejs|deno|bun|ruby|perl|php|"
-                           r"bash|sh|dash|zsh|uv|uvx|npx)$")
-
-#: l'extension d'un script d'interpréteur
-_SCRIPT_SUFFIX = re.compile(r"\.(py|pyz|js|mjs|cjs|ts|rb|pl|php|sh|bash)$")
+#: `python3.12`, `python3.12-dbg` : un interpréteur versionné de la liste
+_VERSIONED = re.compile(r"^(python[23]?|ruby|perl|node)[0-9][0-9.]*$")
 
 
 def _key_var(name: str, prefix: str) -> bool:
@@ -1434,42 +1436,26 @@ def _env_vars(data: bytes, prefix: str) -> tuple[list[str], list[bytes]]:
     return sorted(set(names)), values
 
 
-def _safe_name(value: str) -> str | None:
-    name = os.path.basename(value.rstrip("/"))
-    return name if _SAFE_NAME.match(name) else None
+def allowed_command(name: str | None, secrets=()) -> str | None:
+    """#11660 : `name` (basename) s'il est dans `KEY_COMMANDS` et ne
+    contient aucune valeur connue de la clé, `other` sinon, None vide."""
+    if not name:
+        return None
+    name = os.path.basename(name.strip().rstrip("/"))
+    if not name:
+        return None
+    if any(secret and secret in name for secret in secrets):
+        return "other"
+    return name if name in KEY_COMMANDS or _VERSIONED.match(name) else "other"
 
 
-def mask_command(argv: list[str], secrets=()) -> str:
-    """#11660 : ce qui tourne, en métadonnées sûres seulement — jamais
-    l'argv (une URL `?token=…`, un secret positionnel court ne se
-    reconnaissent pas ; revue B de cx2 sur 31ad932f). Le basename de
-    l'exécutable ; pour un interpréteur, celui de son script (argument à
-    extension de script) ou son `-m <module>` (identifiant pointé). Rien
-    d'autre, aucune option ni argument. `secrets` : valeurs connues de la
-    clé, jamais rendues même si un nom les contenait. `?` illisible."""
-    def clean(name):
-        if name is None or any(secret and secret in name for secret in secrets):
-            return None
-        return name
-    if not argv:
-        return "?"
-    exe = clean(_safe_name(argv[0]))
-    if exe is None:
-        return "?"
-    if not _INTERPRETERS.match(exe):
-        return exe
-    rest = argv[1:]
-    for i, arg in enumerate(rest):
-        if arg == "-m" and i + 1 < len(rest):
-            module = rest[i + 1]
-            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$", module) \
-                    and len(module) <= 64 and clean(module):
-                return "%s -m %s" % (exe, module)
-            return exe
-        if not arg.startswith("-") and _SCRIPT_SUFFIX.search(arg):
-            script = clean(_safe_name(arg))
-            return "%s %s" % (exe, script) if script else exe
-    return exe
+def mask_command(argv: list[str], secrets=(), exe: str | None = None) -> str:
+    """#11660 : ce qui tourne, réduit au basename de l'exécutable réel
+    (`exe`, lien /proc/<pid>/exe ; à défaut argv[0]) s'il est dans la liste
+    autorisée, `other` sinon ; `?` illisible. Jamais un argument, un script,
+    un module ni une option (revues B de cx2 sur 31ad932f et a5023ec1)."""
+    name = exe or (argv[0] if argv else None)
+    return allowed_command(name, secrets) or "?"
 
 
 def _proc_cgroup(proc_root: str, pid: str) -> list[str] | None:
@@ -1561,12 +1547,16 @@ def key_processes(prefix: str, *, proc_root: str = platform.PROC,
                 comm = fh.read().strip()
         except OSError:
             comm = None
+        try:
+            exe = os.readlink(os.path.join(proc_root, pid, "exe"))
+        except OSError:
+            exe = None
         ppid, started = _proc_start(proc_root, pid, boot)
         parts = _proc_cgroup(proc_root, pid)
         unit = _cgroup_unit(parts)
         secrets = [v.decode("utf-8", "replace") for v in values]
-        out.append({"pid": int(pid), "ppid": ppid, "comm": _safe_name(comm) if comm else None,
-                    "command": mask_command(argv, secrets), "unit": unit,
+        out.append({"pid": int(pid), "ppid": ppid, "comm": allowed_command(comm, secrets),
+                    "command": mask_command(argv, secrets, exe), "unit": unit,
                     "started_ts": started,
                     "runner": any(_runner_unit(part) for part in parts or ()),
                     "vars": names})

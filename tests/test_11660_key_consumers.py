@@ -94,37 +94,50 @@ class KeyConsumersTest(Fixture):
         self.assertFalse(other["runner"])
         self.assertEqual(other["unit"], "session-4.scope")
         self.assertEqual(other["ppid"], 42)
-        self.assertEqual(other["comm"], "replay.py")
+        self.assertEqual(other["comm"], "other")  # nom choisi par l'appelant
         self.assertEqual(other["vars"], ["DEEPSEEK_API_KEY_A"])
         self.assertAlmostEqual(other["started_ts"],
                                BOOT + 12_300 / os.sysconf("SC_CLK_TCK"), places=2)
         self.assertEqual(self.scan()["unreadable"], 1)
 
-    def test_commande_reduite_au_script(self):
+    def test_commande_reduite_a_l_executable(self):
+        found = self.scan()["providers"]["deepseek"]
+        by_pid = {p["pid"]: p for p in found["processes"]}
+        self.assertEqual(by_pid[200]["command"], "python3")
+        self.assertEqual(by_pid[100]["comm"], "python3")
+
+    def test_executable_reel_prefere_a_argv0(self):
+        os.symlink("/usr/bin/node", os.path.join(self.proc, "200", "exe"))
         found = self.scan()["providers"]["deepseek"]
         [other] = [p for p in found["processes"] if p["pid"] == 200]
-        self.assertEqual(other["command"], "python3 replay.py")
+        self.assertEqual(other["command"], "node")
 
     def test_aucun_argument_publie(self):
         # revue B de cx2 (31ad932f) : une URL à requête, un secret positionnel
         # court ne se reconnaissent pas — aucun argument n'est publié
+        # puis (a5023ec1) : ni script ni module, un nom hors liste → other
         cases = {
             ("curl", "https://api.example.org/v1?token=hunter2"): "curl",
-            ("/opt/bin/client", "hunter2"): "client",
+            ("/opt/bin/client", "hunter2"): "other",
             ("python3", "-c", "import os; k='hunter2'"): "python3",
-            ("python3", "-m", "ameesh", "run", "hunter2"): "python3 -m ameesh",
-            ("python3", "-m", "x;hunter2"): "python3",
-            ("node", "--key", "hunter2", "/srv/app/main.mjs", "hunter2"): "node main.mjs",
+            ("python3", "-c", "pass", "hunter2.py"): "python3",
+            ("python3", "-m", "hunter2"): "python3",
+            ("/usr/bin/python3.12", "-m", "ameesh", "run", "hunter2"): "python3.12",
+            ("node", "--key", "hunter2", "/srv/app/hunter2.mjs"): "node",
             ("bash", "-c", "curl -H 'Authorization: hunter2' x"): "bash",
-            ("sk-hunter2",): "?",
-            ("a b/hunter2 c",): "?",
+            ("hunter2",): "other",
+            ("python3sk-hunter2",): "other",
+            ("sk-hunter2",): "other",
             (): "?",
         }
         for argv, expected in cases.items():
             with self.subTest(argv=argv):
                 got = resources.mask_command(list(argv), ["sk-hunter2"])
                 self.assertEqual(got, expected)
-                self.assertNotIn("hunter2", got.replace("hunter2.py", ""))
+                self.assertNotIn("hunter2", got)
+        self.assertEqual(resources.allowed_command("sk-hunter2", ["sk-hunter2"]), "other")
+        self.assertEqual(resources.allowed_command("replay.py"), "other")
+        self.assertIsNone(resources.allowed_command(""))
 
     def test_unites_et_minuteries(self):
         units = self.scan()["providers"]["deepseek"]["units"]
@@ -219,7 +232,7 @@ class DriftNamesHoldersTest(Fixture):
         self.assertEqual(kinds, [("process", 200), ("unit", "autre.service"),
                                  ("unit", "bilan.service")])
         self.assertIn("key holders outside the runner units: ameesh-agents-3 pid 200 "
-                      "python3 replay.py (session-4.scope", alert["detail"])
+                      "python3 (session-4.scope", alert["detail"])
         self.assertIn("timer bilan.timer", alert["detail"])
         self.assertNotIn(KEY, json.dumps(alert))
 
