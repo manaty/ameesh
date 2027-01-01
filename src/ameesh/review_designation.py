@@ -2035,6 +2035,56 @@ class Port(Protocol):
         them as kept and never mistakes them for automatic seats."""
 
 
+def bi_family_notice(authors: Iterable = (), own_families: Optional[Mapping] = None,
+                     *, required: int, families, excluded_families: Iterable = ()) -> str:
+    """#11731 point 3 : l'avertissement, dès le gel, d'un auteur bi-famille.
+
+    Un agent dont la famille propre (harnais déclaré, `own_families` indexé
+    par nom en minuscules) n'est pas celle sous laquelle il a écrit (emprunt
+    de forfait #11298) peut reprendre le lot sous sa famille propre : la porte
+    (#2924, #11677) porte alors les deux familles sur chacun de ses deltas. Si
+    les familles du canon, moins ces deux-là et les exclusions du lot, ne
+    laissent plus `required` familles, le regel sera refusé (#11711, #11666).
+    La désignation le dit au premier gel au lieu de le découvrir au regel.
+    Un auteur déjà prouvé sous plusieurs familles est lu de même. Rend "" si
+    rien n'est à craindre ; ne change ni les sièges ni le compte requis."""
+    if required < 2:
+        return ""
+    declared = {str(value).strip().lower() for value in families or ()
+                if str(value).strip()}
+    excluded = {str(value).strip().lower() for value in excluded_families or ()
+                if str(value).strip()}
+    own = {str(name).strip().lower(): str(family or "").strip().lower()
+           for name, family in (own_families or {}).items()}
+    lines = []
+    for author in authors or ():
+        if not isinstance(author, Mapping):
+            continue
+        name = str(author.get("name") or "").strip()
+        proven = proven_families(author)
+        if not name or not proven:
+            continue
+        both = set(proven)
+        family = own.get(name.lower(), "")
+        if family in declared:
+            both.add(family)
+        if len(both) < 2:
+            continue
+        eligible = sorted(declared - both - excluded)
+        if len(eligible) >= required:
+            continue
+        lines.append("%s (wrote under %s, own family %s)"
+                     % (name, ", ".join(sorted(proven)), family or "?"))
+    if not lines:
+        return ""
+    return ("author bi-family on a lot requiring %d families: %s; once a delta"
+            " carries both families, %s eligible — a later freeze would be"
+            " refused: keep the lot under one harness (#11731)"
+            % (required, "; ".join(lines),
+               "only %s remains" % ", ".join(eligible) if eligible
+               else "no family remains"))
+
+
 def doubts_note(doubts: Iterable = (), fixers: Iterable = ()) -> str:
     """#4679/#6934/#7252 : les doutes du gel, dits sans exclure personne.
 
@@ -2103,7 +2153,8 @@ def apply(lot_item: Mapping, *, policy, paths: Iterable[str], port: Port,
           answered: Iterable = (), verdict_seats: Iterable = (), doubts: Iterable = (),
           deltas=None, global_families=(), production_floor=False,
           excluded_families: Iterable = (),
-          unproductive: Iterable = (), provenance_exit: bool = False) -> dict:
+          unproductive: Iterable = (), provenance_exit: bool = False,
+          own_families: Optional[Mapping] = None) -> dict:
     """Designates the reviewers of the lot's latest freeze, or says why it waits.
 
     `policy` carries the already parsed rules (`Rule` or `{rules: [...]}`
@@ -2184,7 +2235,12 @@ def apply(lot_item: Mapping, *, policy, paths: Iterable[str], port: Port,
     `unproductive` (#10283) names the agents whose recent turns used no token
     **and** whose recorded end proves they produced nothing: the caller
     already refused their candidacy, and the waiting reason names them. A 0/0
-    turn whose end is `completed` answered (#10256) and is never named. The
+    turn whose end is `completed` answered (#10256) and is never named.
+
+    `own_families` (#11731 point 3) maps an author's name (lower case) to the
+    family of its declared harness: a designated freeze whose author wrote
+    under another family says in its `why` that a later freeze may lose its
+    independent families (`bi_family_notice`). The seats are unchanged. The
     manual seats counted for this freeze are recorded
     apart (`commit(manual=...)`), so they are never read as automatic seats;
     the next freeze keeps them in the column and the pilot's gesture stands.
@@ -2297,6 +2353,15 @@ def apply(lot_item: Mapping, *, policy, paths: Iterable[str], port: Port,
         selection = dict(selection)
         selection["why"] = ("%s; %s" % (selection["why"], note)
                             if selection.get("why") else note)
+    # #11731 point 3 : l'auteur bi-famille se dit dès le premier gel, pas au
+    # regel qui ne trouverait plus deux familles éligibles.
+    notice = ("" if selection["state"] != DESIGNATED else bi_family_notice(
+        authors, own_families, required=required, families=families,
+        excluded_families=excluded_families))
+    if notice:
+        selection = dict(selection)
+        selection["why"] = ("%s; %s" % (selection["why"], notice)
+                            if selection.get("why") else notice)
     if (existing is not None and existing.get("state") == WAITING
             and selection["state"] == WAITING
             and {str(row.get("name") or "") for row in selection["reviewers"]}
