@@ -51,6 +51,13 @@ class MultiRowRegistryUnderBare(unittest.TestCase):
         self.assertNotEqual(self.kind(sql), "additive")
         self.assertEqual(self.kind(sql, HISTORY), "additive")
 
+    def test_repeated_key_is_refused(self):
+        sql = (TWO_NEW + "INSERT INTO ops.table_domains (table_name, domain) VALUES\n"
+               "  ('receipts', 'org'), ('public.receipts', 'staff')\n"
+               "  ON CONFLICT (table_name) DO NOTHING;\n")
+        self.assertNotEqual(self.kind(sql), "additive")
+        self.assertNotEqual(self.kind(sql, HISTORY), "additive")
+
     def test_nexlink_911_shape_is_additive(self):
         sql = ("CREATE TABLE public.page_app_data_rights (id uuid PRIMARY KEY);\n"
                "CREATE TABLE public.page_app_documents (id uuid PRIMARY KEY);\n"

@@ -1168,7 +1168,13 @@ def _proven_additive(statement, code, literals, *, proves_new, constraint_marker
     if unconditional:
         rows = _registry_rows(statement, code, literals, registries)
         if rows is not None:
-            if rows and all(registry_key_created(table) for table in rows):
+            # A repeated key (or two spellings of one table) is ambiguous:
+            # ON CONFLICT silently drops the later row.
+            spellings = [frozenset(_table_aliases(code, table)) for table in rows]
+            distinct = all(not (spellings[i] & spellings[j])
+                           for i in range(len(spellings))
+                           for j in range(i + 1, len(spellings)))
+            if rows and distinct and all(registry_key_created(table) for table in rows):
                 if len(rows) == 1:
                     return ("registry entry for a table created by this migration",)
                 return ("registry entries for tables created by this migration",)
