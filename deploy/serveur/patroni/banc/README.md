@@ -153,6 +153,64 @@ activer une liste synchrone bloquante, comme observé sur le banc. Les
 vérificateurs opérationnels et les reprises après interruption restent à
 construire avant de lever le hold du geste réel #6959.
 
+## Hub primaire : topologie réelle et topologie révisée (lot #11658)
+
+```bash
+ameesh heavy -- deploy/serveur/patroni/banc/hub-primaire.sh [reelle|revisee]
+```
+
+Même banc jetable que `ep83.sh` (trois conteneurs `--init` à adresses fixes,
+réseau privé, tout supprimé à la sortie ; `BANC_IMAGE` choisit l'image). Sans
+argument, les deux parties tournent, chacune sur un banc neuf. En cas
+d'échec, les journaux complets restent sous `$TMPDIR/hub-primaire-journaux`.
+
+**Partie `reelle`** : EP8.3 avec le hub `banc-3` primaire, `nofailover`,
+`nosync`, priorité 0, comme `manaty-mesh-1` dans `topologie.json`.
+
+- `adopter.sh primaire` refuse le hub (garde nofailover).
+- Le geste que la garde évite (base arrêtée, Patroni démarré) laisse le hub
+  en réplique, sans leader ni écriture après 45 s (« not allowed to
+  promote ») : Patroni redémarre toujours une base arrêtée en réplique, et un
+  nœud nofailover ne se promeut jamais.
+- Patroni attaché à la base encore primaire prend la clé (un primaire en
+  marche passe le contrôle de Patroni), mais la perd pour de bon au premier
+  arrêt de Patroni ou de l'hôte : plus de leader, plus d'écriture. Une
+  bascule planifiée vers un candidat nofailover est refusée par Patroni 4.1
+  (« not allowed to promote », lu dans ses sources, non rejoué au banc).
+
+Conclusion : avec le hub nofailover, le primaire ne peut pas rester sur le
+hub sous Patroni. L'adoption est impossible en l'état.
+
+**Partie `revisee`** : le plan de rechange. Le hub est candidat, primaire
+préféré (priorité 100) et candidat synchrone ; les agents restent
+candidats (90, 80) ; aucun nœud `nosync` (`generer-configuration.py` l'admet
+depuis #11658). Cette topologie n'est pas celle de `topologie.json` : elle
+demande une décision avant #6959.
+
+| Étape | Constat |
+|---|---|
+| adoption | vraies phases d'`adopter.sh` ; hub leader, deux flux dont un synchrone, grappe conforme |
+| veille | `synchronous_mode=false`, liste vidée par Patroni, vrai `mode-veille.sh entrer`, `pause` ; agents éteints 40 s (au-delà du TTL, quorum etcd perdu) : commit ordinaire confirmé |
+| clôture d'un ancien primaire | `banc-2` promue hors Patroni pendant la veille, écriture divergente ; au réveil, Patroni la démarre en réplique, `pg_rewind` écarte l'écriture |
+| perte d'une réplique en veille | réveil avec `banc-2` seule : vrai `mode-veille.sh sortir`, synchrone Patroni rétabli sur `banc-2` ; `banc-1` revient plus tard en flux |
+| perte du hub éveillé | un agent promu (~35 s) ; hub revenu en réplique ; veille refusée tant que le primaire n'est pas le hub ; bascule planifiée vers le hub acceptée (deux synchrones le temps de la bascule) |
+| perte du hub en veille | base indisponible jusqu'au réveil (pas de quorum etcd) ; au réveil, Patroni reprend sur le hub **avant** de démarrer les répliques, aucune écriture de veille perdue |
+
+Ordre de réveil qualifié : quorum etcd, puis hub leader (reprise de Patroni
+si le hub a perdu la clé, répliques encore arrêtées), puis Patroni sur les
+répliques (seul gestionnaire qui les démarre, toujours en réplique sans la
+clé), reprise, rattrapage, `mode-veille.sh sortir`, `synchronous_mode=true`,
+puis neutralisation de la liste ANY 1 réécrite par `sortir` (B4 #6861).
+
+Limites : la durabilité est réduite pendant la veille (aucune copie
+synchrone) ; la perte du disque du hub en veille perd les écritures depuis
+l'entrée. Cet ordre est celui du banc, pas encore un outil d'exploitation :
+le déclencheur de veille (#8029) doit le porter, y compris l'arrêt de
+Patroni sur les agents tant que le hub n'a pas repris la clé. Piège
+constaté : un fichier du data_dir illisible par `postgres` fait échouer
+`pg_rewind` à mi-chemin et laisse le data_dir inutilisable (réinitialisation
+nécessaire) ; le banc pose donc `start.conf` à `postgres`.
+
 ## Topologie du banc
 
 | Nœud | Adresse du banc | Rôle | Priorité Patroni | Tags |
@@ -303,6 +361,8 @@ nécessaire pour les configurations héritées (antérieures à #6925) : le test
 | `topologie-banc.json` | topologie du banc, sans adresse du mesh |
 | `banc.sh` | monter / état / couper / tuer / réinitialiser / démonter |
 | `exercer.py` | scénarios, mesures, rapport Markdown et JSON |
+| `ep83.sh` | adoption depuis EP8.3 et veille expérimentale, hub candidat (#11629) |
+| `hub-primaire.sh` | topologie réelle (hub nofailover) refusée, topologie révisée : veille, clôture, pannes (#11658) |
 | `corriger-configuration.py` | correction d'`etcd3.hosts` pour les configurations héritées (constat #6870, corrigé par #6925) |
 | `tests/test_6902_banc_grappe.py` | contrats hors Docker (topologie, génération, correction, refus du geste réel, rapport) |
 
