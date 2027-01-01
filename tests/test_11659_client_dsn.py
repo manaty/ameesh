@@ -191,6 +191,40 @@ class ClientDsnTest(unittest.TestCase):
         self.assertEqual(self._read(self.critiques), self.critiques_text)
         self.assertEqual(sorted(os.listdir(self.profiles)), ["critiques.json"])
 
+    def test_check_keeps_no_raw_line(self):
+        # le contrôle ne garde que les quatre champs et un numéro de ligne
+        info, parsed = client_dsn._read_pgpass(self.pgpass)
+        self.assertNotIn("s3cr", repr((info, parsed)))
+        report, state = client_dsn.check(self.home, HOSTS, self.pgpass)
+        self.assertNotIn("s3cr", repr((report, state)))
+        self.assertEqual(state["additions"][0][0], 1)   # la ligne du hub
+
+    def test_apply_refuses_a_pgpass_changed_since_the_check(self):
+        report, state = client_dsn.check(self.home, HOSTS, self.pgpass)
+        self._write(self.pgpass, "10.78.0.10:5432:ameesh:ameesh:%s\n" % SECRET)
+        with self.assertRaises(client_dsn.Refused):
+            client_dsn.apply(report, state, HOSTS, "8556")
+        self.assertEqual(sorted(os.listdir(self.profiles)), ["critiques.json"])
+
+    def test_empty_home_is_not_conforming(self):
+        with tempfile.TemporaryDirectory() as empty:
+            code, out, _err = _run("--hosts", ARG, "--home", empty, "--json")
+            self.assertEqual(code, 1, out)
+            report = json.loads(out)
+            self.assertFalse(report["conforming"])
+            self.assertEqual(report["pgpass"]["state"], "absent")
+            code, _out, err = _run("--hosts", ARG, "--home", empty, "--apply", "--lot", "8556")
+            self.assertEqual(code, 2)
+            self.assertIn("nothing written", err)
+            self.assertEqual(os.listdir(empty), [])
+
+    def test_pgpass_without_cluster_entry_is_not_conforming(self):
+        os.unlink(self.critiques)
+        self._write(self.pgpass, "127.0.0.1:55432:agent_mesh:agent_mesh:autre\n")
+        code, out, _err = _run("--hosts", ARG, "--home", self.home)
+        self.assertEqual(code, 1, out)
+        self.assertIn("no entry for hub 10.78.0.10", out)
+
     def test_wildcard_entry_covers_every_host(self):
         self._write(self.pgpass, "*:5432:ameesh:ameesh:%s\n" % SECRET)
         self._write(self.critiques, json.dumps({"dsn": client_dsn.fixed_dsn(MONO, HOSTS)}))

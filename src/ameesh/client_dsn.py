@@ -27,7 +27,10 @@ Fichiers lus sous le HOME (`--home`, le HOME du processus par défaut) :
   de chaque DSN concerné et de chaque ligne du hub ; fichier ordinaire en
   0600, sinon libpq l'ignore. Seuls les quatre premiers champs sont lus : le
   contrôle compte les entrées par hôte, il ne garde ni n'affiche aucun mot de
-  passe.
+  passe (chaque ligne est oubliée dès ses quatre champs extraits ; seul
+  `--apply` relit le fichier pour recopier une ligne). Un `.pgpass` absent, ou
+  sans ligne du hub quand aucun DSN ne vise la grappe, est non conforme : les
+  entrées par hôte sont requises.
 
 `--apply` (usage du bureau, sous son lot) n'écrit rien si un écart n'est pas
 réparable : sinon, pour chaque fichier à changer, une copie
@@ -42,6 +45,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import glob
+import io
 import json
 import os
 import stat
@@ -112,8 +116,10 @@ def _with_host(raw: str, host: str) -> str:
     return _escape(host) + raw[i:]
 
 
-def _read_pgpass(path: str) -> tuple[dict, list[tuple[list[str], str]]]:
-    """(état du fichier, [(champs, ligne brute)])."""
+def _read_pgpass(path: str) -> tuple[dict, list[tuple[list[str], int]]]:
+    """(état du fichier, [(quatre champs, numéro de ligne)]). Chaque ligne est
+    lue puis oubliée aussitôt ses quatre champs extraits : rien du cinquième
+    champ n'est gardé ; `apply` relit le fichier pour recopier une ligne."""
     info = {"file": path, "state": "absent", "mode": None, "entries": {},
             "missing": [], "problems": [], "fixable": True}
     try:
@@ -125,9 +131,14 @@ def _read_pgpass(path: str) -> tuple[dict, list[tuple[list[str], str]]]:
         info["problems"].append("not a regular file")
         return info, []
     info["mode"] = "%04o" % stat.S_IMODE(st.st_mode)
+    parsed = []
     try:
         with open(path, encoding="utf-8", errors="surrogateescape", newline="") as fh:
-            lines = fh.read().splitlines(keepends=True)
+            for number, raw in enumerate(fh):
+                fields = pgpass_fields(raw)
+                if fields is not None:
+                    parsed.append((fields, number))
+                del raw
     except OSError as exc:
         info.update(state="unreadable", fixable=False)
         info["problems"].append("unreadable (%s)" % exc.strerror)
@@ -136,11 +147,6 @@ def _read_pgpass(path: str) -> tuple[dict, list[tuple[list[str], str]]]:
     if stat.S_IMODE(st.st_mode) & 0o077:
         info["problems"].append("mode %s: libpq ignores a file readable by group or others"
                                 % info["mode"])
-    parsed = []
-    for raw in lines:
-        fields = pgpass_fields(raw)
-        if fields is not None:
-            parsed.append((fields, raw.rstrip("\r\n")))
     return info, parsed
 
 
@@ -274,24 +280,30 @@ def check(home: str, cluster: list[str], pgpass: str) -> tuple[dict, dict]:
                 continue
             entry = {"host": host, "port": need[0], "dbname": need[1], "user": need[2]}
             info["missing"].append(entry)
-            template = next((raw for model in cluster for f, raw in parsed
+            template = next(((f, number) for model in cluster for f, number in parsed
                              if f[0] == model and tuple(f[1:]) == need), None)
             if template is None:
                 info["fixable"] = False
                 info["problems"].append("no line to copy for %s:%s:%s:%s" % (host, *need))
             else:
-                additions.append(_with_host(template, host))
+                additions.append((template[1], template[0], host))
+    if info["state"] == "absent":
+        info["fixable"] = False
+        info["problems"].append("absent: an entry per cluster host is required")
+    elif info["state"] == "present" and not needs:
+        info["fixable"] = False
+        info["problems"].append("no entry for hub %s and no DSN to the cluster: "
+                                "nothing to copy, nothing conforming" % cluster[0])
     if info["missing"]:
         info["problems"].insert(0, "missing entries: %s" % ", ".join(
             "%(host)s:%(port)s:%(dbname)s:%(user)s" % m for m in info["missing"]))
     if info["state"] == "present":
         info["state"] = "nonconforming" if info["problems"] else "ok"
-    elif info["state"] == "absent" and info["missing"]:
-        info["state"] = "nonconforming"   # aucune ligne à recopier : pas réparable
+    # absent : reste « absent », non conforme et pas réparable (rien à recopier)
     if info["state"] != "nonconforming":
         info["fixable"] = False
     conforming = (all(i["state"] not in ("nonconforming", "unreadable") for i in items)
-                  and info["state"] in ("ok", "absent"))
+                  and info["state"] == "ok")
     report = {"schema": SCHEMA, "home": home, "hosts": cluster, "hub": cluster[0],
               "dsn": items, "pgpass": info, "conforming": conforming}
     return report, {"values": values, "additions": additions, "pgpass": pgpass}
@@ -355,7 +367,8 @@ def apply(report: dict, state: dict, cluster: list[str], lot: str,
     if blocking:
         raise Refused("nothing written; not rewritable: %s"
                       % ", ".join(i["file"] for i in blocking))
-    if info["state"] == "unreadable" or (info["state"] == "nonconforming" and not info["fixable"]):
+    if info["state"] in ("unreadable", "absent") or (info["state"] == "nonconforming"
+                                                     and not info["fixable"]):
         raise Refused("nothing written; %s: %s"
                       % (info["file"], "; ".join(info["problems"]) or info["state"]))
     stamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
@@ -377,14 +390,23 @@ def apply(report: dict, state: dict, cluster: list[str], lot: str,
         path = state["pgpass"]
         with open(path, "rb") as fh:
             data = fh.read()
-        added = "".join(line + "\n" for line in state["additions"])
+        # même découpage que `_read_pgpass` (newline="") : mêmes numéros de ligne
+        lines = [raw.rstrip("\r\n") for raw in
+                 io.StringIO(data.decode("utf-8", "surrogateescape"), newline="")]
+        copies = []
+        for number, fields, host in state["additions"]:
+            if number >= len(lines) or pgpass_fields(lines[number]) != fields:
+                raise Refused("nothing written; %s changed since the check" % path)
+            copies.append(_with_host(lines[number], host))
+        del lines
+        added = "".join(line + "\n" for line in copies)
         new_data = data
         if added:
             if new_data and not new_data.endswith(b"\n"):
                 new_data += b"\n"
             new_data += added.encode("utf-8", "surrogateescape")
         hosts = sorted({m["host"] for m in info["missing"]})
-        what = ("%d line(s) added for %s" % (len(state["additions"]), ",".join(hosts))
+        what = ("%d line(s) added for %s" % (len(copies), ",".join(hosts))
                 if added else "rewritten")
         plans.append((path, data, new_data, what + ", mode 0600"))
     done = []
