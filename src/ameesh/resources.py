@@ -26,6 +26,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -1390,6 +1391,615 @@ def processes(root: int | None = None, table: list[dict] | None = None) -> dict:
             "runner_zombies": sum(1 for p in own if p.get("zombie"))}
 
 
+# --------------------------------------------------------------------------
+# #11660 (#11530) : les porteurs d'une clé de fournisseur hors grand livre
+# --------------------------------------------------------------------------
+
+#: #11660 : les variables dont la présence désigne un consommateur possible
+#: de la clé d'un fournisseur payé au token ; `DEEPSEEK_API_KEY_A`… (comptes
+#: nommés, accounts.py) compris. Seul le NOM est relevé, jamais la valeur.
+KEY_ENVS = {"deepseek": "DEEPSEEK_API_KEY"}
+
+#: #11660 : une lecture de /proc et des unités toutes les 10 min suffit à
+#: l'alerte quotidienne ; les relevés entre deux lectures n'en portent pas.
+KEY_SCAN_INTERVAL_S = 600.0
+
+#: #11660 : au plus tant de porteurs par relevé (le reste est compté)
+KEY_CONSUMERS_MAX = 40
+
+#: #11660 : les seuls noms d'exécutable publiés (revue B de cx2 sur
+#: a5023ec1) ; tout autre — script, module, binaire maison — devient
+#: `other` : un nom choisi par l'appelant peut porter un secret.
+KEY_COMMANDS = frozenset({
+    "python", "python3", "node", "nodejs", "deno", "bun", "ruby", "perl",
+    "bash", "sh", "dash", "zsh", "uv", "uvx", "npx", "npm", "pnpm", "claude",
+    "codex", "deepseek", "dsh", "ameesh", "agent-runner", "agent-mail",
+    "agent-mesh", "curl", "wget", "git", "gh", "psql", "systemd", "sleep"})
+
+#: `python3.12`, `node22` : un interpréteur versionné de la liste
+_VERSIONED = re.compile(r"^(python[23]?|ruby|perl|node)[0-9][0-9.]*$")
+
+
+def _key_var(name: str, prefix: str) -> bool:
+    return name == prefix or name.startswith(prefix + "_")
+
+
+def _env_vars(data: bytes, prefix: str) -> tuple[list[str], list[bytes]]:
+    """Les noms des variables `prefix[_*]` non vides de `data` (environ), et
+    leurs valeurs — rendues pour les masquer de l'argv, jamais publiées."""
+    names, values = [], []
+    for item in data.split(b"\0"):
+        name, sep, value = item.partition(b"=")
+        if sep and value and _key_var(name.decode("ascii", "replace"), prefix):
+            names.append(name.decode("ascii", "replace"))
+            values.append(value)
+    return sorted(set(names)), values
+
+
+def allowed_command(name: str | None, secrets=()) -> str | None:
+    """#11660 : `name` (basename) s'il est dans `KEY_COMMANDS` et ne
+    contient aucune valeur connue de la clé, `other` sinon, None vide."""
+    if not name:
+        return None
+    name = os.path.basename(name.strip().rstrip("/"))
+    if not name:
+        return None
+    if any(secret and secret in name for secret in secrets):
+        return "other"
+    return name if name in KEY_COMMANDS or _VERSIONED.match(name) else "other"
+
+
+def mask_command(argv: list[str], secrets=(), exe: str | None = None) -> str:
+    """#11660 : ce qui tourne, réduit au basename de l'exécutable réel
+    (`exe`, lien /proc/<pid>/exe ; à défaut argv[0]) s'il est dans la liste
+    autorisée, `other` sinon ; `?` illisible. Jamais un argument, un script,
+    un module ni une option (revues B de cx2 sur 31ad932f et a5023ec1)."""
+    name = exe or (argv[0] if argv else None)
+    return allowed_command(name, secrets) or "?"
+
+
+def _proc_cgroup(proc_root: str, pid: str) -> list[str] | None:
+    """Les composantes du cgroup v2 du processus, None illisible."""
+    try:
+        with open(os.path.join(proc_root, pid, "cgroup"), encoding="utf-8",
+                  errors="replace") as fh:
+            for line in fh:
+                if line.startswith("0::"):
+                    return [c for c in line.strip()[3:].split("/") if c]
+    except OSError:
+        return None
+    return None
+
+
+def _cgroup_unit(parts: list[str] | None) -> str | None:
+    """L'unité du processus : la composante `….service` ou `….scope` la plus
+    profonde — sous délégation (L498), l'exécuteur vit dans `<unité>/runner`
+    et ses tours dans `<unité>/turn-<id>` (revue B de mty-amh-impl-06)."""
+    for part in reversed(parts or ()):
+        if part.endswith((".service", ".scope")):
+            return part
+    return parts[-1] if parts else None
+
+
+def _proc_unit(proc_root: str, pid: str) -> str | None:
+    """L'unité systemd du processus (`_cgroup_unit`), None illisible."""
+    return _cgroup_unit(_proc_cgroup(proc_root, pid))
+
+
+def _proc_start(proc_root: str, pid: str, boot: float | None) -> tuple[int | None, float | None]:
+    """(ppid, instant de démarrage epoch) de `/proc/<pid>/stat`."""
+    try:
+        with open(os.path.join(proc_root, pid, "stat"), encoding="utf-8",
+                  errors="replace") as fh:
+            fields = fh.read().rsplit(")", 1)[1].split()
+        ppid, ticks = int(fields[1]), int(fields[19])
+    except (OSError, IndexError, ValueError):
+        return None, None
+    if boot is None:
+        return ppid, None
+    try:
+        hz = os.sysconf("SC_CLK_TCK")
+    except (AttributeError, ValueError, OSError):
+        hz = 100
+    return ppid, round(boot + ticks / float(hz or 100), 3)
+
+
+def _runner_unit(unit: str | None) -> bool:
+    return bool(unit) and unit.endswith(RUNNER_UNIT_SUFFIX) and any(
+        unit.startswith(prefix) for prefix in RUNNER_UNIT_PREFIXES)
+
+
+def key_processes(prefix: str, *, proc_root: str = platform.PROC,
+                  boot: float | None = None,
+                  secrets: set | None = None) -> tuple[list[dict], int]:
+    """#11660 : les processus lisibles dont l'environnement porte `prefix`
+    (non vide) : pid, ppid, comm, commande masquée, unité, démarrage,
+    `runner` (dans l'unité d'un exécuteur : ses tours entrent au grand livre,
+    pas forcément leurs outils) et les noms des variables. Rend aussi le
+    nombre de processus dont l'environnement est illisible (un autre
+    utilisateur) : ils ne sont pas inventoriés, pas ignorés en silence."""
+    if boot is None:
+        boot = boot_time(os.path.join(proc_root, "stat"))
+    try:
+        pids = [name for name in os.listdir(proc_root) if name.isdigit()]
+    except OSError:
+        return [], 0
+    out, unreadable = [], 0
+    for pid in sorted(pids, key=int):
+        try:
+            with open(os.path.join(proc_root, pid, "environ"), "rb") as fh:
+                names, values = _env_vars(fh.read(), prefix)
+        except FileNotFoundError:
+            continue  # sorti entre la liste et la lecture
+        except OSError:
+            unreadable += 1
+            continue
+        if not names:
+            continue
+        try:
+            with open(os.path.join(proc_root, pid, "cmdline"), "rb") as fh:
+                argv = [a.decode("utf-8", "replace")
+                        for a in fh.read().split(b"\0") if a]
+        except OSError:
+            argv = []
+        try:
+            with open(os.path.join(proc_root, pid, "comm"), encoding="utf-8",
+                      errors="replace") as fh:
+                comm = fh.read().strip()
+        except OSError:
+            comm = None
+        try:
+            exe = os.readlink(os.path.join(proc_root, pid, "exe"))
+        except OSError:
+            exe = None
+        ppid, started = _proc_start(proc_root, pid, boot)
+        parts = _proc_cgroup(proc_root, pid)
+        unit = _cgroup_unit(parts)
+        known = [v.decode("utf-8", "replace") for v in values]
+        if secrets is not None:
+            secrets.update(known)
+        out.append({"pid": int(pid), "ppid": ppid, "comm": allowed_command(comm, known),
+                    "command": mask_command(argv, known, exe), "unit": unit,
+                    "started_ts": started,
+                    "runner": any(_runner_unit(part) for part in parts or ()),
+                    "vars": names})
+    return out, unreadable
+
+
+def user_unit_dirs() -> list[str]:
+    """Les dossiers d'unités du gestionnaire systemd de l'utilisateur."""
+    home = os.path.expanduser("~")
+    config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    data = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+    return [os.path.join(config, "systemd", "user"), os.path.join(data, "systemd", "user")]
+
+
+def _unit_lines(path: str) -> list[tuple[str, str]]:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return []
+    out = []
+    for line in text.replace("\\\n", " ").splitlines():
+        key, sep, value = line.strip().partition("=")
+        if sep and not key.startswith(("#", ";")):
+            out.append((key.strip(), value.strip()))
+    return out
+
+
+def _unit_specifiers(unit: str) -> dict[str, str]:
+    """#11660 : les spécificateurs systemd d'une unité du gestionnaire
+    utilisateur (systemd.unit(5)) qu'un `EnvironmentFile=` emploie : les
+    unités déployées lisent `%h/.config/ameesh/env` (revue B de
+    mty-amh-impl-06). `%i`/`%I` vides pour un gabarit `x@.service`."""
+    home = os.path.expanduser("~")
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or ""
+    state = os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state")
+    name, _, _suffix = unit.rpartition(".")
+    prefix, at, instance = name.partition("@")
+    spec = {"h": home, "n": unit, "N": name, "p": prefix, "P": prefix,
+            "i": instance if at else "", "I": instance if at else "",
+            "j": prefix.rsplit("-", 1)[-1], "J": prefix.rsplit("-", 1)[-1],
+            "E": os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config"),
+            "C": os.environ.get("XDG_CACHE_HOME") or os.path.join(home, ".cache"),
+            "S": state, "L": os.path.join(state, "log"), "t": runtime,
+            "T": os.environ.get("TMPDIR") or "/tmp", "V": "/var/tmp", "%": "%"}
+    try:
+        import pwd
+        entry = pwd.getpwuid(os.getuid())
+        spec.update({"u": entry.pw_name, "U": str(entry.pw_uid)})
+        if not runtime:
+            spec["t"] = "/run/user/%d" % entry.pw_uid
+    except (ImportError, KeyError, OSError):
+        pass
+    return spec
+
+
+def _expand_specifiers(value: str, spec: dict[str, str]) -> str | None:
+    """`value` aux spécificateurs développés ; None si l'un est inconnu
+    (le chemin ne se devine pas : l'entrée est alors signalée, pas lue)."""
+    out, i = [], 0
+    while i < len(value):
+        char = value[i]
+        if char == "%" and i + 1 < len(value):
+            got = spec.get(value[i + 1])
+            if got is None or (got == "" and value[i + 1] != "%"):
+                return None
+            out.append(got)
+            i += 2
+            continue
+        out.append(char)
+        i += 1
+    return "".join(out)
+
+
+def _file_carries(path: str, prefix: str, secrets: set | None = None) -> bool | None:
+    """Le fichier d'environnement affecte-t-il `prefix[_*]` (non vide) ?
+    None illisible ; la valeur n'est jamais rendue, seulement ajoutée à
+    `secrets` pour masquer les métadonnées publiées (`_scrub`)."""
+    found = False
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if line.startswith("export "):
+                    line = line[7:].lstrip()
+                name, sep, value = line.partition("=")
+                value = value.strip().strip("'\"")
+                if sep and value and _key_var(name.strip(), prefix):
+                    found = True
+                    if secrets is not None:
+                        secrets.add(value)
+    except OSError:
+        return None
+    return found
+
+
+def key_units(prefix: str, dirs: list[str] | None = None,
+              secrets: set | None = None) -> list[dict]:
+    """#11660 : les unités systemd utilisateur dont la configuration porte
+    `prefix` : `Environment=` qui l'affecte, ou `EnvironmentFile=` qui le
+    contient (fragments `*.d/*.conf` compris). Chaque entrée : unit, path
+    (fichier qui le porte), via (`Environment`, `EnvironmentFile:<chemin>`),
+    timers (minuteries qui la déclenchent), runner. Jamais la valeur."""
+    dirs = user_unit_dirs() if dirs is None else dirs
+    files: dict[str, list[str]] = {}
+    for base in dirs:
+        try:
+            entries = sorted(os.listdir(base))
+        except OSError:
+            continue
+        for entry in entries:
+            path = os.path.join(base, entry)
+            if entry.endswith((".service", ".timer")) and os.path.isfile(path):
+                files.setdefault(entry, []).append(path)
+            elif entry.endswith((".service.d", ".timer.d")) and os.path.isdir(path):
+                try:
+                    confs = sorted(os.listdir(path))
+                except OSError:
+                    continue
+                files.setdefault(entry[:-2], []).extend(
+                    os.path.join(path, c) for c in confs if c.endswith(".conf"))
+    timers: dict[str, list[str]] = {}
+    for unit, paths in files.items():
+        if unit.endswith(".timer"):
+            target = unit[:-len(".timer")] + ".service"
+            for path in paths:
+                for key, value in _unit_lines(path):
+                    if key == "Unit" and value:
+                        target = value
+            timers.setdefault(target, []).append(unit)
+    out, seen = [], set()
+    for unit in sorted(files):
+        if not unit.endswith(".service"):
+            continue
+        spec = _unit_specifiers(unit)
+        for path in files[unit]:
+            for key, value in _unit_lines(path):
+                via = file = None
+                if key == "Environment":
+                    for word in _split(value):
+                        name, sep, val = word.partition("=")
+                        if sep and val and _key_var(name, prefix):
+                            if secrets is not None:
+                                secrets.add(val)
+                            via = "Environment"
+                elif key == "EnvironmentFile" and value:
+                    target = _expand_specifiers(value.lstrip("-"), spec)
+                    if target and _file_carries(os.path.expanduser(target), prefix, secrets):
+                        via = "EnvironmentFile"
+                        # résolu ICI, avant _scrub : un lien vers une cible
+                        # nommée avec la clé est masqué (revue B sur 5d665dec)
+                        file = os.path.realpath(os.path.expanduser(target))
+                if via and (unit, via, file) not in seen:
+                    seen.add((unit, via, file))
+                    out.append({"unit": unit, "file": file, "via": via,
+                                "in": "drop-in" if path.endswith(".conf") else "unit",
+                                "timers": sorted(timers.get(unit, ())),
+                                "runner": _runner_unit(unit.replace("@.", "@x."))})
+    return out
+
+
+def _split(value: str) -> list[str]:
+    try:
+        return shlex.split(value)
+    except ValueError:
+        return value.split()
+
+
+def key_consumers(*, now: float | None = None, proc_root: str = platform.PROC,
+                  unit_dirs: list[str] | None = None, boot: float | None = None,
+                  envs: dict | None = None, aliases: KeyAliases | None = None,
+                  runner_agents: set | None = None) -> dict:
+    """#11660 (#11530) : le relevé, par fournisseur, des porteurs de sa clé
+    sur cet hôte, sous l'utilisateur de l'exécuteur : processus (`key_processes`)
+    et unités systemd utilisateur (`key_units`). Ni la valeur, ni un hachage,
+    ni un argv ou une configuration bruts : des noms, des pid, des unités, une
+    commande masquée. `{"scanned_ts", "providers": {provider: {"var",
+    "processes", "units", "truncated"}}, "unreadable"}`."""
+    out: dict = {"scanned_ts": time.time() if now is None else float(now),
+                 "providers": {}, "unreadable": 0}
+    secrets: set = set()
+    for provider, prefix in sorted((KEY_ENVS if envs is None else envs).items()):
+        procs, unreadable = key_processes(prefix, proc_root=proc_root, boot=boot,
+                                          secrets=secrets)
+        units = key_units(prefix, unit_dirs, secrets)
+        out["unreadable"] = max(out["unreadable"], unreadable)
+        shown = procs[:KEY_CONSUMERS_MAX]
+        out["providers"][provider] = {
+            "var": prefix, "processes": shown, "units": units[:KEY_CONSUMERS_MAX],
+            "truncated": max(0, len(procs) - len(shown))
+                         + max(0, len(units) - KEY_CONSUMERS_MAX)}
+    if runner_agents is None:
+        runner_agents = {r["agent"] for r in runner_cgroups() if r.get("agent")}
+    # masquer AVANT de pseudonymiser : la table locale ne reçoit que des
+    # formes masquées, jamais une valeur de la clé (revues B sur 99a3afd0)
+    out = _scrub(out, secrets)
+    with (KeyAliases(key_aliases_path(), now=out["scanned_ts"])
+          if aliases is None else aliases) as table:
+        return _safe_identifiers(out, table, runner_agents)
+
+
+#: #11660 : ce qui remplace une valeur connue de la clé dans une métadonnée
+KEY_MASK = "<masqué>"
+
+
+def _scrub(obj, secrets: set):
+    """#11660 (revues B de cx2 et mty-amh-impl-06 sur 1a9ede0c) : toute
+    chaîne publiée — unité, chemin de fichier, `via`, minuterie, commande —
+    est choisie par l'appelant et peut contenir la clé (un fichier
+    `/home/u/<valeur>`, un scope nommé avec elle) : chaque valeur connue,
+    lue pendant ce relevé (environ, Environment=, EnvironmentFile=), y est
+    remplacée par `KEY_MASK`, la plus longue d'abord."""
+    ordered = sorted((v for v in secrets if v), key=len, reverse=True)
+    def walk(item):
+        if isinstance(item, str):
+            for value in ordered:
+                if value in item:
+                    item = item.replace(value, KEY_MASK)
+            return item
+        if isinstance(item, list):
+            return [walk(x) for x in item]
+        if isinstance(item, dict):
+            return {k: walk(v) for k, v in item.items()}  # clés fixes
+        return item
+    return walk(obj) if ordered else obj
+
+
+#: #11660 (revues B de cx2 et mty-amh-impl-06 sur f0adba26) : liste FERMÉE
+#: des unités d'ameesh publiées par leur nom (sous-ensemble de
+#: deploy/systemd, vérifié par test ; rien de propre à un client) ; toute
+#: autre unité reçoit un pseudonyme stable (`KeyAliases`).
+KEY_KNOWN_UNITS = frozenset({
+    "ameesh-agents.slice", "ameesh-carte",
+    "ameesh-credentials", "ameesh-fleet-summary", "ameesh-github-watch",
+    "ameesh-harness-adoption", "ameesh-host-publish", "ameesh-notify",
+    "ameesh-paquet-horaire", "ameesh-pg-journal", "ameesh-psql-nocturne",
+    "ameesh-psql-nocturne-watch", "ameesh-release", "ameesh-serve",
+    "ameesh-spend-sweep", "ameesh-staging", "ameesh-staging-components",
+    "ameesh-veille"})
+
+#: formes systemd sans texte libre (chiffres seuls), publiées telles quelles
+_NUMERIC_UNIT = re.compile(r"^(?:session-[0-9]{1,8}\.scope|user@[0-9]{1,8}\.service"
+                           r"|user-[0-9]{1,8}\.slice|app\.slice|init\.scope)$")
+
+#: `dsh-subprocess-<pid dsh>-<hex>.scope` (#3226) : publié sans l'aléa
+_DSH_SCOPE = re.compile(r"^dsh-subprocess-([0-9]{1,8})-[0-9a-f]+\.scope$")
+
+#: suffixe publié d'une variable de clé : une lettre ou deux chiffres
+#: (`DEEPSEEK_API_KEY_A`, accounts.py) ; tout autre reçoit un pseudonyme
+_VAR_SUFFIX = re.compile(r"^_(?:[A-Z]|[0-9]{1,2})$")
+
+_UNIT_SUFFIXES = {"service", "timer", "scope", "slice", "socket", "path"}
+
+#: au plus tant de pseudonymes gardés (les plus anciens vus sortent)
+KEY_ALIASES_MAX = 500
+
+
+def key_aliases_path() -> str:
+    """#11660 : la table locale des pseudonymes (0600, jamais publiée) :
+    la résolution d'un pseudonyme se fait sur l'hôte (`KeyAliases.resolve`)."""
+    home = os.path.expanduser("~")
+    state = os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state")
+    return os.path.join(state, "ameesh", "key-consumers-aliases.json")
+
+
+class KeyAliases:
+    """#11660 : un pseudonyme STABLE par chaîne non fiable (`unit-<n>`,
+    `file-<n>`, `var-<n>`), gardé d'un relevé à l'autre dans un fichier
+    local 0600 (`key_aliases_path`) qui seul donne la correspondance avec
+    le nom réel : le relevé persisté et budget_drift ne portent que le
+    pseudonyme, l'hôte le résout (`resolve`). Ni hachage ni valeur.
+    `path=None` : table en mémoire (tests, fichier illisible)."""
+
+    def __init__(self, path: str | None = None, now: float | None = None):
+        self.path, self.now = path, time.time() if now is None else float(now)
+        self.data: dict = {"next": {}, "aliases": {}}
+        self.dirty = False
+        self._lock = None
+        self._load()
+
+    def _load(self) -> None:
+        if not self.path:
+            return
+        try:
+            with open(self.path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data.get("aliases"), dict) and isinstance(data.get("next"), dict):
+                self.data = data
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    def __enter__(self):
+        """Verrou exclusif (flock) autour de relecture, attribution et
+        écriture : les exécuteurs d'un même hôte partagent la table (revues
+        B de cx2 et mty-amh-impl-06 sur 99a3afd0). Sans verrou possible, la
+        table reste en mémoire pour ce relevé et n'est pas écrite."""
+        if not self.path:
+            return self
+        try:
+            import fcntl
+            os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+            fd = os.open(self.path + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self._lock = fd
+        except (ImportError, OSError):
+            self.path = None
+            return self
+        self.data = {"next": {}, "aliases": {}}
+        self._load()
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            self.save()
+        finally:
+            if self._lock is not None:
+                os.close(self._lock)  # libère le flock
+                self._lock = None
+        return False
+
+    def __call__(self, kind: str, raw: str) -> str:
+        key = "%s\0%s" % (kind, raw)
+        entry = self.data["aliases"].get(key)
+        if entry is None:
+            n = int(self.data["next"].get(kind, 0)) + 1
+            self.data["next"][kind] = n
+            entry = self.data["aliases"][key] = {"alias": "%s-%d" % (kind, n),
+                                                 "first_seen": self.now}
+        entry["last_seen"] = self.now
+        self.dirty = True
+        return entry["alias"]
+
+    def resolve(self, alias: str) -> str | None:
+        """Le nom réel d'un pseudonyme, sur l'hôte seulement."""
+        for key, entry in self.data["aliases"].items():
+            if entry.get("alias") == alias:
+                return key.split("\0", 1)[1]
+        return None
+
+    def save(self) -> None:
+        if not (self.path and self.dirty):
+            return
+        aliases = self.data["aliases"]
+        if len(aliases) > KEY_ALIASES_MAX:
+            keep = sorted(aliases, key=lambda k: aliases[k].get("last_seen") or 0)
+            for key in keep[:len(aliases) - KEY_ALIASES_MAX]:
+                del aliases[key]
+        folder = os.path.dirname(self.path)
+        try:
+            os.makedirs(folder, mode=0o700, exist_ok=True)
+            temporary = "%s.%d.tmp" % (self.path, os.getpid())
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(self.data, fh, ensure_ascii=False)
+            os.replace(temporary, self.path)
+        except OSError:
+            pass  # un relevé ne tombe jamais ; les pseudonymes repartiront
+        self.dirty = False
+
+
+def _ameesh_env_file() -> str:
+    home = os.path.expanduser("~")
+    config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    return os.path.join(config, "ameesh", "env")
+
+
+def _safe_identifiers(out: dict, aliases: KeyAliases,
+                      runner_agents: set | None) -> dict:
+    """#11660 : les métadonnées choisies par l'appelant (nom d'unité, de
+    minuterie, de scope, fichier d'environnement, suffixe de variable)
+    remplacées par des identifiants sûrs : un nom de la liste fermée
+    (`KEY_KNOWN_UNITS`, l'unité d'un exécuteur dont l'agent tourne sur cet
+    hôte, les formes numériques), sinon un pseudonyme stable `unit-<n>.<type>`
+    (service et minuterie liés) ; le fichier `ameesh-env` ou `file-<n>`. Aucun
+    chemin publié. Le drapeau runner est déjà calculé."""
+    ameesh_env = os.path.realpath(_ameesh_env_file())
+    agents = runner_agents or set()
+
+    def unit_name(name):
+        if not name:
+            return name
+        if _NUMERIC_UNIT.match(name):
+            return name
+        dsh = _DSH_SCOPE.match(name)
+        if dsh:
+            return "dsh-subprocess-%s.scope" % dsh.group(1)
+        stem, _, suffix = name.rpartition(".")
+        if not stem or suffix not in _UNIT_SUFFIXES:
+            return aliases("unit", name)
+        if stem in KEY_KNOWN_UNITS or name in KEY_KNOWN_UNITS:
+            return name
+        base, at, instance = stem.partition("@")
+        if at and base + "@" in RUNNER_UNIT_PREFIXES and (
+                not instance or instance in agents):
+            return name
+        return "%s.%s" % (aliases("unit", stem), suffix)
+
+    def var_name(name, prefix):
+        rest = name[len(prefix):]
+        if not rest or _VAR_SUFFIX.match(rest):
+            return name
+        return "%s_<%s>" % (prefix, aliases("var", name))
+
+    for provider in out["providers"].values():
+        prefix = provider["var"]
+        for holder in provider["processes"]:
+            holder["unit"] = unit_name(holder.get("unit"))
+            holder["vars"] = sorted({var_name(v, prefix) for v in holder.get("vars") or ()})
+        for entry in provider["units"]:
+            file = entry.pop("file", None)
+            entry["unit"] = unit_name(entry["unit"])
+            entry["timers"] = [unit_name(t) for t in entry.get("timers") or ()]
+            if file:  # déjà résolu et masqué (key_units, _scrub)
+                entry["via"] = "EnvironmentFile:" + (
+                    "ameesh-env" if file == ameesh_env else aliases("file", file))
+    return out
+
+
+class KeyScanner:
+    """#11660 : `key_consumers` au plus toutes les `KEY_SCAN_INTERVAL_S` ;
+    None entre deux lectures (le relevé n'en porte pas) et sur erreur."""
+
+    def __init__(self, interval: float = KEY_SCAN_INTERVAL_S):
+        self.interval = interval
+        self.last: float | None = None
+
+    def read(self, now: float | None = None, **kwargs) -> dict | None:
+        now = time.time() if now is None else float(now)
+        if self.last is not None and now - self.last < self.interval:
+            return None
+        self.last = now
+        try:
+            return key_consumers(now=now, **kwargs)
+        except Exception:  # noqa: BLE001 - un relevé ne tombe jamais
+            return None
+
+
+_KEY_SCANNER = KeyScanner()
+
+
 def lendable(reading: dict, basis: dict | None = None) -> dict:
     """Capacity the host could lend (study L159 §1.4), before the offer.
 
@@ -1811,6 +2421,9 @@ def collect(cfg, db: Db, *, now: float | None = None, policy=None,
     if not math.isfinite(interval):
         interval = 60.0
     reading["presence_ttl_s"] = max(180.0, 3.0 * interval)
+    if not pod:
+        # #11660 : les porteurs de la clé d'un fournisseur, pour budget_drift
+        reading["key_consumers"] = _KEY_SCANNER.read(now)
     storage.of(db).hosts.record(reading)
     return reading
 
