@@ -3126,13 +3126,14 @@ class AgentWorker(threading.Thread):
                           % (self.name, " ".join(str(exc).split())[:160]))
                 continue
             # le modèle a pu reprendre (fin du travail de fond) pendant la lecture
-            if not attend or self._answer_done is None or done.is_set():
+            fini = self._answer_done
+            if not attend or fini is None or done.is_set():
                 continue
             with self.lock:
                 if self.proc is None:
                     continue  # résident, ou harnais déjà moissonné
             raison = ("answer finished %ds ago, background work still running, "
-                      "%s waiting" % (time.monotonic() - self._answer_done, attend))
+                      "%s waiting" % (time.monotonic() - fini, attend))
             self._answered_closed = raison
             self.stop_group_now(raison, group=False)
             return

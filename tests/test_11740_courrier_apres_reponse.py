@@ -12,7 +12,8 @@ import os
 import time
 from unittest import mock
 
-from ameesh import alert_briefs, exploitation, mail, registry, runner as runner_mod
+from ameesh import (alert_briefs, exploitation, mail, registry,
+                    runner as runner_mod, storage)
 
 from .test_l105_plafonds_du_tour import _Base
 
@@ -112,6 +113,23 @@ class AlerteTourSansCourrierTest(_Base):
         # le courrier lu, l'alerte tombe
         self.db.execute("UPDATE agent_mailbox SET delivered_at = now()")
         self.assertEqual(self._alertes(), [])
+
+    def test_le_brief_atteint_le_pilote_du_projet(self):
+        # de l'alerte produite au destinataire : posée à la main, la liste
+        # des pilotes cacherait une alerte qui ne la porte pas
+        self._en_tour("porteur", 31)
+        for name in ("pilote", "etranger"):
+            self._worker(name)  # un bail vivant : un pilote joignable
+        self.db.execute("UPDATE agent_registry SET team = CASE name"
+                        " WHEN 'etranger' THEN 'autre' ELSE 'ameesh' END")
+        listing = storage.of(self.db).operations.listing()
+        alerte, = [a for a in exploitation.alerts(
+            self.cfg, self.db, orchestrators_declared=("pilote", "etranger"))
+            if a["type"] == "turn_with_mail"]
+        out = alert_briefs.briefs(alerte, listing, auditor_names=["aud"])
+        self.assertIn("pilote", out)
+        self.assertIn("porteur", out["pilote"])
+        self.assertNotIn("etranger", out)
 
     def test_tour_actif_non_signale(self):
         self._en_tour("actif")
