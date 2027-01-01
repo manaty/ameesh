@@ -268,6 +268,23 @@ class TransportTest(_Device):
              {"result": "applied", "code": "applied"})])
         self.assertEqual(decisions.get(self.db, view["id"])["state"], "answered")
 
+    def test_answer_key_command_reached_through_the_module_registry(self):
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = dd.main(self.cfg, ["answer-key", "show", "--key-file", self.key_path,
+                                      "--human", "alice", "--json"])
+        self.assertEqual(code, 0)
+        shown = json.loads(out.getvalue())
+        self.assertEqual(shown, da.enrollment_code(ALICE, "", self.public))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = dd.main(self.cfg, ["answer-key", "init", "--key-file", self.key_path,
+                                      "--human", "alice"])
+        self.assertEqual(code, 1)
+        self.assertIn("never overwritten", err.getvalue())
+
     def test_key_is_never_overwritten_and_stays_private(self):
         with self.assertRaises(FileExistsError):
             da.init_key(self.key_path)

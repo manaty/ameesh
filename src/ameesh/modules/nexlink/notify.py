@@ -424,3 +424,10 @@ def fetch_answers(sender, channel, cfg, db, now, timeout=None):
         signed_call(sender, channel, "POST", "/mesh/alerts/answers/%s/result" % ident,
                     answers.result_body(outcome), timeout)
     return outcomes
+
+
+def answer_key_command(argv):
+    """#11667: `ameesh decide device answer-key`, reached by the core through
+    the module registry (the core never names this module)."""
+    from . import decision_answers
+    return decision_answers.cmd_answer_key(argv)

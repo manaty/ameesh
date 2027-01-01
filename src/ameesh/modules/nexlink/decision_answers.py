@@ -43,6 +43,7 @@ réécrit ; en production : go owner, nouveau secret §10). Son identifiant
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -261,3 +262,47 @@ def result_body(outcome: dict) -> dict:
     code = outcome.get("code") or ""
     return {"result": outcome["result"], "code": code if _CODE_RE.fullmatch(code)
             else "refused"}
+
+
+# --------------------------------------------------------------------------
+# commande : ameesh decide device answer-key init|show
+# --------------------------------------------------------------------------
+
+def cmd_answer_key(argv: list[str]) -> int:
+    """#11667 : la clé X25519 de réponse d'ameesh (les réponses signées sur le
+    téléphone lui sont chiffrées) et le code d'enrôlement que l'application
+    lit. `init` tire la clé (0600, jamais réécrite : nouveau secret, go owner
+    en production) ; `show` réaffiche le code."""
+    parser = argparse.ArgumentParser(prog="ameesh decide device answer-key")
+    parser.add_argument("action", choices=("init", "show"))
+    parser.add_argument("--key-file", required=True,
+                        help="the answer key file (the nexlink channel's answer_key_file)")
+    parser.add_argument("--human", required=True, help="the owner (human:NAME)")
+    parser.add_argument("--canon", default="", help="canon of the device key ('' = default)")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    human = args.human if args.human.startswith("human:") else "human:" + args.human
+    path = os.path.expanduser(args.key_file)
+    try:
+        if args.action == "init":
+            public = init_key(path)
+        else:
+            public = public_of(load_key(path))
+    except FileExistsError:
+        raise AnswerError("key", "%s already exists: an answer key is never "
+                          "overwritten (answer-key show)" % path) from None
+    except (OSError, ValueError) as exc:
+        raise AnswerError("key", "answer key: %s" % exc) from exc
+    code = enrollment_code(human, args.canon, public)
+    text = json.dumps(code, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    if args.json:
+        print(json.dumps(code, ensure_ascii=False, indent=2))
+        return 0
+    if args.action == "init":
+        print("answer key created in %s (0600): set answer_key_file and answers: true on "
+              "the nexlink channel" % path)
+    print("enrollment code (read by the Nexlink app):\n%s" % text)
+    picture = qr(text)
+    if picture:
+        print(picture)
+    return 0

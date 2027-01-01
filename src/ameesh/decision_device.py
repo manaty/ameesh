@@ -556,44 +556,21 @@ def cmd_revoke(cfg, argv: list[str]) -> int:
 
 
 def cmd_answer_key(cfg, argv: list[str]) -> int:
-    """#11667 : la clé X25519 de réponse d'ameesh (les réponses signées sur le
-    téléphone lui sont chiffrées) et le code d'enrôlement que l'application
-    lit. `init` tire la clé (0600, jamais réécrite : nouveau secret, go owner
-    en production) ; `show` réaffiche le code."""
-    from .modules.nexlink import decision_answers as answers
-    parser = argparse.ArgumentParser(prog="ameesh decide device answer-key")
-    parser.add_argument("action", choices=("init", "show"))
-    parser.add_argument("--key-file", required=True,
-                        help="the answer key file (the nexlink channel's answer_key_file)")
-    parser.add_argument("--human", required=True, help="the owner (human:NAME)")
-    parser.add_argument("--canon", default="", help="canon of the device key ('' = default)")
-    parser.add_argument("--json", action="store_true")
-    args = parser.parse_args(argv)
-    human = args.human if args.human.startswith("human:") else "human:" + args.human
-    path = os.path.expanduser(args.key_file)
-    try:
-        if args.action == "init":
-            public = answers.init_key(path)
-        else:
-            public = answers.public_of(answers.load_key(path))
-    except FileExistsError:
-        raise DeviceError("%s already exists: an answer key is never overwritten "
-                          "(answer-key show)" % path) from None
-    except (OSError, ValueError) as exc:
-        raise DeviceError("answer key: %s" % exc) from exc
-    code = answers.enrollment_code(human, args.canon, public)
-    text = json.dumps(code, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    if args.json:
-        print(json.dumps(code, ensure_ascii=False, indent=2))
-        return 0
-    if args.action == "init":
-        print("answer key created in %s (0600): set answer_key_file and answers: true on "
-              "the nexlink channel" % path)
-    print("enrollment code (read by the Nexlink app):\n%s" % text)
-    picture = answers.qr(text)
-    if picture:
-        print(picture)
-    return 0
+    """#11667 : la clé de réponse d'ameesh et le code d'enrôlement, portés par
+    le canal de notification qui relève les réponses signées sur l'appareil
+    (`answer_key_command` de son fournisseur, lu par le registre des
+    modules : le cœur ne nomme aucun module)."""
+    from .modules import registry as modules_registry
+    for kind in modules_registry.notify_channel_kinds():
+        provider = modules_registry.notify_channel(kind)
+        command = getattr(provider, "answer_key_command", None)
+        if callable(command):
+            try:
+                return command(argv)
+            except ValueError as exc:
+                raise DeviceError(str(exc)) from exc
+    raise DeviceError("no notification channel module fetches device-signed answers "
+                      "(answer-key unavailable in this profile)")
 
 
 def main(cfg, argv: list[str]) -> int:
