@@ -26,6 +26,7 @@ sur les dépendances, sur les empreintes et sur le registre des agents.
 """
 from __future__ import annotations
 
+import re
 import time
 
 from . import work_lifecycle as lifecycle
@@ -37,8 +38,11 @@ DEADLINE_PREFIX = "take deadline:"
 #: échéance : un élément démarrable sans assigné depuis plus d'une heure alors
 #: que des agents éligibles dorment est pris automatiquement
 TAKE_DEADLINE_S = 3600.0
-#: une note de refus par élément et par heure au plus
+#: une note de refus par élément et par heure au plus (motif démarrable)
 JOURNAL_WINDOW_S = 3600.0
+#: #11657 : un motif de blocage inchangé n'est rappelé qu'une fois par 24 h
+#: (un lot réservé au bureau recevait 24 notes par jour au même motif)
+BLOCKED_JOURNAL_WINDOW_S = 24 * 3600.0
 #: raisons qui disent l'élément lui-même démarrable : seul le preneur manquait
 STARTABLE_REASONS = ("asleep", "busy", "cap", "budget", "host", "ready", "unknown")
 #: raisons qui nomment un blocage du lot, pas un manque de preneur
@@ -500,7 +504,9 @@ def explain(cfg, db, *, now: float | None = None, listing: list | None = None,
 def journal(cfg, db, *, now: float | None = None, listing: list | None = None,
             dry_run: bool = False, min_age: float = TAKE_DEADLINE_S) -> list[dict]:
     """Écrit le journal des refus des éléments sans assigné depuis `min_age`,
-    une note par heure et par élément ; alerte le pilote une fois par motif.
+    une note par heure et par élément pour un motif démarrable, par 24 h pour
+    un motif de blocage inchangé (#11657), tout de suite si le motif change ;
+    alerte le pilote une fois par motif.
 
     Une note est écrite pour TOUS les motifs (prérequis, empreinte, hold,
     décision, équipe, capacité, classe, famille, endormi, occupé, plafond,
@@ -523,12 +529,15 @@ def journal(cfg, db, *, now: float | None = None, listing: list | None = None,
         orchestras = []
     for row in rows:
         ident = row["id"]
+        # #11657 : la fenêtre dépend du motif (une heure s'il est démarrable,
+        # 24 h s'il nomme un blocage) ; un motif changé est noté tout de suite.
+        window = (BLOCKED_JOURNAL_WINDOW_S if row["reason"] in BLOCKED_REASONS
+                  else JOURNAL_WINDOW_S)
         try:
-            recent = work.events_noted(db, ident, REFUSAL_PREFIX,
-                                       now - JOURNAL_WINDOW_S)
+            recent = work.events_noted(db, ident, REFUSAL_PREFIX, now - window)
         except Exception:  # noqa: BLE001 - une lecture en échec n'écrit pas
             continue
-        if recent:
+        if recent and _noted_reason(recent[-1]) == row["reason"]:
             continue
         label = _LABELS.get(row["reason"], row["reason"])
         text = ("%s %s (depuis %s) — %s : %s"
@@ -558,6 +567,16 @@ def journal(cfg, db, *, now: float | None = None, listing: list | None = None,
             continue
         _alert_pilot(db, orchestras, row, label, text)
     return rows
+
+
+#: le motif écrit par `journal` juste après la durée : `(depuis 3 h) — hold :`
+_NOTED_REASON = re.compile(r"\(depuis [^)]*\) — (\w+) :")
+
+
+def _noted_reason(event: dict) -> str | None:
+    """Le motif d'une note de refus (`… — <motif> : …`), None s'il est illisible."""
+    found = _NOTED_REASON.search(str(event.get("note") or ""))
+    return found.group(1) if found else None
 
 
 def _alert_pilot(db, orchestras, row: dict, label: str, text: str) -> None:
