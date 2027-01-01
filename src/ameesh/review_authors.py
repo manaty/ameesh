@@ -90,8 +90,11 @@ auteurs, avec les mêmes exceptions du canon §2 :
   **différent du committer**, les deux familles comptent comme auteurs du
   contenu (le doute conserve, comme #2924) ; une réémission à patch-id
   verbatim identique d'un commit qui porte un reçu exact garde ce reçu, et la
-  copie n'est pas attribuée à son committer. Un tiers non relecteur sans reçu
-  et sans auteur Git d'agent reste inconnu : aucun camp ne le suppose, sauf
+  copie n'est pas attribuée à son committer. #11747 : sans reçu, une copie
+  dont un original du même auteur Git, au même instant d'auteur et au patch
+  identique, a cet auteur pour committer reste à l'auteur seul, y compris à la
+  lecture d'un gel antérieur ; un patch changé garde les deux familles. Un
+  tiers non relecteur sans reçu et sans auteur Git d'agent reste inconnu : aucun camp ne le suppose, sauf
   si le journal des tours prouve sa famille à l'instant du commit (#5880 : il
   est alors auteur, sa famille exclue). #2721 :
   à la désignation, ce repli porte sa trace (`proof: turn-journal`,
@@ -1126,6 +1129,53 @@ def _same_patch_receipts(db, item: Mapping, repo: str, sha: str, *,
     return found
 
 
+def _same_patch_original(db, item: Mapping, repo: str, sha: str,
+                         git_author: str, *,
+                         cache: Optional[dict] = None) -> float:
+    """#11747 : l'instant de commit de l'original écrit par l'auteur Git, ou 0.
+
+    Une copie reposée sans changement (cherry-pick, rebase) par un autre agent
+    garde l'auteur Git et sa date ; seul le committer change. Quand un commit
+    du même auteur Git, au même instant d'auteur et au patch-id verbatim
+    identique, a pour committer **cet auteur lui-même**, le contenu est déjà
+    attribué à l'auteur (reçu ou journal des tours) : le committer qui l'a
+    seulement reposé n'en est pas auteur (cas #11725 nexlink, gel #61436). Un
+    patch changé d'une ligne — conflit résolu, amend — ne trouve pas
+    d'original : la règle #3805 (les deux familles) s'applique. Une lecture
+    impossible rend 0 (le doute conserve les deux familles)."""
+    if db is None or not repo or not sha or not git_author:
+        return 0.0
+    text = _read_out(repo, "show", "-s", "--format=%ae%x1f%at%x1f%P", sha)
+    fields = str(text or "").strip().split("\x1f")
+    if len(fields) != 3 or len(fields[2].split()) != 1:
+        return 0.0
+    email = fields[0].strip().lower()
+    try:
+        stamp = float(fields[1].strip())
+    except ValueError:
+        return 0.0
+    candidates = [candidate for candidate, candidate_stamp
+                  in _same_patch_candidates(db, item, repo, email, cache,
+                                            stamp=stamp, dangling=False)
+                  if candidate != sha and candidate_stamp == stamp]
+    wanted = None
+    for candidate in candidates:
+        committer, committed = commit_actor(repo, candidate, db)
+        if not committer or committer.casefold() != git_author.casefold():
+            continue
+        try:
+            if wanted is None:
+                wanted = _read_diff_patch_id(repo, sha + "^", sha) or ""
+            if not wanted:
+                return 0.0
+            patch = _read_diff_patch_id(repo, candidate + "^", candidate)
+        except Exception:  # noqa: BLE001 - patch illisible : pas de preuve
+            continue
+        if patch and patch == wanted:
+            return committed
+    return 0.0
+
+
 def _freeze_actor(db, milestone: Optional[Mapping],
                   proof: Optional[Mapping], families, *, provider=None,
                   strict: bool = False) -> Optional[tuple[str, str]]:
@@ -1349,10 +1399,14 @@ def _unreceived_authors(db, item: Mapping, repo: str, sha: str, *,
     agent_made = bool(committer) and (
         (author_name and committer.casefold() == str(author_name).strip().casefold())
         or _registered(db, committer))
+    # #11747 : une copie reposée par un autre agent cherche la provenance de
+    # son original aussi dans la lecture d'un gel antérieur, sinon le report
+    # #2924 rend au committer un contenu qu'il n'a pas écrit.
     receipts = (_same_patch_receipts(db, item, repo, sha, provider=provider,
                                      cache=cache,
                                      dangling=ambiguous_identity)
-                if agent_made and carry_receipts else [])
+                if agent_made and (carry_receipts or ambiguous_identity)
+                else [])
     if receipts:
         actor = str(receipts[0].get("actor") or "").strip()
         if not actor:
@@ -1370,6 +1424,13 @@ def _unreceived_authors(db, item: Mapping, repo: str, sha: str, *,
             # n'est choisie selon l'ordre de `git log`.
             row["families"] = sorted(proven)
         return [row], []
+    reposed = (_same_patch_original(db, item, repo, sha, git_author,
+                                    cache=cache)
+               if ambiguous_identity and agent_made else 0.0)
+    if reposed:
+        # #11747 : l'original du même auteur Git au patch identique porte la
+        # provenance ; le committer qui a seulement reposé n'est pas auteur.
+        committer, committer_stamp = git_author, reposed
     if (git_author and committer
             and git_author.casefold() != committer.casefold()
             and agent_made):
