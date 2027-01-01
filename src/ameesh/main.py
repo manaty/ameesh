@@ -84,14 +84,14 @@
         cite with `--accord agent#seq`; read-only, never republished;
   ameesh cost …               turn cost, per-turn usage, gauges and their
         history, pay-per-token provider balance (`cost turns|gauges|balance`);
-  ameesh db status [--json]   the mesh database: primary, standbys, replay lag,
-        Patroni state if `patroni_url` is configured; exit 1 when a `db_*`
-        cluster alert is active (EP8.5a, #6871);
   ameesh db client-dsn --hosts HUB,R1,R2 [--home DIR] [--pgpass F] [--json]
         [--apply --lot N]   this host's client DSN: hub first, every host,
         target_session_attrs, one .pgpass entry per host (counted, no password
         read); exit 1 when non-conforming; --apply: dated copy, atomic 0600
         write, restarts nothing (#11659);
+  ameesh db status [--json]   the mesh database: primary, standbys, replay lag,
+        Patroni state if `patroni_url` is configured; exit 1 when a `db_*`
+        cluster alert is active (EP8.5a, #6871);
   ameesh debit [--json] [--check] [--hours N] [--threshold 2h]
         débit mesuré sur les jalons (canon 24/10/2026) : les {works} en qa/blocked par
         âge, avis dus par relecteur, avis bloquants non traités, holds et
