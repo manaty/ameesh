@@ -5603,6 +5603,7 @@
     "reconcile_loss",
     "reopen_return",
     "release_locks",
+    "transactions_open_since",
     "transition_journal",
     "undrain",
     "wait_transition"
