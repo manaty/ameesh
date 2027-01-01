@@ -553,8 +553,8 @@ def train_proof(project, sha, reading):
     commit: the dispatched suites and their `lot/*` statuses.
 
     Green when every `lot/*` status is a success (at least one: a doc-only
-    train proves nothing here), the latest dispatched run of each workflow is
-    a success, and every other check of the head is proven by those runs or
+    train proves nothing here), the latest dispatched run of each due workflow
+    is a success, and every other check of the head is proven by those runs or
     not negative (a non-conclusive one, declared or not, is only reported).
     A push run of a proven workflow still running or red does not retain the
     head; a red workflow the train did not run does, as does a missing
@@ -565,6 +565,10 @@ def train_proof(project, sha, reading):
     part needs its `lot/*` success AND a successful dispatched run of its
     workflow. A due part absent, red or without its run, or a selection that
     cannot be proven, never proves the head.
+
+    #11752: an operational `workflow_dispatch` outside the due workflows
+    (provisioning, maintenance) never enters the proof; its infra failure is
+    non-conclusive (canon §3) and does not retain the head.
     """
     subject = rc._out(project.repo, "log", "-1", "--format=%s", sha)
     if subject.strip() != rc.TRAIN_SUBJECT:
@@ -575,17 +579,23 @@ def train_proof(project, sha, reading):
         return None
     if reading.get("missing"):
         return None
+    due = _train_due(project, sha)
+    if not due:
+        return None
+    owed = {workflow for _context, workflow in due}
+    suite = rc.suite_reading(project, sha)
     proven = {}
-    for run in rc.suite_reading(project, sha).get("runs", ()):
+    for run in suite.get("runs", ()):
+        workflow = run.get("workflow")
+        # #11752 : un workflow_dispatch hors des suites dues (opérations,
+        # provisionnement) n'entre jamais dans la preuve du train.
+        if workflow not in owed:
+            continue
         if run.get("event") != "workflow_dispatch" or run.get("conclusion") == "skipped":
             continue
-        workflow = run.get("workflow")
         if workflow not in proven or int(run["id"]) > int(proven[workflow]["id"]):
             proven[workflow] = run
     if any(run.get("conclusion") != "success" for run in proven.values()):
-        return None
-    due = _train_due(project, sha)
-    if not due:
         return None
     for context, workflow in due:
         if statuses.get(context) != "success" or workflow not in proven:
@@ -593,10 +603,22 @@ def train_proof(project, sha, reading):
     # B d'ameesh-dev3 (#251851) : seul un workflow dû, prouvé par son run
     # dispatché, excuse son push rouge ou en cours ; un dispatch vert hors
     # des parts dues (Docs gate) ne masque jamais son propre push rouge.
-    owed = {workflow for _context, workflow in due}
+    # #11752 : un dispatch opérationnel hors suites (aucun run push rouge ou
+    # en cours du même workflow sur la tête) est une panne d'infra non
+    # concluante (canon §3) : il ne retient pas la tête.
+    blocked = {run.get("workflow") for run in suite.get("runs", ())
+               if run.get("event") != "workflow_dispatch"
+               and (run.get("conclusion") or "").lower() in ("", "failure")}
+    events = reading.get("events") or {}
+    operational = {
+        workflow for workflow in {run.get("workflow") for run in suite.get("runs", ())
+                                  if run.get("event") == "workflow_dispatch"}
+        if workflow not in owed and workflow not in blocked
+        and events.get(workflow, "workflow_dispatch") == "workflow_dispatch"}
     open_checks = set(reading.get("negative", ())) | set(reading.get("pending", ())) \
         | {row.get("check") for row in reading.get("unconcluded", ())}
-    if any(name not in owed for name in open_checks if not name.startswith("lot/")):
+    if any(name not in owed and name not in operational
+           for name in open_checks if not name.startswith("lot/")):
         return None
     return {"head": sha, "train": True,
             "tree": rc._out(project.repo, "rev-parse", "--verify", "%s^{tree}" % sha),
