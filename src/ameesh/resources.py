@@ -1472,18 +1472,32 @@ def mask_command(argv: list[str], secrets=()) -> str:
     return exe
 
 
-def _proc_unit(proc_root: str, pid: str) -> str | None:
-    """La dernière composante du cgroup v2 du processus (son unité, `….scope`
-    ou `….service`), None illisible."""
+def _proc_cgroup(proc_root: str, pid: str) -> list[str] | None:
+    """Les composantes du cgroup v2 du processus, None illisible."""
     try:
         with open(os.path.join(proc_root, pid, "cgroup"), encoding="utf-8",
                   errors="replace") as fh:
             for line in fh:
                 if line.startswith("0::"):
-                    return line.strip()[3:].rstrip("/").rsplit("/", 1)[-1] or None
+                    return [c for c in line.strip()[3:].split("/") if c]
     except OSError:
         return None
     return None
+
+
+def _cgroup_unit(parts: list[str] | None) -> str | None:
+    """L'unité du processus : la composante `….service` ou `….scope` la plus
+    profonde — sous délégation (L498), l'exécuteur vit dans `<unité>/runner`
+    et ses tours dans `<unité>/turn-<id>` (revue B de mty-amh-impl-06)."""
+    for part in reversed(parts or ()):
+        if part.endswith((".service", ".scope")):
+            return part
+    return parts[-1] if parts else None
+
+
+def _proc_unit(proc_root: str, pid: str) -> str | None:
+    """L'unité systemd du processus (`_cgroup_unit`), None illisible."""
+    return _cgroup_unit(_proc_cgroup(proc_root, pid))
 
 
 def _proc_start(proc_root: str, pid: str, boot: float | None) -> tuple[int | None, float | None]:
@@ -1548,11 +1562,13 @@ def key_processes(prefix: str, *, proc_root: str = platform.PROC,
         except OSError:
             comm = None
         ppid, started = _proc_start(proc_root, pid, boot)
-        unit = _proc_unit(proc_root, pid)
+        parts = _proc_cgroup(proc_root, pid)
+        unit = _cgroup_unit(parts)
         secrets = [v.decode("utf-8", "replace") for v in values]
         out.append({"pid": int(pid), "ppid": ppid, "comm": _safe_name(comm) if comm else None,
                     "command": mask_command(argv, secrets), "unit": unit,
-                    "started_ts": started, "runner": _runner_unit(unit),
+                    "started_ts": started,
+                    "runner": any(_runner_unit(part) for part in parts or ()),
                     "vars": names})
     return out, unreadable
 
@@ -1577,6 +1593,52 @@ def _unit_lines(path: str) -> list[tuple[str, str]]:
         if sep and not key.startswith(("#", ";")):
             out.append((key.strip(), value.strip()))
     return out
+
+
+def _unit_specifiers(unit: str) -> dict[str, str]:
+    """#11660 : les spécificateurs systemd d'une unité du gestionnaire
+    utilisateur (systemd.unit(5)) qu'un `EnvironmentFile=` emploie : les
+    unités déployées lisent `%h/.config/ameesh/env` (revue B de
+    mty-amh-impl-06). `%i`/`%I` vides pour un gabarit `x@.service`."""
+    home = os.path.expanduser("~")
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or ""
+    state = os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state")
+    name, _, _suffix = unit.rpartition(".")
+    prefix, at, instance = name.partition("@")
+    spec = {"h": home, "n": unit, "N": name, "p": prefix, "P": prefix,
+            "i": instance if at else "", "I": instance if at else "",
+            "j": prefix.rsplit("-", 1)[-1], "J": prefix.rsplit("-", 1)[-1],
+            "E": os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config"),
+            "C": os.environ.get("XDG_CACHE_HOME") or os.path.join(home, ".cache"),
+            "S": state, "L": os.path.join(state, "log"), "t": runtime,
+            "T": os.environ.get("TMPDIR") or "/tmp", "V": "/var/tmp", "%": "%"}
+    try:
+        import pwd
+        entry = pwd.getpwuid(os.getuid())
+        spec.update({"u": entry.pw_name, "U": str(entry.pw_uid)})
+        if not runtime:
+            spec["t"] = "/run/user/%d" % entry.pw_uid
+    except (ImportError, KeyError, OSError):
+        pass
+    return spec
+
+
+def _expand_specifiers(value: str, spec: dict[str, str]) -> str | None:
+    """`value` aux spécificateurs développés ; None si l'un est inconnu
+    (le chemin ne se devine pas : l'entrée est alors signalée, pas lue)."""
+    out, i = [], 0
+    while i < len(value):
+        char = value[i]
+        if char == "%" and i + 1 < len(value):
+            got = spec.get(value[i + 1])
+            if got is None or (got == "" and value[i + 1] != "%"):
+                return None
+            out.append(got)
+            i += 2
+            continue
+        out.append(char)
+        i += 1
+    return "".join(out)
 
 
 def _file_carries(path: str, prefix: str) -> bool | None:
@@ -1629,10 +1691,11 @@ def key_units(prefix: str, dirs: list[str] | None = None) -> list[dict]:
                     if key == "Unit" and value:
                         target = value
             timers.setdefault(target, []).append(unit)
-    out = []
+    out, seen = [], set()
     for unit in sorted(files):
         if not unit.endswith(".service"):
             continue
+        spec = _unit_specifiers(unit)
         for path in files[unit]:
             for key, value in _unit_lines(path):
                 via = None
@@ -1642,10 +1705,11 @@ def key_units(prefix: str, dirs: list[str] | None = None) -> list[dict]:
                         if sep and val and _key_var(name, prefix):
                             via = "Environment"
                 elif key == "EnvironmentFile" and value:
-                    target = os.path.expanduser(value.lstrip("-"))
-                    if _file_carries(target, prefix):
+                    target = _expand_specifiers(value.lstrip("-"), spec)
+                    if target and _file_carries(os.path.expanduser(target), prefix):
                         via = "EnvironmentFile:" + target
-                if via:
+                if via and (unit, via) not in seen:
+                    seen.add((unit, via))
                     out.append({"unit": unit, "path": path, "via": via,
                                 "timers": sorted(timers.get(unit, ())),
                                 "runner": _runner_unit(unit.replace("@.", "@x."))})

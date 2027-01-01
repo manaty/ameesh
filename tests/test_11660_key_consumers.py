@@ -133,6 +133,45 @@ class KeyConsumersTest(Fixture):
                           ("bilan.service", "EnvironmentFile", ["bilan.timer"])])
         self.assertTrue(units[0]["path"].endswith("autre.service.d/cle.conf"))
 
+    def test_environmentfile_aux_specificateurs(self):
+        # revue B de mty-amh-impl-06 (31ad932f) : les unités déployées lisent
+        # EnvironmentFile=-%h/.config/ameesh/env ; un spécificateur inconnu
+        # ne se devine pas ; deux lignes qui portent la clé : une entrée
+        home = os.path.join(self.tmp.name, "home")
+        write(os.path.join(home, ".config", "ameesh", "env"), "DEEPSEEK_API_KEY=%s\n" % KEY)
+        write(os.path.join(self.units, "ameesh-carte.service"),
+              "[Service]\nEnvironmentFile=-%h/.config/ameesh/env\n"
+              "EnvironmentFile=-%h/.config/ameesh/env\n")
+        write(os.path.join(self.units, "ameesh-carte.service.d", "x.conf"),
+              "[Service]\nEnvironmentFile=-%E/ameesh/env\n")
+        write(os.path.join(self.units, "inconnu.service"),
+              "[Service]\nEnvironmentFile=-%Z/env\n")
+        with mock.patch.dict(os.environ, {"HOME": home}):
+            os.environ.pop("XDG_CONFIG_HOME", None)
+            units = self.scan()["providers"]["deepseek"]["units"]
+        carte = [u["via"] for u in units if u["unit"] == "ameesh-carte.service"]
+        self.assertEqual(carte, ["EnvironmentFile:%s/.config/ameesh/env" % home])
+        self.assertNotIn("inconnu.service", [u["unit"] for u in units])
+
+    def test_specificateurs_d_instance(self):
+        spec = resources._unit_specifiers("ameesh-runner-agent@impl.service")
+        self.assertEqual(resources._expand_specifiers("/e/%i/%p/%n/%%", spec),
+                         "/e/impl/ameesh-runner-agent/ameesh-runner-agent@impl.service/%")
+        self.assertIsNone(resources._expand_specifiers(
+            "/e/%i", resources._unit_specifiers("x@.service")))
+
+    def test_executeur_delegue(self):
+        # revue B de mty-amh-impl-06 : sous délégation (L498) l'exécuteur vit
+        # dans <unité>/runner et ses tours dans <unité>/turn-<id>
+        base = RUNNER_CG.strip()
+        for pid, leaf in ((500, "runner"), (501, "turn-7")):
+            proc(self.proc, pid, env=["DEEPSEEK_API_KEY=" + KEY],
+                 argv=["python3", "-m", "ameesh", "run"], cgroup=base + "/" + leaf + "\n")
+        found = {p["pid"]: p for p in self.scan()["providers"]["deepseek"]["processes"]}
+        for pid in (500, 501):
+            self.assertTrue(found[pid]["runner"])
+            self.assertEqual(found[pid]["unit"], "ameesh-runner-agent@impl.service")
+
     def test_jamais_la_valeur_ni_un_hachage(self):
         text = json.dumps(self.scan())
         for secret in (KEY, KEY[3:], "hunter2secret", "pw123"):
@@ -192,3 +231,32 @@ class DriftNamesHoldersTest(Fixture):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+from .support import PgTestCase  # noqa: E402
+
+
+class KeyConsumersStorageTest(PgTestCase):
+    """N de mty-amh-impl-06 (31ad932f) : l'écrivain N-1 (relevé sans
+    `key_consumers`) et le nouvel SQL (dernière lecture par hôte)."""
+
+    def setUp(self):
+        super().setUp()
+        self.db.execute("TRUNCATE host_resources CASCADE")
+        from ameesh import storage
+        self.hosts = storage.of(self.db).hosts
+
+    def test_ecrivain_n_moins_1_et_derniere_lecture(self):
+        self.hosts.record({"host": "ancien"})  # N-1 : pas de champ
+        scan = {"scanned_ts": NOW, "unreadable": 0,
+                "providers": {"deepseek": {"var": "DEEPSEEK_API_KEY", "processes": [],
+                                           "units": [], "truncated": 0}}}
+        self.hosts.record({"host": "neuf", "key_consumers": {**scan, "unreadable": 3}})
+        self.hosts.record({"host": "neuf", "key_consumers": scan})
+        self.hosts.record({"host": "neuf", "key_consumers": None})  # entre deux lectures
+        self.assertIsNone(self.db.query(
+            "SELECT key_consumers FROM host_resources WHERE host='ancien'")[0]["key_consumers"])
+        [row] = self.hosts.key_consumers(3600)
+        self.assertEqual(row["host"], "neuf")
+        self.assertEqual(row["unreadable"], 0)
+        self.assertEqual(row["providers"], scan["providers"])
