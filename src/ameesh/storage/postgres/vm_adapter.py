@@ -15,6 +15,14 @@ class GateBusy(Exception):
     """The host gate is held by another transaction."""
 
 
+# #11676: a measured wake whose interval spans a later stop was measured from an
+# abandoned power-on (ci-1: power-on 14:01Z, stop 17:21Z, "wake" 14 039 s). It is
+# not a wake: readers fall back to the enrolled delay until the next measure.
+VALID_WAKE_DELAY = ("CASE WHEN wake_measured_for IS NOT NULL AND off_since IS NOT NULL "
+                    "AND off_since > wake_measured_for AND off_since < wake_measured_for"
+                    "+make_interval(secs=>wake_delay_s::float8) THEN NULL ELSE wake_delay_s END")
+
+
 class Queue:
     def ci_boot_evidence(self, host, repo):
         from ... import storage
@@ -644,7 +652,8 @@ class Queue:
                  'draining' if target == 'halt intent' else 'halt_authorized')))
 
     def observed_wake_delay(self, host):
-        rows = self.db.query("SELECT wake_delay_s FROM vm_adapter_observations WHERE host=%s", (host,))
+        rows = self.db.query("SELECT " + VALID_WAKE_DELAY + " AS wake_delay_s "
+                             "FROM vm_adapter_observations WHERE host=%s", (host,))
         return rows[0]['wake_delay_s'] if rows else None
 
     def short_drain(self, host, generation, epoch):
@@ -755,7 +764,8 @@ class Queue:
               provider_state=excluded.provider_state,updated_at=clock_timestamp()
             RETURNING extract(epoch FROM on_since)::float8 AS on_ts,
                       extract(epoch FROM off_since)::float8 AS off_ts,
-                      extract(epoch FROM poweron_at)::float8 AS poweron_ts,wake_delay_s,
+                      extract(epoch FROM poweron_at)::float8 AS poweron_ts,
+                      """ + VALID_WAKE_DELAY + """ AS wake_delay_s,
                       min_on_s,wake_measured_for IS NOT NULL AS wake_measured
         """, (host, state, state, state, min_on_s,
               float(max_gap_s), float(max_gap_s)))[0]
