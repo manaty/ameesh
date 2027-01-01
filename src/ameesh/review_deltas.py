@@ -33,6 +33,12 @@ delta de commit, qui laisse moins de `required` familles éligibles, la porte
 réduire le besoin à un avis : le pilote tranche (réécriture réelle ou
 décision). La même fonction nourrit la porte de fusion, le train, la
 désignation et le gel, qui ne divergent plus sur ce cas (#6625).
+#11677 : la réduction #10062 ne s'applique plus en silence. Tout delta mixte
+dont la politique laisse moins de `required` familles éligibles
+(`short_families`) échoue **fermé** comme #10671, avec la raison explicite
+`SHORT_FAMILIES` (#11666 : auteur claude + deepseek, seule codex éligible,
+validé sur un avis à « required 2 ») ; la borne #10062 ne vaut que levée par
+la sortie tracée sur cette tête (`lifted`, `review_provenance_exit`).
 
 Aucun nombre n'est en dur : `required` est le compte lu dans la politique
 compilée, les familles sont celles qu'elle déclare.
@@ -50,6 +56,12 @@ DISTINCT = True
 #: deltas de commit, y laisse moins de `required` familles distinctes
 #: éligibles. La porte échoue fermé au lieu de réduire le besoin (#10062).
 IMPOSSIBLE_PROVENANCE = "deux familles impossibles : provenance #2924"
+
+#: #11677 : raison explicite quand les auteurs d'un delta occupent assez de
+#: familles de la politique pour qu'il en reste moins de `required` éligibles.
+#: La porte échoue fermé au lieu de valider sur un avis (#11666).
+SHORT_FAMILIES = ("deux familles impossibles : auteurs de plusieurs familles, "
+                  "trop peu de familles éligibles (#11677)")
 
 
 def _family(value) -> str:
@@ -157,9 +169,32 @@ def provenance_impossible(delta: Iterable, policy_families: Iterable,
     return len(declared - delta_f) < required
 
 
+def short_families(delta: Iterable, policy_families: Iterable, required: int,
+                   *, distinct: bool = DISTINCT) -> bool:
+    """#11677 : ce delta mixte a-t-il moins de `required` familles éligibles ?
+
+    Un delta écrit par **plusieurs familles** (un auteur claude + deepseek)
+    peut ne laisser, parmi les familles déclarées par la politique, qu'une
+    famille éligible (codex). Deux avis de familles distinctes sont alors
+    impossibles : la porte refuse et nomme la sortie, elle ne réduit jamais
+    le besoin sans décision tracée (`needed_verdicts`, `lifted`). Sans
+    politique lue, sans familles distinctes exigées ou sur un delta à une
+    seule famille d'auteur, rien n'est impossible : le besoin reste entier et
+    la couverture passe par les autres familles.
+    """
+    required = max(int(required or 0), 0)
+    if required < 2 or not distinct:
+        return False
+    delta_f = _families(delta)
+    declared = _families(policy_families)
+    if len(delta_f) <= 1 or not declared:
+        return False
+    return len(declared - delta_f) < required
+
+
 def needed_verdicts(delta: Iterable, policy_families: Iterable, required: int,
                     *, distinct: bool = DISTINCT,
-                    carried_families: Iterable = ()) -> int:
+                    carried_families: Iterable = (), lifted: bool = False) -> int:
     """#10062 : le besoin d'avis d'un delta, borné par les familles de la politique.
 
     Un delta qui mêle **plusieurs familles d'auteurs** ne peut pas recevoir
@@ -178,6 +213,9 @@ def needed_verdicts(delta: Iterable, policy_families: Iterable, required: int,
     non pourvue, alors que la couverture est possible en désignant les autres.
     #10671 : un delta mixte rendu impossible par une famille reportée
     (`provenance_impossible`) garde `required` — jamais de réduction à un avis.
+    #11677 : la réduction n'a lieu que levée (`lifted`) par la sortie tracée
+    sur cette tête ; sans elle, tout delta `short_families` garde `required`
+    et la porte refuse en le disant, au lieu de valider sur un avis (#11666).
     """
     required = max(int(required or 0), 0)
     if required == 0:
@@ -186,8 +224,7 @@ def needed_verdicts(delta: Iterable, policy_families: Iterable, required: int,
     delta_f = _families(delta)
     if not distinct or not declared or len(delta_f) <= 1:
         return required
-    if provenance_impossible(delta_f, declared, required, distinct=distinct,
-                             carried_families=carried_families):
+    if not lifted:
         return required
     eligible = declared - delta_f
     return min(required, max(len(eligible), 1))
@@ -196,7 +233,7 @@ def needed_verdicts(delta: Iterable, policy_families: Iterable, required: int,
 def uncovered(deltas: Iterable, reviewer_families: Iterable, required: int,
               *, distinct: bool = DISTINCT,
               policy_families: Iterable | None = None,
-              carried_families: Iterable = ()) -> list[dict]:
+              carried_families: Iterable = (), lifted: bool = False) -> list[dict]:
     """Les deltas que les avis retenus ne couvrent pas encore.
 
     Chaque entrée est `{index, families, eligible, missing}` : `index` est le
@@ -222,7 +259,7 @@ def uncovered(deltas: Iterable, reviewer_families: Iterable, required: int,
         got = eligible_families(delta, reviewer_families, distinct=distinct)
         need = needed_verdicts(delta, policy_families, required,
                                distinct=distinct,
-                               carried_families=carried_families)
+                               carried_families=carried_families, lifted=lifted)
         if len(got) < need:
             row = {"index": index, "families": sorted(delta),
                    "eligible": got, "missing": need - len(got)}
@@ -230,6 +267,10 @@ def uncovered(deltas: Iterable, reviewer_families: Iterable, required: int,
                                      distinct=distinct,
                                      carried_families=carried_families):
                 row["impossible_provenance"] = IMPOSSIBLE_PROVENANCE
+            elif not lifted and short_families(delta, policy_families, required,
+                                               distinct=distinct):
+                # #11677 : même refus explicite, même sortie tracée.
+                row["impossible_provenance"] = SHORT_FAMILIES
             out.append(row)
     return out
 
@@ -237,17 +278,17 @@ def uncovered(deltas: Iterable, reviewer_families: Iterable, required: int,
 def covered(deltas: Iterable, reviewer_families: Iterable, required: int,
             *, distinct: bool = DISTINCT,
             policy_families: Iterable | None = None,
-            carried_families: Iterable = ()) -> bool:
+            carried_families: Iterable = (), lifted: bool = False) -> bool:
     """Tous les deltas ont-ils leurs `required` avis de familles recevables ?"""
     return not uncovered(deltas, reviewer_families, required, distinct=distinct,
                          policy_families=policy_families,
-                         carried_families=carried_families)
+                         carried_families=carried_families, lifted=lifted)
 
 
 def minimal_seats(deltas: Iterable, available: Iterable, required: int, *,
                   already: Iterable = (), distinct: bool = DISTINCT,
                   policy_families: Iterable | None = None,
-                  carried_families: Iterable = ()):
+                  carried_families: Iterable = (), lifted: bool = False):
     """Le plus petit ensemble de familles à ajouter pour couvrir tous les deltas.
 
     `already` sont les familles des sièges déjà pourvus (manuels ou d'un gel
@@ -282,7 +323,7 @@ def minimal_seats(deltas: Iterable, available: Iterable, required: int, *,
     # famille : les sièges déjà pourvus peuvent suffire.
     if covered(deltas, seats, required, distinct=distinct,
                policy_families=policy_families,
-               carried_families=carried_families):
+               carried_families=carried_families, lifted=lifted):
         return []
     if distinct:
         target: tuple = ()
@@ -290,7 +331,7 @@ def minimal_seats(deltas: Iterable, available: Iterable, required: int, *,
             for combo in combinations(pool, size):
                 if covered(deltas, seats + list(combo), required, distinct=distinct,
                            policy_families=policy_families,
-                           carried_families=carried_families):
+                           carried_families=carried_families, lifted=lifted):
                     target = combo
                     break
             if target:
@@ -303,6 +344,6 @@ def minimal_seats(deltas: Iterable, available: Iterable, required: int, *,
         for combo in combinations(pool + pool, size):
             if covered(deltas, seats + list(combo), required, distinct=False,
                        policy_families=policy_families,
-                       carried_families=carried_families):
+                       carried_families=carried_families, lifted=lifted):
                 return list(combo)
     return None

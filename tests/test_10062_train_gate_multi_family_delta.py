@@ -12,14 +12,15 @@ le train, la désignation et le gel. Une famille déclarée mais pas encore
 entendue reste due ; `distinct=False` ne réduit jamais le besoin.
 
 Témoin : une tête d'un seul commit écrit par claude et committé par codex,
-relue par deepseek. La porte passe, le train qualifie la même tête. Sans aucun
+relue par deepseek. #11677 : sans sortie tracée, porte et train refusent ;
+avec elle, la porte passe et le train qualifie la même tête. Sans aucun
 avis deepseek, les deux refusent et nomment le delta sans famille éligible.
 """
 from __future__ import annotations
 
 import os
 
-from ameesh import merge_queue, registry, work
+from ameesh import merge_queue, registry, review_deltas, work
 
 from .support import PgTestCase
 from .test_1467_train_history import HistoryFixture, _git
@@ -81,6 +82,15 @@ class MultiFamilyDeltaTest(HistoryFixture, PgTestCase):
 
     def test_one_deepseek_verdict_opens_the_gate_and_the_train(self):
         self.verdict(self.head, "ds-r", "deepseek")
+        # #11677 : la borne ne vaut que levée par la sortie tracée du pilote
+        # sur cette tête ; sans elle, porte et train refusent (même calcul).
+        gate = self.gate()
+        self.assertFalse(gate["ok"], gate)
+        self.assertIn(review_deltas.SHORT_FAMILIES, gate["why"])
+        from ameesh import review_provenance_exit
+        review_provenance_exit.record(
+            self.cfg, self.db, self.lot, self.head, reason="delta mixte",
+            target="current", actor="human:smichea")
         gate = self.gate()
         self.assertTrue(gate["ok"], gate)
         rows = {row["sha"]: row for row in gate["deltas"]}
@@ -130,7 +140,8 @@ class MultiFamilyDeltaTest(HistoryFixture, PgTestCase):
         self.assertFalse(gate["ok"], gate)
         rows = {row["sha"]: row for row in gate["deltas"]}
         self.assertEqual(rows[self.head]["eligible"], [])
-        self.assertEqual(rows[self.head]["missing"], 1)
+        # #11677 : le besoin reste entier (2) sans sortie tracée.
+        self.assertEqual(rows[self.head]["missing"], 2)
         self.assertIn(self.head[:12], gate["why"])
-        with self.assertRaisesRegex(Exception, "1 missing"):
+        with self.assertRaisesRegex(Exception, "2 missing"):
             self.qualify()

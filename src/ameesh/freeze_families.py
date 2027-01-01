@@ -191,7 +191,8 @@ def _assess_deltas(inputs, required: int, families, seats, rows, deltas,
     # exit`) lève l'impossibilité : le delta retrouve la borne #10062, toutes
     # ses familles éligibles restant dues à la porte.
     exit_reading = getattr(inputs, "provenance_exit", None)
-    if isinstance(exit_reading, Mapping) and exit_reading.get("applies"):
+    lifted = bool(isinstance(exit_reading, Mapping) and exit_reading.get("applies"))
+    if lifted:
         carried = ()
     excluded = {_lower(value) for value in excluded or () if _lower(value)}
     seat_families = sorted({seat["family"] for seat in seats})
@@ -200,7 +201,7 @@ def _assess_deltas(inputs, required: int, families, seats, rows, deltas,
     target = rdl.minimal_seats(deltas, available, required,
                                already=seat_families, distinct=bool(distinct),
                                policy_families=families,
-                               carried_families=carried)
+                               carried_families=carried, lifted=lifted)
     author_families = sorted({family for delta in deltas for family in delta})
     common: set = set(deltas[0]) if deltas else set()
     for delta in deltas[1:]:
@@ -209,10 +210,10 @@ def _assess_deltas(inputs, required: int, families, seats, rows, deltas,
     eligible = sorted({family for family in available if family not in common})
     gaps = rdl.uncovered(deltas, seat_families, required,
                          distinct=bool(distinct), policy_families=families,
-                         carried_families=carried)
+                         carried_families=carried, lifted=lifted)
     reachable = rdl.uncovered(deltas, list(available) + seat_families, required,
                               distinct=bool(distinct), policy_families=families,
-                              carried_families=carried)
+                              carried_families=carried, lifted=lifted)
     def _delta_row(index, delta):
         row = {"sha": commits[index] if index < len(commits) else "",
                "families": sorted(delta),
