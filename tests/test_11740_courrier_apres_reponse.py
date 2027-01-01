@@ -12,7 +12,7 @@ import os
 import time
 from unittest import mock
 
-from ameesh import mail, registry, runner as runner_mod
+from ameesh import alert_briefs, exploitation, mail, registry, runner as runner_mod
 
 from .test_l105_plafonds_du_tour import _Base
 
@@ -82,3 +82,38 @@ class CourrierApresReponseTest(_Base):
             self.assertEqual(worker._answered_mail_due(set()), "")
             worker._answer_done = time.monotonic() - 1
             self.assertIn("human or urgent", worker._answered_mail_due(set()))
+
+
+class AlerteTourSansCourrierTest(_Base):
+    """Un agent en tour qui ne lit plus son courrier est signalé au pilote."""
+
+    def _en_tour(self, name, courrier_min=None):
+        self._worker(name)
+        self.db.execute("UPDATE agent_registry SET status = 'running' WHERE name = '%s'" % name)
+        registry.pending_spend_put(self.db, name, 0, "consigne", "m")
+        if courrier_min is not None:
+            mail.send(self.db, "human:owner", name, "oui", payload={"human": True})
+            self.db.execute("UPDATE agent_mailbox SET created_at = now() - interval"
+                            " '%d minutes' WHERE recipient = '%s'" % (courrier_min, name))
+
+    def _alertes(self):
+        return [a for a in exploitation.alerts(self.cfg, self.db)
+                if a["type"] == "turn_with_mail"]
+
+    def test_porteur_injoignable_signale_une_seule_fois(self):
+        self._en_tour("porteur", 31)
+        premiere, = self._alertes()
+        self.assertEqual(premiere["agent"], "porteur")
+        # un second message ne crée pas une seconde alerte : même clé
+        mail.send(self.db, "autre", "porteur", "encore")
+        seconde, = self._alertes()
+        self.assertEqual(exploitation.alert_key(premiere), exploitation.alert_key(seconde))
+        self.assertIn("turn_with_mail", alert_briefs.BRIEFED_TYPES)
+        # le courrier lu, l'alerte tombe
+        self.db.execute("UPDATE agent_mailbox SET delivered_at = now()")
+        self.assertEqual(self._alertes(), [])
+
+    def test_tour_actif_non_signale(self):
+        self._en_tour("actif")
+        self._en_tour("recent", 5)
+        self.assertEqual(self._alertes(), [])

@@ -463,6 +463,8 @@ TYPE_LABELS = {
     # #9620 : l'unité de l'agent est vivante, sa ligne de registre a disparu
     "runner_row_missing": "runner alive, registry row missing",
     "idle_with_mail": "agent idle with mail",
+    # #11740 : en tour, mais plus aucun courrier lu
+    "turn_with_mail": "agent in a turn, mail unread",
     # #7933 : la minuterie de veille d'un agent n'a plus rien déposé
     "watch_silent": "watch silent",
     "delegation_expired": "delegation expired",
