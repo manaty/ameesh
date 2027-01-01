@@ -56,7 +56,7 @@ import sys
 import time
 
 from . import host_lifecycle, host_idle, projects as projects_mod, resources, storage
-from . import host_holds
+from . import host_holds, host_return_wake
 from . import work_lifecycle as lifecycle
 
 #: the only states the owner decided the hook receives (§3.3)
@@ -2701,6 +2701,13 @@ def once(cfg, db, *, local_host=None, actor="", now=None, runner=None,
                 # once it is recorded on the control.
                 continue
         finally:
+            # #11700: a host whose claims reopened wakes the lots whose hold
+            # waited for it (once per wave), under the same per-host lock.
+            try:
+                host_return_wake.wake_for_host(db, host, now=now,
+                                               actor=actor or "ameesh", cfg=cfg)
+            except Exception:  # noqa: BLE001 - the scanner must live
+                pass
             api.finish_release_scan(host, owner=owner)
     return {"now": now, "hosts": owners}
 
