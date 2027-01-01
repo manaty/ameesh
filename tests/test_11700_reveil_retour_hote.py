@@ -297,6 +297,58 @@ class WakeForHostPgTest(PgTestCase):
         self.assertEqual(len(self.mails(lot)), 1)
         self.assertEqual(hrw.wake_for_host(self.db, self.host), [])
 
+    def unprivileged_reader(self):
+        """Lecture de `pg_stat_activity` par un rôle sans pg_read_all_stats
+        (rôle d'exécuteur par hôte) : les sessions des autres rôles y sont
+        masquées."""
+        q = db_mod.quote_ident
+        role = "t_ret_11700_%s" % uuid.uuid4().hex[:8]
+        self.db.execute("CREATE ROLE %s NOLOGIN" % q(role))
+        self.addCleanup(self.db.execute, "DROP ROLE %s" % q(role))
+        db = self.db
+
+        class Reader:
+            def query(self, sql, params=()):
+                with db.transaction() as tx:
+                    tx.execute("SET LOCAL ROLE %s" % q(role))
+                    return tx.query(sql, params)
+        return type(self.api)(Reader())
+
+    def test_a_masked_session_is_unknown_not_settled(self):
+        """Revue B : une transaction d'un autre rôle, masquée au lecteur,
+        n'est jamais lue comme close."""
+        reader = self.unprivileged_reader()
+        other = db_mod.connect(self.__class__.cfg)
+        self.addCleanup(other.close)
+        with other.transaction() as tx:
+            tx.query("SELECT 1")
+            self.assertIsNone(reader.transactions_open_since(time.time()))
+            self.assertTrue(self.api.transactions_open_since(time.time()))
+
+    def test_a_hold_of_another_role_committed_after_the_pass_is_woken(self):
+        """Revue B : l'écrivain d'un autre rôle ouvre sa transaction avant la
+        réouverture et y pose le hold ; le lecteur sans pg_read_all_stats ne
+        clôt pas la vague, la passe après le commit réveille le lot."""
+        reader = self.unprivileged_reader()
+        lot = self.lot()
+        self.drain()
+        other = db_mod.connect(self.__class__.cfg)
+        self.addCleanup(other.close)
+        masked = mock.patch.object(
+            type(self.api), "transactions_open_since",
+            new=lambda _self, ts, read=reader.transactions_open_since: read(ts))
+        with masked:
+            with other.transaction() as tx:
+                work.note(tx, lot, "hold: attendre %s" % self.host, actor="pilote")
+                self.reconciled()
+                self.assertEqual(hrw.wake_for_host(self.db, self.host), [])
+                self.assertEqual(self.db.query(
+                    "SELECT id FROM ameesh_events WHERE type=%s AND object=%s",
+                    (hrw.DONE_EVENT, "host:" + self.host)), [])
+            woken = hrw.wake_for_host(self.db, self.host)
+        self.assertEqual([row["lot"] for row in woken], [lot])
+        self.assertEqual(len(self.mails(lot)), 1)
+
     def test_a_failing_wake_never_stops_the_scanner(self):
         self.drain()
         self.api.undrain(self.host, actor="human:proprio")

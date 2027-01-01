@@ -1583,12 +1583,17 @@ class HostLifecycle(interface.HostLifecycle):
         rows = self.db.query(
             # Marge d'une seconde : l'arrondi du float ne fait jamais manquer
             # une transaction commencée à l'instant de la réouverture.
+            # Revue B : sans pg_read_all_stats, la session d'un autre rôle
+            # est masquée (backend_type, state, xact_start à NULL ; datname
+            # reste lisible). Filtrer sur backend_type l'écarterait avant le
+            # comptage : elle compte comme inconnue.
             "SELECT count(*) FILTER (WHERE xact_start <= to_timestamp(%s)"
             "                          + interval '1 second')::int"
             "         AS open_before,"
-            "       count(*) FILTER (WHERE state IS NULL)::int AS hidden"
+            "       count(*) FILTER (WHERE backend_type IS NULL"
+            "                           OR state IS NULL)::int AS hidden"
             "  FROM pg_stat_activity"
-            " WHERE backend_type = 'client backend'"
+            " WHERE (backend_type IS NULL OR backend_type = 'client backend')"
             "   AND pid <> pg_backend_pid()"
             "   AND datname = current_database()", (float(ts),))
         row = rows[0] if rows else {"open_before": 0, "hidden": 1}
