@@ -26,7 +26,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from ameesh import attach_wake, mail, registry
+from ameesh import attach_wake, mail, registry, work
 from ameesh.runner import run_attach
 
 from .support import FAKEBIN, PgTestCase
@@ -133,6 +133,107 @@ class WaitCommandTest(PgTestCase):
             proc.communicate(timeout=10)
         except subprocess.TimeoutExpired:
             proc.kill()
+
+    def _follow_up(self, due):
+        lot = work.add(self.db, title="Fictional appointment", type="follow-up",
+                       assignee="w7863", actor="w7863")["id"]
+        work.schedule_wake(self.db, lot, due, text="fixture", actor="w7863")
+        return lot
+
+    def _wake_hook(self, event, **extra):
+        env = self.env(AGENT_MAIL_NAME="w7863", AMEESH_RUNNER_ID=self.owner,
+                       AMEESH_ATTACH="1", AMEESH_ATTACHED_AVATAR="1",
+                       AMEESH_HARNESS="claude", AMEESH_LEASE_EPOCH=str(self.epoch))
+        env.update(extra)
+        proc = self.cli("hook", "claude", env=env, stdin=json.dumps({
+            "hook_event_name": event, "session_id": "fixture", "cwd": self.tmp}))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout) if proc.stdout.strip() else {}
+
+    def test_due_follow_up_uses_only_an_attached_avatars_turn_boundary(self):
+        lot = self._follow_up(time.time() - 1)
+        self.assertEqual(self._wake_hook("PostToolUse"), {})
+        self.assertEqual(self._wake_hook("Stop", AMEESH_ATTACHED_AVATAR="0"), {})
+        self.assertEqual(self._wake_hook("Stop", AMEESH_LEASE_EPOCH=str(self.epoch + 1)), {})
+        self.assertIsNotNone(work.get(self.db, lot)["wake_ts"])
+        # Existing active mail is delivered by the same Stop, exactly once.
+        ident = mail.send(self.db, "fixture", "w7863", "Fictional mail")
+        response = self._wake_hook("Stop")
+        self.assertEqual(response["decision"], "block")
+        self.assertIn("#%d" % lot, response["reason"])
+        self.assertIn("Fictional mail", response["reason"])
+        self.assertIsNotNone(mail.get(self.db, ident)["delivered_ts"])
+        self.assertIsNone(work.get(self.db, lot)["wake_ts"])
+        self.assertEqual(self._wake_hook("Stop"), {})
+        notes = [e.get("note") or "" for e in work.events(self.db, lot)]
+        self.assertEqual(sum(n.startswith("wake: scheduled wake delivered") for n in notes), 1)
+
+    def test_open_owner_gate_keeps_the_due_wake_armed_until_the_next_safe_turn(self):
+        lot = self._follow_up(time.time() - 1)
+        work.note(self.db, lot, "hold: attente owner : confirm the fixture", actor="w7863")
+        self.assertEqual(self._wake_hook("Stop"), {})
+        self.assertIsNotNone(work.get(self.db, lot)["wake_ts"])
+        work.note(self.db, lot, "unhold: confirmed", actor="human:owner")
+        self.assertIn("#%d" % lot, self._wake_hook("UserPromptSubmit")
+                      ["hookSpecificOutput"]["additionalContext"])
+
+    def test_an_unwritable_hook_leaves_the_claim_to_expire_for_redelivery(self):
+        from ameesh import cli
+        lot = self._follow_up(time.time() - 1)
+        env = self.env(AGENT_MAIL_NAME="w7863", AMEESH_ATTACH="1", AMEESH_ATTACHED_AVATAR="1",
+                       AMEESH_RUNNER_ID=self.owner, AMEESH_LEASE_EPOCH=str(self.epoch))
+        event = json.dumps({"hook_event_name": "Stop", "session_id": "fixture", "cwd": self.tmp})
+        with mock.patch.dict(os.environ, env), mock.patch("sys.stdin", io.StringIO(event)):
+            with mock.patch.object(cli, "_emit", return_value=False) as emit:
+                self.assertEqual(cli.cmd_hook(self.cfg, "claude"), 0)
+                self.assertIn("#%d" % lot, emit.call_args.args[0]["reason"])
+        self.assertIsNotNone(work.get(self.db, lot)["wake_ts"])
+        self.assertEqual(self._wake_hook("Stop"), {})  # claim is still live
+        self.db.execute("UPDATE work_items SET wake_claim_at=now() - interval '5 minutes' "
+                      "WHERE id=%s", (lot,))
+        self.assertIn("#%d" % lot, self._wake_hook("Stop")["reason"])
+        receipts = [e for e in work.events(self.db, lot)
+                    if (e.get("note") or "").startswith("wake: scheduled wake delivered")]
+        self.assertEqual(len(receipts), 1)
+
+    def test_idle_watcher_signals_a_new_deadline_without_claiming_or_disclosing_its_title(self):
+        lot = self._follow_up(time.time() + 3600)
+        args = ("--timeout", "15", "--poll", "0.1")
+        env = {"AMEESH_ATTACH": "1", "AMEESH_ATTACHED_AVATAR": "1"}
+        watcher = self._watcher(*args, env=env)
+        lock = os.path.join(self.state, "attach-wait", "w7863.lock")
+        self.wait_for(lambda: os.path.exists(lock), timeout=10)
+        work.schedule_wake(self.db, lot, time.time() + 1, text="fixture", actor="w7863")
+        _out, err = watcher.communicate(timeout=20)
+        self.assertEqual(watcher.returncode, 2, err)
+        self.assertIn("scheduled wake", err)
+        self.assertNotIn("Fictional appointment", err)
+        row, = self.db.query("SELECT wake_at, wake_claim_at FROM work_items WHERE id=%s", (lot,))
+        self.assertIsNotNone(row["wake_at"])
+        self.assertIsNone(row["wake_claim_at"])
+        # A second watcher does not repeatedly wake for the same overdue item.
+        repeat = self._watcher("--timeout", "0.2", "--poll", "0.05", env=env)
+        repeat.communicate(timeout=10)
+        self.assertEqual(repeat.returncode, 0)
+        result = self._wake_hook("UserPromptSubmit")["hookSpecificOutput"]
+        self.assertEqual(result["hookEventName"], "UserPromptSubmit")
+        self.assertIn("#%d" % lot, result["additionalContext"])
+        self.assertIsNone(work.get(self.db, lot)["wake_ts"])
+
+    def test_already_due_at_watcher_start_is_signalled_once_per_deadline(self):
+        lot = self._follow_up(time.time() - 20)
+        env = {"AMEESH_ATTACH": "1", "AMEESH_ATTACHED_AVATAR": "1"}
+
+        def notice():
+            watcher = self._watcher("--timeout", "1", "--poll", "0.1", env=env)
+            watcher.communicate(timeout=10)
+            return watcher.returncode
+
+        self.assertEqual(notice(), 2)
+        self.assertEqual(notice(), 0)
+        work.schedule_wake(self.db, lot, time.time() - 1, text="fixture", actor="w7863")
+        self.assertEqual(notice(), 2)
+        self.assertIsNotNone(work.get(self.db, lot)["wake_ts"])
 
     def test_non_passive_mail_ends_the_watch_without_marking_it_read(self):
         message_id = mail.send(self.db, "alpha", "w7863",
@@ -301,6 +402,22 @@ class AttachWakeTest(PgTestCase):
         argv = self.turns()[0]["argv"]
         self.assertIn("--settings", argv)
         self.assertEqual(argv[argv.index("--settings") + 1], wake.path)
+
+    def test_attach_resolves_the_avatar_for_its_hook(self):
+        lot = work.add(self.db, title="Fictional follow-up", type="follow-up",
+                       assignee="att7863", actor="att7863")["id"]
+        work.schedule_wake(self.db, lot, time.time() - 1, text="fixture", actor="att7863")
+        src = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
+        payload = json.dumps({"hook_event_name": "UserPromptSubmit", "cwd": self.tmp,
+                              "session_id": "fixture"})
+        command = ("echo %s | PYTHONPATH=%s %s -m ameesh.cli hook claude"
+                   % (shlex.quote(payload), shlex.quote(src), shlex.quote(sys.executable)))
+        with mock.patch("ameesh.avatars.is_avatar_in", return_value=True) as avatar:
+            with mock.patch.dict(os.environ, {"AMEESH_TEST_RUN": command}):
+                self.assertEqual(run_attach(self.cfg, self.db, "att7863", max_seconds=30), 0)
+        self.assertIn(mock.call(mock.ANY, "att7863", row_canon=registry.get(
+            self.db, "att7863").get("canon")), avatar.call_args_list)
+        self.assertIsNone(work.get(self.db, lot)["wake_ts"])
 
     def test_old_claude_gets_no_settings_but_records_the_version(self):
         err = io.StringIO()

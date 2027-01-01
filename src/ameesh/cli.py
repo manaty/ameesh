@@ -69,9 +69,9 @@
   agent-mail inbox [--unread] [NAME]             unread messages of NAME (without marking them read)
   agent-mail wait [--agent NAME] [--timeout S] [--poll S] [--delay S] [--since ID]
                                                  read-only watch (used by the attach wake
-                                                 hook, #7863): exit 2 when a non-passive
-                                                 message arrives, 0 at the timeout; never
-                                                 reserves or marks a message read
+                                                 hook, #7863): exit 2 for new active mail
+                                                 or an eligible scheduled avatar wake,
+                                                 0 at timeout. Delivery runs in the hook.
   agent-mail show <id>                           one received message in full (its recipient or a
                                                  copy only), read from the database without
                                                  marking it read (#5215)
@@ -1098,11 +1098,49 @@ def _wait_lease(bk, name: str) -> tuple[bool, str]:
     return True, ""
 
 
+def _attached_avatar_wakes(bk, name):
+    """Native scheduled wakes under this avatar's own interactive lease."""
+    if (bk.kind != "pg" or os.environ.get("AMEESH_ATTACH") != "1"
+            or os.environ.get("AMEESH_ATTACHED_AVATAR") != "1"):
+        return None
+    from . import chat, storage
+    return chat.ScheduledWakes(storage.of(bk.db).lot_sessions, name)
+
+
+def _attach_wake_admissible(cfg, db, row, now):
+    """Apply the runner's lifted-hold and open-human-gate rules to this lot."""
+    from . import decisions, planned_waits, storage
+    lot = int(row["id"])
+    reason, _arm = planned_waits.abandoned_wake_hold(db, lot, cfg=cfg)
+    if reason:
+        return False
+    if now - float(row["wake_ts"]) >= planned_waits.FROZEN_WAKE_MAX_DEFER_S:
+        return True
+    requests = [decisions.view_of(r, now) for r in
+                storage.of(db).decisions.pending_for_lot(str(lot))]
+    return not planned_waits.lot_human_gate(db, lot, requests, cfg=cfg)
+
+
+def _first_wake_notice(lock, due):
+    """Signal a deadline once per lease across consecutive watchers."""
+    key = ("%s %s %s" % (os.environ["AMEESH_LEASE_EPOCH"],
+                         due["id"], due["wake_ts"])).encode("ascii")
+    try:
+        if os.pread(lock, 256, 0) == key:
+            return False
+        os.pwrite(lock, key, 0)
+        os.ftruncate(lock, len(key))
+        return True
+    except OSError:
+        return False  # The normal hook still delivers it at a turn boundary.
+
+
 def cmd_wait(bk, cfg: Config, rest: list[str]) -> int:
     """#7863 : veille en lecture seule d'une boîte, pour réveiller un attach.
 
     Sort 2 dès qu'un courrier **non passif** arrive après le démarrage de la
-    veille, 0 au délai. Ne réserve rien, ne marque rien lu : le hook
+    veille, ou si un lot dû de l’avatar peut rouvrir un tour ; 0 au délai.
+    Ne réserve rien, ne marque rien lu : le hook
     `agent-mail hook` reste le seul chemin d'acquittement. Un seul veilleur
     par agent (`flock`) : un second sort 0 sans réveiller.
 
@@ -1164,7 +1202,7 @@ def cmd_wait(bk, cfg: Config, rest: list[str]) -> int:
     try:
         os.makedirs(lock_dir, mode=0o700, exist_ok=True)
         lock = os.open(os.path.join(lock_dir, name + ".lock"),
-                       os.O_RDWR | os.O_CREAT, 0o600)
+                       os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     except OSError as exc:
         print("agent-mail wait: cannot arm the watcher: %s" % exc, file=sys.stderr)
         return 1
@@ -1191,6 +1229,8 @@ def cmd_wait(bk, cfg: Config, rest: list[str]) -> int:
             # sans borne fiable, ne pas s'armer (un réveil pour un ancien
             # message ferait une boucle) : le hook ordinaire reste la règle
             return 0
+        scheduled = _attached_avatar_wakes(bk, name)
+        next_wake_check = 0.0
         if delay > 0:
             time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
         while True:
@@ -1213,6 +1253,25 @@ def cmd_wait(bk, cfg: Config, rest: list[str]) -> int:
                 for row in hits:
                     print(_wait_notice(row), file=sys.stderr, flush=True)
                 return 2
+            if scheduled and time.monotonic() >= next_wake_check:
+                next_wake_check = time.monotonic() + max(poll, 2.0)
+                try:
+                    now = time.time()
+                    rows = scheduled.due(now)
+                    due = next((row for row in rows
+                                if _attach_wake_admissible(cfg, bk.db, row, now)), None)
+                    if rows and due is None:
+                        from . import planned_waits
+                        next_wake_check = time.monotonic() + planned_waits.FROZEN_WAKE_RECHECK_S
+                except db_mod.DbError:
+                    due = None
+                if due and _wait_lease(bk, name)[0] and _first_wake_notice(lock, due):
+                    # asyncRewake's stderr is a system reminder. The lot's title
+                    # stays out of it; the normal hook owns delivery and receipt.
+                    print("agent-mail: a scheduled wake is due. The delivery hook "
+                          "will present it at the next turn boundary.",
+                          file=sys.stderr, flush=True)
+                    return 2
             time.sleep(max(0.05, min(poll, deadline - time.monotonic())))
     finally:
         os.close(lock)
@@ -2117,6 +2176,28 @@ def mid_turn_filtered(tool: str, binding) -> bool:
     return tool in MID_TURN_HARNESSES and bool(binding.bound_to_lease)
 
 
+def _attach_wake_for_hook(cfg, bk, binding, event):
+    if (event not in ("SessionStart", "UserPromptSubmit", "Stop")
+            or not binding.bound_to_lease or not binding.runner_id.startswith("attach:")):
+        return None
+    try:
+        wakes = _attached_avatar_wakes(bk, binding.name)
+        if wakes and _wait_lease(bk, binding.name)[0]:
+            if event == "Stop" and bk.stop_counter(binding.name) >= MAX_STOP_BLOCKS:
+                return None
+            now = time.time()
+            for row in wakes.due(now):
+                if not _attach_wake_admissible(cfg, bk.db, row, now):
+                    continue
+                taken = wakes.claim(row["id"], now)
+                if (taken and taken["wake_ts"] == row["wake_ts"]
+                        and _wait_lease(bk, binding.name)[0]):
+                    return wakes, taken
+    except db_mod.DbError:
+        pass  # A failed read or an abandoned claim leaves the wake armed.
+    return None
+
+
 def cmd_hook(cfg: Config, tool: str) -> int:
     """Hook de harnais : lit le JSON sur stdin, ne fait JAMAIS échouer l'agent."""
     try:
@@ -2308,46 +2389,43 @@ def cmd_hook(cfg: Config, tool: str) -> int:
                     # la lecture des non-lus est plafonnée : « au moins »
                     plafonne = attente + len(msgs) >= mail.UNREAD_LIMIT
                     avis = "\n\n" + avis_borne_externe(attente, limite, plafonne)
-            if event == "Stop":
-                # L125 : un courrier passif (accusé, copie, diffusion) ne relance
-                # pas un tour qui se termine : rendu à la boîte, il attend le
-                # tour suivant (la réservation est annulée ci-dessous)
+            # PostToolUse can run mid-turn. An attached avatar only receives a
+            # scheduled wake at a safe harness event, never through its terminal.
+            scheduled = _attach_wake_for_hook(cfg, bk, binding, event)
+            if event == "Stop" and not scheduled:
                 if not msgs or all(mail.passive_reason(m) for m in msgs):
                     bk.stop_counter(name, reset=True)
                     return 0
-                # stop_hook_active n'est pas fiable selon les harnais : on compte
-                # nous-mêmes les tours forcés d'affilée (comme la v0).
                 if bk.stop_counter(name) >= (EXTERNAL_MAX_STOP_BLOCKS
-                                             if binding.source == "session"
-                                             else MAX_STOP_BLOCKS):
+                                             if binding.source == "session" else MAX_STOP_BLOCKS):
                     return 0
-                # Écrire d'abord : si le harnais a fermé son entrée, on ne
-                # consomme pas les messages pour autant.
+            if not msgs and not scheduled:
+                return 0
+            content = render(msgs, verdicts_for(bk, msgs), envelopes) + avis if msgs else ""
+            if scheduled:
+                from .chat import wake_line
+                content = "\n\n".join(filter(None, (content, wake_line(scheduled[1]))))
+            if event == "Stop":
                 if name.startswith("chat-"):
-                    # L480 : le Stop bloque pour un message, un tour repart :
-                    # le prompt n'est plus rendu, la veille ne doit pas écrire
                     from . import chat as chat_mod
                     chat_mod.write_phase(cfg, name, chat_mod.PHASE_BUSY)
-                if not _emit({"decision": "block",
-                              "reason": render(msgs, verdicts_for(bk, msgs), envelopes) + avis}):
-                    return 0
-                remise.solder()
-                if etat is not None:
-                    _tour_remis(cfg, name, etat, msgs)
-                bk.stop_counter(name, bump=True)
+                output = {"decision": "block", "reason": content}
+            else:
+                output = {"hookSpecificOutput": {
+                    "hookEventName": event, "additionalContext": content}}
+            if not _emit(output):
                 return 0
-            if not msgs:
-                return 0
-            if not _emit({
-                "hookSpecificOutput": {
-                    "hookEventName": event,
-                    "additionalContext": render(msgs, verdicts_for(bk, msgs), envelopes) + avis,
-                }
-            }):
-                return 0
+            if scheduled:
+                wakes, taken = scheduled
+                try:
+                    wakes.consume(dict(taken, served_at=time.time()))
+                except db_mod.DbError:
+                    pass  # As in chat, the unconsumed claim expires for redelivery.
             remise.solder()
             if etat is not None:
                 _tour_remis(cfg, name, etat, msgs)
+            if event == "Stop":
+                bk.stop_counter(name, bump=True)
         except BaseException:
             # BaseException : une interruption (Ctrl-C, SystemExit) en cours de
             # remise ne doit pas non plus poser le marqueur.
