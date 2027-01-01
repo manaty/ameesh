@@ -114,6 +114,26 @@ class DateHoldTest(_Base):
         self.assertIsNone(self.date(hold))
         self.assertEqual(self.marks(), [])
 
+    def test_a_hold_citing_only_taken_lots_is_left_to_the_review(self):
+        # review_hold peut réveiller le pilote sur ce hold : aucune fenêtre
+        # ne doit masquer son attente (relecture de mty-amh-impl-11).
+        other = int(work.add(self.db, title="lot pris", app="ameesh",
+                             actor="human:proprio", cfg=self.cfg)["id"])
+        self.agent("dev0", team="ameesh")
+        work.assign(self.db, other, "dev0", actor="human:proprio", cfg=self.cfg)
+        hold = self.hold("hold: réexamen quand #%d est pris" % other)
+        self.assertIsNone(self.date(hold))
+        self.assertEqual(self.marks(), [])
+
+    def test_a_hold_citing_an_external_lot_is_dated(self):
+        work.declare_external_executor(self.db, "system:contoso", "human:proprio",
+                                       actor="human:proprio", cfg=self.cfg)
+        other = int(work.add(self.db, title="geste système", app="ameesh",
+                             external_executor="system:contoso",
+                             actor="human:proprio", cfg=self.cfg)["id"])
+        hold = self.hold("hold: restent les gestes bureau (#%d)" % other)
+        self.assertIsNotNone(self.date(hold))
+
     def test_a_due_underuse_task_is_not_deferred(self):
         hold = self.hold("hold: j'attends la prochaine tâche de sous-usage")
         alert = {"harness": "claude", "account": "primaire",

@@ -118,8 +118,8 @@ courrier toutes les quelques minutes, son dernier tour ne dit pas son repos.
   `roadmap_exhausted` n'est pas émis et le pilote reçoit, une fois par note,
   la tâche d'en sortir la part code (marque `exhausted note refused:`). Le
   sommeil des agents en trop garde son cours.
-* **#11640, hold sans lot attendu** : un hold de découpage non daté qui
-  n'attend aucun lot cité, alors qu'aucune tâche de sous-usage n'est due, est
+* **#11640, hold sans lot cité** : un hold de découpage non daté qui ne
+  cite aucun lot (hors exécutant externe), alors qu'aucune tâche de sous-usage n'est due, est
   rangé d'office en fenêtre datée (`split hold window:`, réveil armé à
   l'heure où la tâche peut repartir, au plus 24 h) ; le pilote peut découper
   plus tôt, son propre réveil armé fait foi.
@@ -3213,8 +3213,9 @@ def next_underuse_at(gauges: dict, served, now: float, *,
 def date_hold(db, project: str, split: dict, hold: dict, *, now: float,
               plan_alerts: list, gauges: dict | None = None,
               actor: str = DECOUPAGE_ACTOR) -> dict | None:
-    """#11640 : un hold de découpage sans lot attendu (aucun lot cité non
-    résolu, #11595), posé sans date, alors qu'aucune tâche de sous-usage n'est
+    """#11640 : un hold de découpage qui ne cite aucun lot (références
+    étrangères et lots réservés à un exécutant externe ignorés, comme
+    `hold_cited_lots`), posé sans date, alors qu'aucune tâche de sous-usage n'est
     due, est rangé d'office en fenêtre datée : marque `split hold window:` sur
     le lot de découpage, réveil armé à l'heure où la tâche peut repartir
     (`next_underuse_at`, borné à `HOLD_WINDOW_MAX_S`). Le débit la lit comme la
@@ -3230,8 +3231,11 @@ def date_hold(db, project: str, split: dict, hold: dict, *, now: float,
     if (EXHAUSTED_RE.match(note) or planned_waits.observation_hold(note)
             or planned_waits.external_hold(note) is not None):
         return None
-    _known, pending = hold_cited_lots(db, lot, note)
-    if pending:
+    # Seul un hold qui ne cite aucun lot connu est daté : un hold qui cite des
+    # lots, même tous pris, relève de `review_hold` (#11577, #11595), dont le
+    # réveil ne doit pas être masqué par une fenêtre.
+    known, _pending = hold_cited_lots(db, lot, note)
+    if known:
         return None
     if plan_alerts:
         keys = [key for key in underuse_window_key(plan_alerts).split(",") if key]
