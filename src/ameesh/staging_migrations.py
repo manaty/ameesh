@@ -1144,19 +1144,33 @@ def _proven_additive(statement, code, literals, *, proves_new, constraint_marker
     own, so a single DROP COLUMN or an unmarked constraint keeps the statement
     in the generic (worst-class) path. `history` (#11409, project policy
     ``created_here``) also proves a table created by ``CREATE TABLE IF NOT
-    EXISTS`` new when no earlier migration names it, and accepts several
-    registry rows per INSERT and an unqualified table name (``public``).
+    EXISTS`` new when no earlier migration names it. A registry INSERT may
+    carry several rows under either policy, each key proven alone (#11698).
     """
     ident = r"[a-z_][a-z0-9_$]*"
 
     def created(table):
         return _table_created_by_migration(code, table, history=history)
 
-    if history is not None and unconditional:
+    def registry_key_created(table):
+        # #11698: one proof per registry key, whatever the row count. Under
+        # `created_here` history the replayable creation also counts; a bare
+        # registry value designates the `public` table created qualified
+        # (and the reverse, #11463).
+        if not re.fullmatch(ident + r"(?:\." + ident + r")?", table):
+            return False
+        if history is not None:
+            return created(table)
+        return ((_unqualified_names_are_public(code) or "." in table)
+                and any(migrations._proven_new(code, "table", name)
+                        for name in _table_aliases(code, table)))
+
+    if unconditional:
         rows = _registry_rows(statement, code, literals, registries)
         if rows is not None:
-            if rows and all(re.fullmatch(ident + r"(?:\." + ident + r")?", table)
-                            and created(table) for table in rows):
+            if rows and all(registry_key_created(table) for table in rows):
+                if len(rows) == 1:
+                    return ("registry entry for a table created by this migration",)
                 return ("registry entries for tables created by this migration",)
             return None
     if unconditional:
@@ -1168,31 +1182,9 @@ def _proven_additive(statement, code, literals, *, proves_new, constraint_marker
             if all(_simple_name(table) and created(table) for table in revoked):
                 return ("privileges revoked on a table created by this migration",)
             return None
-    insert = re.fullmatch(
-        r"insert\s+into\s+(?P<table>" + ident + r"(?:\." + ident + r")?)\s*"
-        r"\((?P<columns>" + ident + r"(?:\s*,\s*" + ident + r")*)\)\s*"
-        r"values\s*\(\s*(?P<values>" + _LITERAL + r"(?:\s*,\s*" + _LITERAL + r")*)\s*\)"
-        r"(?:\s*on\s+conflict\s*\((?P<conflict>" + ident + r")\)\s+do\s+nothing)?", statement)
-    if insert and unconditional:
-        columns = [v.strip() for v in insert.group("columns").split(",")]
-        values = [v.strip() for v in insert.group("values").split(",")]
-        for registry in registries:
-            key = registry["key_column"]
-            if (registry["table"] in _table_aliases(code, insert.group("table"))
-                    and insert.group("conflict") in (None, key)
-                    and len(columns) == len(values) and len(set(columns)) == len(columns)
-                    and key in columns):
-                try:
-                    table = _literal_value(literals[values[columns.index(key)]])
-                except (KeyError, _Unsupported):
-                    break
-                # #11463: a bare registry value designates the `public` table
-                # this migration creates qualified (and the reverse).
-                if (re.fullmatch(ident + r"(?:\." + ident + r")?", table)
-                        and (_unqualified_names_are_public(code) or "." in table)
-                        and any(migrations._proven_new(code, "table", name)
-                                for name in _table_aliases(code, table))):
-                    return ("registry entry for a table created by this migration",)
+    if unconditional and re.fullmatch(r"insert\s+into\s.*", statement, re.S):
+        # Any other INSERT (undeclared table, other conflict target, ...)
+        # stays in the generic path.
         return None
     altered = _alter_actions(statement)
     if altered is not None:
