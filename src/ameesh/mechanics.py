@@ -74,6 +74,11 @@ mécanique, ce que l'outillage exécute sans agent :
 - `projects.<projet>.repair_policy` (#6636, A5) : schéma `repair-policy/1`,
   interrupteur durable `paused` et règles explicites ; absent, inconnu ou
   invalide : observation seule. Aucune politique globale ni héritage.
+- `projects.<projet>.open_lots_cap` (#11708, canon §4) : entier positif, le
+  plafond de lots ouverts du projet (véhicules de paquet et de release
+  exclus), refusé à la création par tous les chemins (`open_lots_cap`).
+  Absent : aucun plafond, jamais une valeur supposée. Comme #4619, la clé
+  n'entre au canon qu'une fois ce lecteur déployé.
 - `projects.<projet>.prod_request` (#11406, canon §17) : `time` ("HH:MM")
   et `timezone` (IANA), l'heure locale de la demande de prod quotidienne.
   Absent : aucune demande automatique ; clé manquante ou inconnue : refus.
@@ -178,7 +183,7 @@ _DOCUMENT_KEYS = ("schema", "timezone", "cutoffs", "packets", "build", "ci", "re
                   "post_incident_bounds", "release", "veille", "deployed", "train")
 _OVERRIDE_KEYS = ("timezone", "cutoffs", "packets", "build", "ci", "production",
                   "contract_selection", "repair_policy", "prevalidation",
-                  "prod_request", "chained_sublots")
+                  "prod_request", "chained_sublots", "open_lots_cap")
 _PRODUCTION_KEYS = ("branch", "workflows", "mode_marked_workflows")
 _CONTRACT_SELECTION_KEYS = ("registry", "publish", "attestation_max_age_seconds")
 #: un nom de branche Git simple (`main`, `release/prod`) : ni `..`, ni `@{`,
@@ -314,6 +319,9 @@ class ProjectOverride:
     prod_request: "ProdRequest | None" = None
     #: #11407 (§17) : sous-lots enchaînés sur un prérequis gelé du même agent
     chained_sublots: bool = False
+    #: #11708 (§4) : le plafond de lots ouverts du projet, véhicules exclus ;
+    #: None : aucun plafond déclaré, aucun n'est supposé
+    open_lots_cap: int | None = None
 
 
 @dataclass(frozen=True)
@@ -684,6 +692,11 @@ class Document:
         """#11406 : le réglage de demande de prod du projet ; absent : None."""
         override = self.override(project)
         return override.prod_request if override else None
+
+    def open_lots_cap(self, project: str) -> int | None:
+        """#11708 : le plafond de lots ouverts du projet ; absent : None."""
+        override = self.override(project)
+        return override.open_lots_cap if override else None
 
     def session_max_tokens(self, harness: str, fallback: float) -> float:
         """#4448 : le seuil de rotation du harnais, lu du bloc `session`.
@@ -1378,7 +1391,10 @@ def _overrides(value, where: str) -> tuple[ProjectOverride, ...]:
                                        if "prod_request" in data else None),
                                    chained_sublots=(_boolean(
                                        data["chained_sublots"], scope + ".chained_sublots")
-                                       if "chained_sublots" in data else False)))
+                                       if "chained_sublots" in data else False),
+                                   open_lots_cap=(_positive_int(
+                                       data["open_lots_cap"], scope + ".open_lots_cap")
+                                       if "open_lots_cap" in data else None)))
     return tuple(out)
 
 

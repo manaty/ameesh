@@ -2678,7 +2678,8 @@ def _cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                 force=args.force,
                 parent_lot=args.parent_lot, footprint=footprint, impact=impact,
                 unique_ref=unique_ref,
-                composition_owner=args.composition_owner)
+                composition_owner=args.composition_owner,
+                cap_exception=args.cap_exception)
             overlap = None
             try:
                 item = work.add(db, assignee=args.assignee, **add_kwargs)
@@ -3492,6 +3493,26 @@ def _cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                     print("  %s — file %s" % (
                         row["label"], row.get("file")
                         or "<migrations>/%s_<name>.sql" % row["label"]))
+            return 0
+        if args.work_command == "overflow":
+            # #11708 : le panier de débordement du plafond de lots ouverts
+            from . import open_lots_cap
+            rows = open_lots_cap.entries(db, project=args.project,
+                                         open_only=not args.all, limit=args.limit)
+            if args.json:
+                print(json.dumps({"schema": "ameesh.work.overflow/1", "entries": rows},
+                                 ensure_ascii=False, indent=2, default=str))
+                return 0
+            if not rows:
+                print("overflow basket empty")
+                return 0
+            for row in rows:
+                print("#%d %s [%s] %s — %s (cap %d, %d open; %d attempt(s); by %s%s)"
+                      % (int(row["id"]), row["project"], row["type"], row["title"],
+                         row["source"] or "—", int(row["cap"]), int(row["open_count"]),
+                         int(row["attempts"]), row["actor"] or "?",
+                         "; lot #%d" % int(row["promoted_item_id"])
+                         if row.get("promoted_item_id") else ""))
             return 0
         if args.work_command == "creation-gate":
             from . import creation_gate
@@ -5275,6 +5296,14 @@ def build_parser(vocabulary=None, only: str | None = None) -> argparse.ArgumentP
                         help=("#1193: parent of a suite %s: its BLOCKING prerequisite, linked "
                              "with the creation (unknown parent refused); a mere "
                              "'see also' relation is --see-also (#8119)") % v.noun)
+    pw_add.add_argument("--cap-exception", default=None, dest="cap_exception",
+                        metavar="KIND:PROOF",
+                        help=("#11708 (canon §4): create above the project's open lots "
+                              "cap with a typed, verified proof attached to the %s: "
+                              "panne:alert:<app>/<type>/<key>, panne:incident:<lot>, "
+                              "nexlink:<lot> (blocked Nexlink lot) or owner:<decision> "
+                              "(signed owner decision); without it, a creation at the "
+                              "cap goes to the overflow basket") % v.noun)
     pw_add.add_argument("--see-also", type=int, default=None, metavar="LOT",
                         help=("#8119: note a non-blocking 'see also' relation to LOT (no "
                              "dependency, no typed link); the %s is takeable at once, unlike "
@@ -5470,6 +5499,15 @@ def build_parser(vocabulary=None, only: str | None = None) -> argparse.ArgumentP
     from . import migration_reservations
     migration_reservations.add_options(pw_mig)
     pw_mig.set_defaults(func=cmd_work)
+    pw_overflow = work_sub.add_parser(
+        "overflow", help=("#11708: the overflow basket of the open lots cap (canon §4): "
+                          "requests refused at the cap, never lots"))
+    pw_overflow.add_argument("--project", default=None)
+    pw_overflow.add_argument("--all", action="store_true",
+                             help="include entries taken back as lots")
+    pw_overflow.add_argument("--limit", type=int, default=100)
+    pw_overflow.add_argument("--json", action="store_true")
+    pw_overflow.set_defaults(func=cmd_work)
     pw_gate = work_sub.add_parser(
         "creation-gate", help=("#9569: read the lot-creation gate (last sound "
                               "reading of work_items, freeze on a brutal drop); "

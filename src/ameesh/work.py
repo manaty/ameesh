@@ -854,6 +854,7 @@ def add(
     footprint=None,
     impact: dict | None = None,
     composition_owner: str | None = None,
+    cap_exception=None,
 ) -> dict:
     """Crée un lot en `intake`. Un assigné passe par l'attribution gardée
     (`check_assignee`, L37) : un agent non réveillable est refusé (WorkError).
@@ -951,7 +952,14 @@ def add(
     refuse la création (`WorkError`, rien n'est écrit). `composition_owner`
     est réservé au tic, qui tient déjà ce verrou et peut créer les deux
     porteurs d'une paire parallèle (#3256 C) : le propriétaire est vérifié,
-    jamais cru."""
+    jamais cru.
+
+    #11708 (canon §4) : au plafond de lots ouverts du projet
+    (`open_lots_cap`, réglage du canon), la création est refusée sauf
+    `cap_exception` (`open_lots_cap.CapException` ou son texte
+    `panne:…`, `nexlink:N`, `owner:N`), dont la preuve est relue puis
+    journalisée sur le lot. Refusée, la demande devient une entrée du panier
+    de débordement et le `WorkError` la nomme ; les véhicules passent."""
     if (body or "").strip() == "-":
         raise WorkError("body refused: `-` alone is not a statement; write the text, "
                         "or pass `--body -` to ameesh work add to read it on standard "
@@ -1058,7 +1066,7 @@ def add(
         mark_item_id=mark_item_id, mark_note=mark_note,
         unique_execution=unique_execution, unique_ref=unique_ref, team_queue=True,
         external_executor=external_executor, external_session=external_session,
-        footprint=footprint, impact=impact)
+        footprint=footprint, impact=impact, cap_exception=cap_exception)
     from . import packet_composition
     if not packet_composition.is_carrier(branch=branch, title=title):
         item = _create(db, **fields)
@@ -1071,6 +1079,19 @@ def add(
         # pas suivi ; le dire, ne pas le taire.
         item["estimate_warning"] = estimate_warning
     return item
+
+
+def _cap_overflow(db: Db, exc, **request) -> str:
+    """#11708 : dépose la demande refusée au panier de débordement et rend le
+    refus qui la nomme. Une entrée qui ne s'écrit pas ne change pas le refus."""
+    from . import open_lots_cap
+    entry = None
+    try:
+        entry = open_lots_cap.overflow(db, project=exc.project, cap=exc.cap,
+                                       count=exc.count, **request)
+    except Exception:  # noqa: BLE001 - le refus reste dû, entrée ou non
+        entry = None
+    return open_lots_cap.message(exc.project, exc.cap, exc.count, entry)
 
 
 def _create_packet_carrier(db: Db, *, fields: dict, app: str, target: str,
@@ -1222,7 +1243,7 @@ def _create(db: Db, *, title, type="evolution", source="", app="",  # noqa: A002
             mark_note="", unique_execution: bool = False,
             unique_ref: str | None = None, team_queue: bool,
             external_executor=None, external_session=None,
-            footprint=None, impact=None) -> dict:
+            footprint=None, impact=None, cap_exception=None) -> dict:
     """`add`, et `_decision_lot` (`team_queue=False`)."""
     # #9569 : une chute brutale de `work_items` est un incident, pas une file
     # vide. Le relevé est fait ici quand la connexion est libre : une chute
@@ -1356,6 +1377,18 @@ def _create(db: Db, *, title, type="evolution", source="", app="",  # noqa: A002
     from . import reproduction_plan
     body = reproduction_plan.creation_body(body, type)
 
+    # #11708 : le plafond de lots ouverts du projet. La preuve d'une
+    # exception est relue ici ; le compte, sous le verrou du projet, dans la
+    # transaction d'écriture (`open_lots_cap.check_in_tx`).
+    from . import open_lots_cap
+    try:
+        open_cap = open_lots_cap.resolve(
+            cfg if cfg is not None else getattr(db, "cfg", None), db,
+            project=app or "", exception=cap_exception, branch=branch or "",
+            title=title, source=source or "")
+    except open_lots_cap.CapError as exc:
+        raise WorkError(str(exc)) from None
+
     def create(tx):
         return storage.of(tx).work.add(
             type=type, source=source, app=app, title=title.strip(), body=body,
@@ -1384,7 +1417,8 @@ def _create(db: Db, *, title, type="evolution", source="", app="",  # noqa: A002
             # (`FootprintOverlap`, rien n'est écrit). #4818 : une analyse
             # inconnue prend la politique lue sous le verrou, à l'écriture.
             **({"footprint": list(footprint)} if footprint else {}),
-            **({"footprint_unknown": True} if impact and impact.get("unknown") else {}))
+            **({"footprint_unknown": True} if impact and impact.get("unknown") else {}),
+            **({"open_cap": open_cap} if open_cap else {}))
 
     try:
         if fence is None:
@@ -1393,6 +1427,12 @@ def _create(db: Db, *, title, type="evolution", source="", app="",  # noqa: A002
             with db.transaction() as tx:
                 fence.hold(tx)
                 item = create(tx)
+    except open_lots_cap.OpenLotsCapExceeded as exc:
+        # #11708 : au plafond sans exception, la demande entre au panier de
+        # débordement ; aucun lot n'est écrit.
+        raise WorkError(_cap_overflow(
+            db, exc, title=title, body=body, type=type, source=source,
+            issue_ref=issue_ref, parent_lot=parent_lot, actor=actor)) from None
     except creation_gate.CreationRefused as exc:
         # #9569 : le gel est tombé entre l'aperçu et l'écriture ; le refus
         # reste un WorkError, rien n'a été écrit. Sur une connexion libre, le

@@ -293,7 +293,7 @@ def lot_text(rep: dict) -> tuple[str, str, str]:
 
 
 def _watch_main(args, *, gh=None, cfg=None, now=None, db=None) -> int:
-    from . import carte, config, plan_github, work
+    from . import carte, config, open_lots_cap, plan_github, work
     from .component_drift import pilot_of
     now = (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
     try:
@@ -330,7 +330,11 @@ def _watch_main(args, *, gh=None, cfg=None, now=None, db=None) -> int:
             fields = dict(title=title, type="bug", app=project or "", body=body,
                           source=ref, unique_ref=ref,
                           priority=1 if rep["verdict"] == "red" else 2,
-                          actor=work.SYSTEM_SENDER, cfg=cfg)
+                          actor=work.SYSTEM_SENDER, cfg=cfg,
+                          # #11708 : une nuit rouge est une panne (exception au
+                          # plafond de lots ouverts) ; ambre, elle y reste soumise
+                          cap_exception=(open_lots_cap.panne_source(ref)
+                                         if rep["verdict"] == "red" else None))
             try:
                 lot = work.add(db, assignee=pilot, **fields)
             except Exception:  # noqa: BLE001 - a refused assignee never loses the lot

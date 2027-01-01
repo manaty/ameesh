@@ -743,7 +743,7 @@ class WorkItems(interface.WorkItems):
             queued_note=None, forced_note=None, mark_item_id=None, mark_note="",
             parent_lot=None, unique_execution=False, unique_ref=None,
             external_executor=None, external_session=None,
-            footprint=None, footprint_unknown=False) -> dict:
+            footprint=None, footprint_unknown=False, open_cap=None) -> dict:
         """Crée le lot en `intake`, puis sa première ligne de journal ; L157 :
         avec sa durée estimée (et sa ligne d'historique), en UNE transaction.
         #540 : `queued_note` (voir l'interface).
@@ -874,8 +874,12 @@ class WorkItems(interface.WorkItems):
             # d'écriture, sous `FOR SHARE` : une passe qui gèle (`FOR UPDATE`)
             # attend ce commit, et cette création voit l'état gelé. Après les
             # relectures d'idempotence : rendre un lot existant ne crée rien.
-            from ... import creation_gate
+            from ... import creation_gate, open_lots_cap
             creation_gate.assert_clear(tx)
+            # #11708 : le plafond de lots ouverts du projet, relu sous son
+            # verrou dans cette transaction ; au plafond sans exception, rien
+            # n'est écrit.
+            open_lots_cap.check_in_tx(tx, open_cap)
             behind = (WorkItems(tx)._pending(assignee, None)
                       if queued_note is not None and assignee and type != "follow-up" else None)
             if behind is not None:
@@ -923,6 +927,8 @@ class WorkItems(interface.WorkItems):
                     delay_p80=module_estimate.get("delay_p80_minutes"),
                     **_module_group(module_estimate))
             WorkItems(tx)._event(int(item["id"]), "intake", note, actor)
+            if (cap_note := open_lots_cap.journal_note(open_cap)):
+                WorkItems(tx)._event(int(item["id"]), "intake", cap_note, actor)
             if footprint_unknown:
                 # Port du module sur la transaction de création (revue B de
                 # #7650) : le SQL des politiques n'est pas qualifié par le noyau.
@@ -4642,7 +4648,8 @@ class WorkItems(interface.WorkItems):
                     team, required_capabilities, package_id, package_parent, note,
                     actor, app="", estimate_minutes=None, estimate_source=None,
                     estimate_by=None, change_size=None, footprint=None,
-                    footprint_unknown=False) -> dict:
+                    footprint_unknown=False, open_cap=None) -> dict:
+        from ... import open_lots_cap
         with self.db.transaction() as tx:
             if footprint_unknown:
                 # #4818 (B2 de cx3) : la politique se lit et le marqueur
@@ -4652,6 +4659,7 @@ class WorkItems(interface.WorkItems):
             # #4117 : l'estimation (et sa ligne d'historique) est posée avec la
             # création, comme `work.add` (L157) ; jamais après.
             by = (estimate_by or actor or "") if estimate_minutes else None
+            open_lots_cap.check_in_tx(tx, open_cap)  # #11708
             rows = tx.query(
                 """
                 INSERT INTO work_items
@@ -4673,6 +4681,8 @@ class WorkItems(interface.WorkItems):
                 WorkItems(tx)._estimate_row(int(item["id"]), estimate_minutes,
                                             estimate_source, estimate_by or actor)
             WorkItems(tx)._event(int(item["id"]), "intake", note, actor)
+            if (cap_note := open_lots_cap.journal_note(open_cap)):
+                WorkItems(tx)._event(int(item["id"]), "intake", cap_note, actor)
             # #4186 : la file d'amélioration n'oublie plus l'empreinte — la
             # ligne de panier l'unionne avec celles des lignes précédentes.
             item = dict(item)
@@ -4685,7 +4695,8 @@ class WorkItems(interface.WorkItems):
                            actor, app="", estimate_minutes=None, estimate_source=None,
                            estimate_by=None, change_size=None,
                            estimate_required=False, footprint=None,
-                           footprint_unknown=False) -> dict:
+                           footprint_unknown=False, open_cap=None) -> dict:
+        from ... import open_lots_cap
         caps = _catalog._text_array(required_capabilities) if required_capabilities else None
         # #4117 : l'estimation ne s'applique qu'au panier OUVERT par cet ajout ;
         # une ligne ajoutée à un panier existant ne le réestime pas.
@@ -4716,6 +4727,9 @@ class WorkItems(interface.WorkItems):
                 raise interface.BasketEstimateRequired(
                     "opening a basket requires an estimate or a published reference")
             if opened:
+                # #11708 : ouvrir un panier crée un lot ; une ligne ajoutée à
+                # un panier ouvert n'en crée pas et n'est pas refusée.
+                open_lots_cap.check_in_tx(tx, open_cap)
                 rows = tx.query(
                     "INSERT INTO work_items"
                     "    (type, source, title, body, state, expected_value, value_score,"
@@ -4750,6 +4764,8 @@ class WorkItems(interface.WorkItems):
                 WorkItems(tx)._estimate_row(item_id, estimate_minutes, estimate_source,
                                             estimate_by or actor)
             WorkItems(tx)._event(item_id, "intake", note, actor)
+            if opened and (cap_note := open_lots_cap.journal_note(open_cap)):
+                WorkItems(tx)._event(item_id, "intake", cap_note, actor)
             # #4186 : l'union des chemins des lignes du panier, jamais un
             # remplacement — une ligne ajoutée à un panier ouvert l'élargit ;
             # une ligne inconnue sous `repository` y ajoute le marqueur.

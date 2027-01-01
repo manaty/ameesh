@@ -47,7 +47,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 
-from . import canon, httpkit, plan_github, storage, work
+from . import canon, httpkit, open_lots_cap, plan_github, storage, work
 from .db import DbError, is_unique_violation
 from .modules import registry
 
@@ -396,7 +396,10 @@ def _open_once(db, *, source, app, title, users, count, fields, actor,
                                 count=count, fields=fields,
                                 environment=environment,
                                 previous=previous_id if recurrence else None),
-            actor=actor, note=note)
+            actor=actor, note=note,
+            # #11708 : une empreinte d'erreur (§16) est une panne, exception
+            # au plafond de lots ouverts prouvée par sa propre source
+            cap_exception=open_lots_cap.panne_source(source))
         return {"created": True, "noted": False, "escalated": False,
                 "lot": int(item["id"]), "source": source,
                 "environment": environment,
