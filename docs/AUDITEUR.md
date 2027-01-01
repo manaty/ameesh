@@ -1176,9 +1176,11 @@ le fil du projet que lit le propriétaire.
   `ameesh auditor hebdo` (minuterie du lundi, module `auditor_weekly`), une
   fois par semaine ISO, à l'avatar de l'owner (courrier `info`) : (1) éléments
   de la feuille de route passés en prod (source à venir, #11734) ; (2) part des
-  lots livrés par projet, le projet suivi en tête (`--project` ou
-  `AMEESH_WEEKLY_PROJECT`, aucun nom en dur) ; (3) heures d'hôte allumé sans
-  tour (séries de 30 min ou plus) ; et les tours sans lot des pilotes, par
+  lots livrés par projet, le projet suivi en tête (canon :
+  `extensions.ameesh.weekly_report.project` de federation.yaml ; surcharge
+  `--project` ou `AMEESH_WEEKLY_PROJECT` ; aucun nom en dur) ; (3) heures
+  d'hôte allumé sans tour (séries de 30 min ou plus), hors hôtes
+  `capacity: services`, affichés à part « services, allumés par règle » ; et les tours sans lot des pilotes, par
   agent et en part du coût des tours. L'auditeur ne le recompose pas.
 * `agent-mail status "audit 14:00 : <une ligne>"` à la fin de chaque passage.
 

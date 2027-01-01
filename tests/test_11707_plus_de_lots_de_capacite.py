@@ -148,6 +148,22 @@ class WeeklyFiguresTest(unittest.TestCase):
         body = weekly.body_of(dict(self.FIG, project="gamma"))
         self.assertIn("gamma 0 % (0), alpha 75 % (75)", body)
 
+    def test_service_hosts_are_shown_apart_not_counted(self):
+        body = weekly.body_of(dict(self.FIG, project=None,
+                                   service_host_hours={"hub": 160.0}))
+        self.assertIn("sans tour (séries de 30 min ou plus) : 2.5 h", body)
+        self.assertIn("Services, allumés par règle (non comptés) : hub 160.0 h", body)
+
+    def test_the_followed_project_is_read_from_the_canon_federation(self):
+        canon = SimpleNamespace(federation={"extensions": {"ameesh": {
+            "weekly_report": {"project": "beta"}}}})
+        self.assertEqual(weekly.followed_project([SimpleNamespace(federation={}),
+                                                  canon]), "beta")
+        bad = SimpleNamespace(federation={"extensions": {"ameesh": {
+            "weekly_report": {"project": "a b"}}}})
+        self.assertIsNone(weekly.followed_project([bad]))
+        self.assertIsNone(weekly.followed_project([]))
+
     def test_delivered_lots_skip_follow_ups_and_packet_vehicles(self):
         lots = [{"id": 1, "app": "alpha"}, {"id": 2, "app": "alpha", "type": "follow-up"},
                 {"id": 3, "app": "beta", "branch": "integration/paquet-h-1"},
@@ -201,11 +217,13 @@ class EventDrivenAuditorTest(unittest.TestCase):
         with mock.patch("ameesh.config.load"), \
                 mock.patch("ameesh.db.connect", return_value=db), \
                 mock.patch("ameesh.db.require_schema"), \
+                mock.patch("ameesh.canon.load_configured", return_value=[]), \
+                mock.patch.dict("os.environ", {"AMEESH_WEEKLY_PROJECT": ""}), \
                 mock.patch.object(weekly, "send", return_value={
                     "week": "2027-W01", "recipient": "bureau", "mail_id": 7}) as send:
             self.assertEqual(weekly.main(["--agent", "auditeur"]), 0)
         send.assert_called_once_with(db, auditor="auditeur", now=1.0, project=None,
-                                     dry_run=False)
+                                     services=set(), dry_run=False)
 
 
 if __name__ == "__main__":

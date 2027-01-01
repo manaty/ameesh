@@ -10,13 +10,16 @@ semaine écoulée ``[lundi - 7 j, lundi)``, et les tours sans lot des pilotes :
    livré dont le premier jalon `merged` non annulé tombe dans la semaine, hors
    suivis (#8194) et véhicules de paquet (#10969), par projet
    (`projects.lot_project`). Aucun projet n'est nommé en dur : sans `--project`,
-   la ligne donne la part de chaque projet ; avec, le projet nommé vient en
-   tête ;
+   la ligne donne la part de chaque projet ; le projet suivi, lu dans le canon
+   (`extensions.ameesh.weekly_report.project` de federation.yaml, surchargé
+   par `--project` ou `AMEESH_WEEKLY_PROJECT`), vient en tête ;
 3. **heures d'hôte allumé sans tour** : par hôte, les tranches de 10 min où
    l'hôte a publié (`host_resource_slots`) sans qu'aucun agent placé sur lui
    n'ait un tour qui la recouvre, comptées seulement par séries d'au moins
    30 min (canon §4 : burst sans travail 30 min). Le placement lu est celui du
-   registre à l'envoi ;
+   registre à l'envoi. Les hôtes `capacity: services` (le hub, allumé par
+   règle au repos, §4) ne sont pas comptés : leurs heures sont affichées à
+   part, « services, allumés par règle » ;
 4. **tours sans lot des pilotes** (mesh-design, #275868) : la dépense des tours
    (`turn_costs.usd`, hors tours annulés) sans `work_item_id` des agents qui
    portent un rôle de gouvernance (orchestrateur, conception, auditeur) ou qui
@@ -35,6 +38,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import sys
 
 from . import mail, storage
@@ -175,12 +179,35 @@ def idle_host_hours(db, since: float, until: float) -> dict:
             for host, slots in sorted(by_host.items())}
 
 
-def figures(db, now: float, *, project: str | None = None) -> dict:
+def followed_project(canons) -> str | None:
+    """#11707 : `extensions.ameesh.weekly_report.project` du premier canon qui
+    le déclare (federation.yaml) ; None sinon ou si la valeur n'est pas un
+    nom de projet."""
+    from . import canon as canon_mod
+    for canon in canons or ():
+        extensions = (getattr(canon, "federation", None) or {}).get("extensions")
+        ameesh = (extensions or {}).get(canon_mod.SCOPE_KEY) \
+            if isinstance(extensions, dict) else None
+        block = (ameesh or {}).get(canon_mod.WEEKLY_REPORT_KEY) \
+            if isinstance(ameesh, dict) else None
+        value = (block or {}).get("project") if isinstance(block, dict) else None
+        if isinstance(value, str) and re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+                                               value.strip()):
+            return value.strip()
+    return None
+
+
+def figures(db, now: float, *, project: str | None = None,
+            services=()) -> dict:
     """Les chiffres de la semaine écoulée (`SCHEMA`) ; `project` : le projet
-    suivi, mis en tête de la ligne 2 (aucun nom en dur)."""
+    suivi, mis en tête de la ligne 2 (aucun nom en dur) ; `services` : les
+    hôtes `capacity: services`, comptés à part au chiffre 3."""
     week, start = week_of(now)
     since = start - WEEK_S
-    hosts = idle_host_hours(db, since, start)
+    every = idle_host_hours(db, since, start)
+    services = set(services or ())
+    hosts = {h: v for h, v in every.items() if h not in services}
+    service_hours = {h: v for h, v in every.items() if h in services}
     return {
         "schema": SCHEMA, "week": week, "since": since, "until": start,
         "project": project or None,
@@ -188,6 +215,7 @@ def figures(db, now: float, *, project: str | None = None) -> dict:
         "delivered": delivered_by_project(delivered_lots(db, since, start)),
         "idle_host_hours": hosts,
         "idle_host_hours_total": round(sum(hosts.values()), 1),
+        "service_host_hours": service_hours,
         "pilot_turns_without_lot": pilot_turns_without_lot(
             db, since, start, governance_names(db)),
     }
@@ -209,6 +237,7 @@ def body_of(fig: dict) -> str:
     shares = ", ".join("%s %s (%d)" % (p, _pct(delivered.get(p, 0), total),
                                        delivered.get(p, 0)) for p in order)
     hosts = fig.get("idle_host_hours") or {}
+    services = fig.get("service_host_hours") or {}
     pilots = fig.get("pilot_turns_without_lot") or {}
     share = pilots.get("share")
     return "\n".join([
@@ -223,6 +252,10 @@ def body_of(fig: dict) -> str:
                        (" (%s)" % ", ".join("%s %.1f h" % kv for kv in hosts.items()
                                            if kv[1] > 0))
                        if any(v > 0 for v in hosts.values()) else ""),
+    ] + ([
+        "   Services, allumés par règle (non comptés) : %s." % ", ".join(
+            "%s %.1f h" % kv for kv in services.items())]
+         if services else []) + [
         "Tours sans lot des pilotes : %.2f USD, %s du coût des tours (%.2f USD)%s." % (
             pilots.get("usd") or 0.0,
             "%d %%" % round(100 * share) if share is not None else "sans tour",
@@ -251,7 +284,8 @@ def owner_recipient(db, auditor: str) -> str | None:
 
 
 def send(db, *, auditor: str, now: float, recipient: str | None = None,
-         project: str | None = None, dry_run: bool = False) -> dict | None:
+         project: str | None = None, services=(),
+         dry_run: bool = False) -> dict | None:
     """Envoie le relevé de la semaine s'il n'est pas déjà parti. Rend
     `{"week", "recipient", "mail_id", "figures"}`, ou None (déjà envoyé, ou
     pas de destinataire)."""
@@ -263,7 +297,7 @@ def send(db, *, auditor: str, now: float, recipient: str | None = None,
     if not storage.is_remote(db) and storage.of(db).mailbox.by_idempotency_key(
             auditor, recipient, key) is not None:
         return None
-    fig = figures(db, now, project=project)
+    fig = figures(db, now, project=project, services=services)
     if dry_run:
         return {"week": week, "recipient": recipient, "mail_id": None,
                 "figures": fig, "dry_run": True}
@@ -302,7 +336,8 @@ def build_parser() -> argparse.ArgumentParser:
                              "agent whose card declares the auditor role)")
     parser.add_argument("--project", default="",
                         help="the followed project, first on the delivered-lots line "
-                             "(default: AMEESH_WEEKLY_PROJECT; none: every project)")
+                             "(default: AMEESH_WEEKLY_PROJECT, else the canon's "
+                             "extensions.ameesh.weekly_report.project)")
     parser.add_argument("--dry-run", action="store_true",
                         help="compute and print, without mail")
     parser.add_argument("--json", action="store_true", help="machine-readable report")
@@ -314,7 +349,8 @@ def main(argv: list | None = None) -> int:
     from . import config as config_mod
     from . import db as db_mod
     try:
-        db = db_mod.connect(config_mod.load())
+        cfg = config_mod.load()
+        db = db_mod.connect(cfg)
     except Exception as exc:  # noqa: BLE001 - no configuration, no pass
         print("ameesh auditor hebdo: %s" % exc, file=sys.stderr)
         return 1
@@ -330,9 +366,15 @@ def main(argv: list | None = None) -> int:
             return 0
         now = float(db.query(
             "select extract(epoch from clock_timestamp())::float8 as ts")[0]["ts"])
-        project = (args.project or os.environ.get("AMEESH_WEEKLY_PROJECT")
-                   or "").strip() or None
+        from . import canon as canon_mod, host_idle
+        try:
+            canons = canon_mod.load_configured(cfg)
+        except Exception:  # noqa: BLE001 - sans canon : ni projet ni hôte de services
+            canons = []
+        project = ((args.project or os.environ.get("AMEESH_WEEKLY_PROJECT")
+                    or "").strip() or followed_project(canons))
         result = send(db, auditor=agent, now=now, project=project,
+                      services=host_idle.service_hosts(canons),
                       dry_run=args.dry_run)
         report = {"schema": SCHEMA, "auditor": agent,
                   "sent": bool(result and result.get("mail_id")),
