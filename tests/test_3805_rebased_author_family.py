@@ -86,6 +86,13 @@ class _RebaseFixture(PgTestCase):
         if keep_original:
             self.repo.git("branch", "-f", "keep-original", self.original)
         self.repo.git("checkout", "-q", "-B", "main", self.base)
+        if not keep_original:
+            # #11747 : la branche initiale portait encore l'original ; un
+            # original atteignable et attribué à A garde sa provenance.
+            for ref in self.repo.git("for-each-ref", "--format=%(refname:short)",
+                                     "--contains", self.original,
+                                     "refs/heads").split():
+                self.repo.git("branch", "-D", ref)
         self.repo.write("src/ameesh/other.py", "base 2\n")
         new_base = self.repo.commit("base 2")
         self.repo.write("src/ameesh/work.py", text)
