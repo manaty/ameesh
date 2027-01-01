@@ -1,21 +1,27 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#11707 — le relevé hebdomadaire de l'auditeur à l'owner (canon §4).
 
-Trois chiffres, une fois par semaine ISO (UTC), sur la semaine écoulée
-``[lundi - 7 j, lundi)`` :
+Les trois chiffres du canon §4, une fois par semaine ISO (UTC), sur la
+semaine écoulée ``[lundi - 7 j, lundi)``, et les tours sans lot des pilotes :
 
-* **lots ouverts par projet** : les lots ouverts à l'envoi, hors suivis
-  (#8194) et véhicules de paquet (#10969), par projet (`projects.lot_project`) ;
-* **part de la gouvernance dans la valeur des tours** : la dépense des tours
-  (`turn_costs.usd`, hors tours annulés) des agents dont la fiche déclare un
-  rôle de gouvernance (orchestrateur, conception, auditeur) ou qui sont
-  l'avatar d'un humain (`releve: preference`), sur la dépense de tous les
-  tours ;
-* **heures d'hôtes allumés sans travail** : par hôte, les tranches de 10 min
-  où l'hôte a publié (`host_resource_slots`) sans qu'aucun agent placé sur lui
-  n'ait un tour qui la recouvre, comptées seulement par séries d'au moins
-  30 min (canon §4 : burst sans travail 30 min). Le placement lu est celui du
-  registre à l'envoi.
+1. **éléments de la feuille de route passés en prod** : source à venir
+   (#11734), le relevé le dit tant qu'elle manque ;
+2. **part des lots livrés qui servent le projet suivi** : les lots en état
+   livré dont le premier jalon `merged` non annulé tombe dans la semaine, hors
+   suivis (#8194) et véhicules de paquet (#10969), par projet
+   (`projects.lot_project`). Aucun projet n'est nommé en dur : sans `--project`,
+   la ligne donne la part de chaque projet ; avec, le projet nommé vient en
+   tête ;
+3. **heures d'hôte allumé sans tour** : par hôte, les tranches de 10 min où
+   l'hôte a publié (`host_resource_slots`) sans qu'aucun agent placé sur lui
+   n'ait un tour qui la recouvre, comptées seulement par séries d'au moins
+   30 min (canon §4 : burst sans travail 30 min). Le placement lu est celui du
+   registre à l'envoi ;
+4. **tours sans lot des pilotes** (mesh-design, #275868) : la dépense des tours
+   (`turn_costs.usd`, hors tours annulés) sans `work_item_id` des agents qui
+   portent un rôle de gouvernance (orchestrateur, conception, auditeur) ou qui
+   sont l'avatar d'un humain (`releve: preference`), par agent, et leur part de
+   la dépense de tous les tours (cible du canon : gouvernance ≤ 25 %).
 
 Le relevé part de `ameesh auditor hebdo`, que la minuterie du lundi de
 l'auditeur (`ameesh-auditeur-hebdo`, sous son bail élu) lance ; code et non
@@ -57,8 +63,26 @@ def week_of(now: float) -> tuple[str, float]:
     return "%04d-W%02d" % (year, week), start
 
 
-def open_lots_by_project(lots) -> dict:
-    """`{projet: nombre}` des lots ouverts, hors suivis et véhicules."""
+#: #11734 : la source du chiffre 1 (éléments de plan en prod) n'existe pas encore
+PLAN_SOURCE_LOT = 11734
+
+
+def delivered_lots(db, since: float, until: float) -> list:
+    """Les lots livrés dont le premier `merged` non annulé est dans la fenêtre."""
+    return db.query(
+        "SELECT w.id, w.type, w.app, w.workstream, w.assignee, w.source,"
+        "       w.branch, w.title"
+        "  FROM work_items w"
+        "  JOIN (SELECT work_item_id, min(at) AS at FROM work_item_milestones"
+        "         WHERE kind = 'merged' AND annulled IS NOT TRUE"
+        "         GROUP BY work_item_id) m ON m.work_item_id = w.id"
+        " WHERE w.state = 'delivered'"
+        "   AND m.at >= to_timestamp(%s) AND m.at < to_timestamp(%s)",
+        (float(since), float(until))) or []
+
+
+def delivered_by_project(lots) -> dict:
+    """`{projet: nombre}` des lots livrés, hors suivis et véhicules."""
     from . import file_decoupage, projects
     out: dict = {}
     for lot in lots or ():
@@ -83,22 +107,26 @@ def governance_names(db) -> list:
     return [row["name"] for row in rows or ()]
 
 
-def governance_share(db, since: float, until: float, names) -> dict:
-    """`{"governance_usd", "total_usd", "share"}` des tours de la fenêtre ;
-    `share` vaut None sans dépense."""
+def pilot_turns_without_lot(db, since: float, until: float, names) -> dict:
+    """`{"by_agent": {agent: usd}, "usd", "total_usd", "share"}` des tours sans
+    lot des pilotes sur la fenêtre ; `share` vaut None sans dépense."""
     rows = db.query(
-        "SELECT coalesce(sum(usd) FILTER (WHERE agent = ANY(%s::text[])), 0)::float8"
-        "       AS governance,"
-        "       coalesce(sum(usd), 0)::float8 AS total"
-        "  FROM turn_costs"
+        "SELECT agent, coalesce(sum(usd), 0)::float8 AS usd FROM turn_costs"
         " WHERE recorded_at >= to_timestamp(%s) AND recorded_at < to_timestamp(%s)"
-        "   AND void_reason IS NULL",
-        (list(names or ()), float(since), float(until)))
-    row = (rows or [{}])[0]
-    governance = float(row.get("governance") or 0.0)
-    total = float(row.get("total") or 0.0)
-    return {"governance_usd": round(governance, 2), "total_usd": round(total, 2),
-            "share": round(governance / total, 3) if total > 0 else None}
+        "   AND void_reason IS NULL AND work_item_id IS NULL"
+        "   AND agent = ANY(%s::text[])"
+        " GROUP BY agent ORDER BY 2 DESC, agent",
+        (float(since), float(until), list(names or ())))
+    total = db.query(
+        "SELECT coalesce(sum(usd), 0)::float8 AS total FROM turn_costs"
+        " WHERE recorded_at >= to_timestamp(%s) AND recorded_at < to_timestamp(%s)"
+        "   AND void_reason IS NULL", (float(since), float(until)))
+    by_agent = {row["agent"]: round(float(row["usd"] or 0.0), 2)
+                for row in rows or () if float(row["usd"] or 0.0) > 0}
+    usd = round(sum(by_agent.values()), 2)
+    total_usd = round(float(((total or [{}])[0]).get("total") or 0.0), 2)
+    return {"by_agent": by_agent, "usd": usd, "total_usd": total_usd,
+            "share": round(usd / total_usd, 3) if total_usd > 0 else None}
 
 
 def idle_runs_hours(slots) -> float:
@@ -147,42 +175,61 @@ def idle_host_hours(db, since: float, until: float) -> dict:
             for host, slots in sorted(by_host.items())}
 
 
-def figures(db, now: float) -> dict:
-    """Les trois chiffres de la semaine écoulée (`SCHEMA`)."""
+def figures(db, now: float, *, project: str | None = None) -> dict:
+    """Les chiffres de la semaine écoulée (`SCHEMA`) ; `project` : le projet
+    suivi, mis en tête de la ligne 2 (aucun nom en dur)."""
     week, start = week_of(now)
     since = start - WEEK_S
-    lots = storage.of(db).operations.open_lots_activity(None) or ()
     hosts = idle_host_hours(db, since, start)
     return {
         "schema": SCHEMA, "week": week, "since": since, "until": start,
-        "open_lots": open_lots_by_project(lots),
-        "governance": governance_share(db, since, start, governance_names(db)),
+        "project": project or None,
+        "plan_in_prod": {"source": None, "pending_lot": PLAN_SOURCE_LOT},
+        "delivered": delivered_by_project(delivered_lots(db, since, start)),
         "idle_host_hours": hosts,
         "idle_host_hours_total": round(sum(hosts.values()), 1),
+        "pilot_turns_without_lot": pilot_turns_without_lot(
+            db, since, start, governance_names(db)),
     }
+
+
+def _pct(part, whole) -> str:
+    return "%d %%" % round(100.0 * part / whole) if whole else "—"
 
 
 def body_of(fig: dict) -> str:
     def day(ts):
         return dt.datetime.fromtimestamp(float(ts), dt.timezone.utc).strftime("%d/%m")
-    lots = fig.get("open_lots") or {}
-    gov = fig.get("governance") or {}
-    share = gov.get("share")
+    delivered = fig.get("delivered") or {}
+    total = sum(delivered.values())
+    project = fig.get("project")
+    order = sorted(delivered, key=lambda p: (p != project, -delivered[p], p))
+    if project and project not in delivered:
+        order.insert(0, project)
+    shares = ", ".join("%s %s (%d)" % (p, _pct(delivered.get(p, 0), total),
+                                       delivered.get(p, 0)) for p in order)
     hosts = fig.get("idle_host_hours") or {}
+    pilots = fig.get("pilot_turns_without_lot") or {}
+    share = pilots.get("share")
     return "\n".join([
         "Relevé hebdomadaire %s (canon §4, #11707), du %s au %s (UTC) :" % (
             fig["week"], day(fig["since"]), day(fig["until"])),
-        "1. Lots ouverts par projet : %s (total %d)." % (
-            ", ".join("%s %d" % kv for kv in lots.items()) or "aucun",
-            sum(lots.values())),
-        "2. Part de la gouvernance dans la valeur des tours : %s (%.2f USD sur %.2f)."
-        % ("%d %%" % round(100 * share) if share is not None else "sans tour",
-           gov.get("governance_usd") or 0.0, gov.get("total_usd") or 0.0),
-        "3. Heures d'hôtes allumés sans travail (séries de 30 min ou plus) : "
+        "1. Éléments de la feuille de route passés en prod : source à venir (#%d)."
+        % int((fig.get("plan_in_prod") or {}).get("pending_lot") or PLAN_SOURCE_LOT),
+        "2. Part des lots livrés par projet : %s (total %d)." % (
+            shares or "aucun lot livré", total),
+        "3. Heures d'hôte allumé sans tour (séries de 30 min ou plus) : "
         "%.1f h%s." % (fig.get("idle_host_hours_total") or 0.0,
                        (" (%s)" % ", ".join("%s %.1f h" % kv for kv in hosts.items()
                                            if kv[1] > 0))
                        if any(v > 0 for v in hosts.values()) else ""),
+        "Tours sans lot des pilotes : %.2f USD, %s du coût des tours (%.2f USD)%s." % (
+            pilots.get("usd") or 0.0,
+            "%d %%" % round(100 * share) if share is not None else "sans tour",
+            pilots.get("total_usd") or 0.0,
+            (" : %s" % ", ".join("%s %.2f" % kv
+                                 for kv in (pilots.get("by_agent") or {}).items()))
+            if pilots.get("by_agent") else ""),
     ])
 
 
@@ -204,7 +251,7 @@ def owner_recipient(db, auditor: str) -> str | None:
 
 
 def send(db, *, auditor: str, now: float, recipient: str | None = None,
-         dry_run: bool = False) -> dict | None:
+         project: str | None = None, dry_run: bool = False) -> dict | None:
     """Envoie le relevé de la semaine s'il n'est pas déjà parti. Rend
     `{"week", "recipient", "mail_id", "figures"}`, ou None (déjà envoyé, ou
     pas de destinataire)."""
@@ -216,7 +263,7 @@ def send(db, *, auditor: str, now: float, recipient: str | None = None,
     if not storage.is_remote(db) and storage.of(db).mailbox.by_idempotency_key(
             auditor, recipient, key) is not None:
         return None
-    fig = figures(db, now)
+    fig = figures(db, now, project=project)
     if dry_run:
         return {"week": week, "recipient": recipient, "mail_id": None,
                 "figures": fig, "dry_run": True}
@@ -253,6 +300,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--agent", default="",
                         help="auditor name (default: AMEESH_ROLE, else the unique "
                              "agent whose card declares the auditor role)")
+    parser.add_argument("--project", default="",
+                        help="the followed project, first on the delivered-lots line "
+                             "(default: AMEESH_WEEKLY_PROJECT; none: every project)")
     parser.add_argument("--dry-run", action="store_true",
                         help="compute and print, without mail")
     parser.add_argument("--json", action="store_true", help="machine-readable report")
@@ -280,7 +330,10 @@ def main(argv: list | None = None) -> int:
             return 0
         now = float(db.query(
             "select extract(epoch from clock_timestamp())::float8 as ts")[0]["ts"])
-        result = send(db, auditor=agent, now=now, dry_run=args.dry_run)
+        project = (args.project or os.environ.get("AMEESH_WEEKLY_PROJECT")
+                   or "").strip() or None
+        result = send(db, auditor=agent, now=now, project=project,
+                      dry_run=args.dry_run)
         report = {"schema": SCHEMA, "auditor": agent,
                   "sent": bool(result and result.get("mail_id")),
                   "weekly": result}

@@ -126,15 +126,33 @@ class WeeklyFiguresTest(unittest.TestCase):
                  + [(20 * s, False), (21 * s, False)])
         self.assertAlmostEqual(weekly.idle_runs_hours(slots), 1.0)
 
-    def test_body_names_the_three_figures(self):
-        body = weekly.body_of({
-            "week": "2026-W53", "since": 0.0, "until": 7 * 86400.0,
-            "open_lots": {"ameesh": 26, "nexlink": 22},
-            "governance": {"share": 0.53, "governance_usd": 53.0, "total_usd": 100.0},
-            "idle_host_hours": {"h1": 2.5, "h2": 0.0}, "idle_host_hours_total": 2.5})
-        self.assertIn("ameesh 26, nexlink 22 (total 48)", body)
-        self.assertIn("53 %", body)
+    FIG = {"week": "2026-W53", "since": 0.0, "until": 7 * 86400.0,
+           "plan_in_prod": {"source": None, "pending_lot": 11734},
+           "delivered": {"alpha": 75, "beta": 25},
+           "idle_host_hours": {"h1": 2.5, "h2": 0.0}, "idle_host_hours_total": 2.5,
+           "pilot_turns_without_lot": {"by_agent": {"p1": 30.0, "p2": 4.0},
+                                       "usd": 34.0, "total_usd": 100.0,
+                                       "share": 0.34}}
+
+    def test_body_names_the_canon_figures_and_pilot_turns(self):
+        body = weekly.body_of(dict(self.FIG, project=None))
+        self.assertIn("source à venir (#11734)", body)
+        self.assertIn("alpha 75 % (75), beta 25 % (25) (total 100)", body)
         self.assertIn("2.5 h (h1 2.5 h)", body)
+        self.assertIn("34.00 USD, 34 % du coût des tours (100.00 USD) : p1 30.00, "
+                      "p2 4.00", body)
+
+    def test_the_followed_project_comes_first_and_is_never_hard_coded(self):
+        body = weekly.body_of(dict(self.FIG, project="beta"))
+        self.assertIn("beta 25 % (25), alpha 75 % (75)", body)
+        body = weekly.body_of(dict(self.FIG, project="gamma"))
+        self.assertIn("gamma 0 % (0), alpha 75 % (75)", body)
+
+    def test_delivered_lots_skip_follow_ups_and_packet_vehicles(self):
+        lots = [{"id": 1, "app": "alpha"}, {"id": 2, "app": "alpha", "type": "follow-up"},
+                {"id": 3, "app": "beta", "branch": "integration/paquet-h-1"},
+                {"id": 4, "app": "beta"}]
+        self.assertEqual(weekly.delivered_by_project(lots), {"alpha": 1, "beta": 1})
 
 
 class WeeklySendTest(PgTestCase):
@@ -186,7 +204,8 @@ class EventDrivenAuditorTest(unittest.TestCase):
                 mock.patch.object(weekly, "send", return_value={
                     "week": "2027-W01", "recipient": "bureau", "mail_id": 7}) as send:
             self.assertEqual(weekly.main(["--agent", "auditeur"]), 0)
-        send.assert_called_once_with(db, auditor="auditeur", now=1.0, dry_run=False)
+        send.assert_called_once_with(db, auditor="auditeur", now=1.0, project=None,
+                                     dry_run=False)
 
 
 if __name__ == "__main__":
