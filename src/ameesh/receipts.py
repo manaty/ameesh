@@ -2201,6 +2201,18 @@ def _apply_authenticators(lock: RegistryLock, members: list, *, revoke_absent: b
                 protected.add(identity)
                 invalid = True
                 continue
+            if facade == _decision_device.FACADE:
+                # #11666 : une empreinte device-es256 révoquée n'est jamais
+                # réenrôlée, même si l'entrée du canon ne porte plus
+                # `operations` (champ retiré ou fiche antérieure) : la ligne
+                # révoquée ne bloque pas l'INSERT (index partiel actif).
+                revoked = _decision_device.revoked_refusal(
+                    db, approver=approver, fp=record["key_fingerprint"])
+                if revoked:
+                    errors.append("%s (%s): device enrollment refused: %s"
+                                  % (where, _label(approver, *identity), revoked))
+                    protected.add(identity)
+                    continue
             if _decision_device.OPERATION in record["accord_operations"] \
                     and facade == _decision_device.FACADE:
                 # #11666 : refus en dur sans décision owner signée qui cite

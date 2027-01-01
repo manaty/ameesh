@@ -3,6 +3,9 @@
 décision de l'owner (device-es256, opération decision-sign)."""
 from __future__ import annotations
 
+import contextlib
+import dataclasses
+import io
 import os
 import subprocess
 import tempfile
@@ -10,7 +13,8 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from ameesh import canon as canon_mod, decision_device as dd, decisions, storage
+from ameesh import (canon as canon_mod, decision_device as dd, decisions, registry,
+                    storage, work)
 
 from .support import PgTestCase, apply_authenticators
 from .webauthn_soft import SoftDevice
@@ -126,6 +130,35 @@ class RegistryTest(PgTestCase):
         self.assertIsNotNone(self.row()["revoked_ts"])
         self.assertEqual(dd.revoke(self.db, fp, by="human:alice"), [])
 
+    def test_revoked_fingerprint_is_refused_even_without_operations(self):
+        """Revue mty-amh-docs-01 : une fiche resynchronisée sans `operations`
+        (champ retiré ou version antérieure) ne réenrôle jamais une empreinte
+        révoquée : la ligne révoquée ne bloque pas l'INSERT actif."""
+        self.sync(self.entry(), signed_view(self.device))
+        fp = dd.fingerprint(self.device.public_key())
+        dd.revoke(self.db, fp, by="human:alice")
+        result = self.sync(self.entry(decision=None, operations=None))
+        self.assertTrue(any("was revoked" in e for e in result["errors"]),
+                        result["errors"])
+        rows = [r for r in storage.of(self.db).authenticators.registered(
+            approver=ALICE, include_revoked=True)
+            if r["credential_id"] == self.device.credential_id]
+        self.assertEqual(len(rows), 1)
+        self.assertIsNotNone(rows[0]["revoked_ts"])
+        active = [r for r in storage.of(self.db).authenticators.registered(
+            approver=ALICE, include_revoked=False)
+            if r["credential_id"] == self.device.credential_id]
+        self.assertEqual(active, [])
+
+    def test_revoked_rows_lists_command_revocations_for_retry(self):
+        self.sync(self.entry(), signed_view(self.device))
+        fp = dd.fingerprint(self.device.public_key())
+        self.assertEqual(dd.revoked_rows(self.db, fp), [])
+        dd.revoke(self.db, fp, by="human:alice")
+        self.assertEqual(
+            [(row["approver"], row["credential_id"])
+             for row in dd.revoked_rows(self.db, fp)],
+            [(ALICE, self.device.credential_id)])
 
     def test_revoke_then_canon_sync_cycle(self):
         """Revue ameesh-cx2 : révoquer, retirer du canon, resynchroniser."""
@@ -215,6 +248,113 @@ class CanonRemovalTest(unittest.TestCase):
             self.assertNotIn("device:one", shown)
             self.assertIn("pk", shown)
             self.assertEqual(sorted(os.listdir(tmp)), ["clone", "origin.git"])
+
+
+class EnrollCommandTest(PgTestCase):
+    """Revue mty-amh-docs-01 : le défaut de `--human` est l'owner du lot/de la
+    décision (même résolution que `decisions.ask`), jamais l'utilisateur Unix
+    du processus (`human:ameesh` sur un hôte d'agent)."""
+
+    def setUp(self):
+        super().setUp()
+        self.device = SoftDevice()
+        self.ask = mock.Mock(return_value={"id": 77})
+        registry.upsert(self.db, "orch", harness="claude", host=self.cfg.host)
+        self.lot = work.add(self.db, title="enrôlement", assignee="orch")
+        self.cfg = dataclasses.replace(self.cfg, notify={}, humans="")
+
+    def run_cmd(self, argv, *, cfg=None):
+        db = self.db
+
+        class Proxy:
+            def __getattr__(self, name):
+                return getattr(db, name)
+
+            def close(self):
+                pass
+
+        binding = SimpleNamespace(ok=True, name="orch", reason="")
+        out = io.StringIO()
+        with mock.patch("ameesh.db.open_db", return_value=Proxy()), \
+                mock.patch("ameesh.identity.resolve_binding", return_value=binding), \
+                mock.patch("ameesh.decisions.ask", self.ask), \
+                mock.patch.object(decisions, "current_human",
+                                  side_effect=AssertionError("Unix user read")), \
+                contextlib.redirect_stdout(out):
+            return dd.cmd_enroll(cfg or self.cfg, argv)
+
+    def argv(self, *extra):
+        return ["--public-key", self.device.public_key(),
+                "--credential-id", self.device.credential_id, *extra]
+
+    def approver(self):
+        self.ask.assert_called_once()
+        return dd.parse_declaration(self.ask.call_args.kwargs["question"])["approver"]
+
+    def test_default_owner_comes_from_the_lot_card_not_the_unix_user(self):
+        packages = storage.of(self.db).packages
+        packages.upsert({"id": "E1", "kind": "epic", "title": "epic",
+                         "responsible": "human:smichea", "canon_ref": "plan/e1.md",
+                         "team": "ameesh"})
+        self.db.execute("UPDATE work_items SET package_id = 'E1' WHERE id = %s",
+                        (self.lot["id"],))
+        self.db.execute("UPDATE agent_registry SET responsible = %s WHERE name = 'orch'",
+                        ("human:other",))
+        self.assertEqual(self.run_cmd(self.argv("--lot", str(self.lot["id"]))), 0)
+        self.assertEqual(self.approver(), "human:smichea")
+
+    def test_new_lot_default_owner_comes_from_request_owner(self):
+        self.db.execute("UPDATE agent_registry SET responsible = %s WHERE name = 'orch'",
+                        ("human:smichea",))
+        self.assertEqual(self.run_cmd(self.argv("--new-lot", "DEC-1")), 0)
+        self.assertEqual(self.approver(), "human:smichea")
+
+    def test_explicit_human_overrides_the_resolution(self):
+        self.assertEqual(
+            self.run_cmd(self.argv("--human", "human:bob",
+                                   "--lot", str(self.lot["id"]))), 0)
+        self.assertEqual(self.approver(), "human:bob")
+
+    def test_no_resolvable_owner_refuses_and_asks_for_human(self):
+        self.db.execute("UPDATE agent_registry SET responsible = NULL WHERE name = 'orch'")
+        with self.assertRaises(dd.DeviceError) as caught:
+            self.run_cmd(self.argv("--lot", str(self.lot["id"])))
+        self.assertIn("--human", str(caught.exception))
+        self.ask.assert_not_called()
+
+
+class RevokeCommandTest(unittest.TestCase):
+    """Revue ameesh-cx2/mty-amh-docs-01 : un échec de la PR du canon après la
+    révocation du registre se retente au prochain `decide device revoke`."""
+
+    def test_revoke_retries_canon_removal_after_a_failed_pr(self):
+        fp = "ab" * 32
+        rows = [{"id": 3, "approver": ALICE, "credential_id": "device:one",
+                 "canon": ""}]
+        calls = []
+
+        def propose(cfg, row, fingerprint):
+            calls.append((row["credential_id"], fingerprint))
+            if len(calls) == 1:
+                raise dd.DeviceError("git push failed")
+            return {"status": "proposed", "branch": "device-revoke/abababababababab",
+                    "path": "members/alice.md", "pr": "https://example.invalid/pr/1"}
+
+        db = mock.Mock()
+        with mock.patch("ameesh.db.open_db", return_value=db), \
+                mock.patch.object(dd, "revoke", return_value=[]), \
+                mock.patch.object(dd, "revoked_rows", return_value=rows), \
+                mock.patch.object(dd, "propose_canon_removal", side_effect=propose), \
+                mock.patch.object(decisions, "current_human", return_value=ALICE), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with contextlib.redirect_stdout(io.StringIO()):
+                first = dd.cmd_revoke(object(), [fp])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                second = dd.cmd_revoke(object(), [fp])
+        self.assertEqual((first, second), (1, 0))
+        self.assertEqual(calls, [("device:one", fp), ("device:one", fp)])
+        self.assertIn("already revoked", out.getvalue())
 
 
 class PureTest(unittest.TestCase):

@@ -142,6 +142,17 @@ def _revoked_before(db, approver: str, fp: str) -> bool:
                and row.get("revoked_reason") == REVOKED_REASON for row in rows)
 
 
+def revoked_refusal(db, *, approver: str, fp: str) -> str | None:
+    """Raison du refus si cette empreinte `device-es256` a été révoquée, sinon
+    None. Indépendant des opérations déclarées par l'entrée du canon : une
+    clé révoquée n'est jamais réenrôlée, même si la fiche ne porte plus
+    `operations` (champ retiré ou version antérieure)."""
+    if _revoked_before(db, approver, fp):
+        return ("fingerprint sha256:%s was revoked (decide device revoke): never "
+                "re-enrolled, enroll a new device key" % fp)
+    return None
+
+
 def enrollment_refusal(db, *, approver: str, credential_id: str, fp: str,
                        decision_id) -> str | None:
     """None si la décision `decision_id` prouve l'enrôlement de CETTE clé
@@ -149,9 +160,9 @@ def enrollment_refusal(db, *, approver: str, credential_id: str, fp: str,
     from . import decisions
     if type(decision_id) is not int or decision_id <= 0:
         return "no enrollment_decision cited (signed decision %s expected)" % MARKER
-    if _revoked_before(db, approver, fp):
-        return ("fingerprint sha256:%s was revoked (decide device revoke): never "
-                "re-enrolled, enroll a new device key" % fp)
+    refusal = revoked_refusal(db, approver=approver, fp=fp)
+    if refusal:
+        return refusal
     view = decisions.get(db, decision_id)
     if view is None:
         return "enrollment decision #%d not found" % decision_id
@@ -237,6 +248,24 @@ def revoke(db, fp: str, *, by: str) -> list[dict]:
                              "credential_id": row["credential_id"],
                              "canon": row.get("canon") or "", "by": by})
     return done
+
+
+def revoked_rows(db, fp: str) -> list[dict]:
+    """Lignes `device-es256` de cette empreinte déjà révoquées par
+    `decide device revoke` : candidates au nouveau essai de retrait du canon
+    après un échec de PR (un second `revoke` ne retrouve aucune ligne active)."""
+    fp = normalize_fingerprint(fp)
+    out = []
+    for row in storage.of(db).authenticators.registered(
+            approver=None, include_revoked=True):
+        if row.get("facade") != FACADE or row.get("key_fingerprint") != fp:
+            continue
+        if row.get("revoked_ts") is None or row.get("revoked_reason") != REVOKED_REASON:
+            continue
+        out.append({"id": int(row["id"]), "approver": row["approver"],
+                    "credential_id": row["credential_id"],
+                    "canon": row.get("canon") or ""})
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -363,6 +392,25 @@ USAGE = ("usage: ameesh decide device enroll --public-key B64 --credential-id ID
          "        ameesh decide device revoke <sha256 fingerprint> [--json]")
 
 
+def _enroll_owner(cfg, db, *, requester: str, lot: str | None) -> str | None:
+    """L'owner humain visé par la décision d'enrôlement, résolu comme le fait
+    `decisions.ask` (fiche du plan, responsable de l'agent, defaut, humain
+    unique) — jamais l'utilisateur Unix du processus, qui vaut `human:ameesh`
+    sur un hôte d'agent. None si aucune source ne le détermine."""
+    from . import assignments, decisions, registry
+    requester_row = registry.get(db, requester)
+    item = {}
+    if lot is not None:
+        try:
+            item = assignments.resolve_lot(db, lot)
+        except assignments.AssignmentError as exc:
+            raise DeviceError(str(exc)) from exc
+        if item is None:
+            raise DeviceError("work item %s not found" % lot)
+    owner, _source = decisions.resolve_owner(cfg, db, requester_row, item)
+    return owner
+
+
 def cmd_enroll(cfg, argv: list[str]) -> int:
     from . import db as db_mod, decisions, identity
     parser = argparse.ArgumentParser(prog="ameesh decide device enroll")
@@ -370,7 +418,8 @@ def cmd_enroll(cfg, argv: list[str]) -> int:
                         help="device P-256 public key (base64url, SEC1 or COSE_Key)")
     parser.add_argument("--credential-id", required=True, help="device credential id")
     parser.add_argument("--human", default=None,
-                        help="the key's human (human:NAME); default: the decision owner")
+                        help="the key's human (human:NAME); default: the owner of the "
+                             "lot/decision (resolved like the request itself)")
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--lot", default=None)
     target.add_argument("--new-lot", default=None)
@@ -382,9 +431,15 @@ def cmd_enroll(cfg, argv: list[str]) -> int:
         binding = identity.resolve_binding(cfg, db)
         if not binding.ok:
             raise DeviceError("unbound requester (%s)" % (binding.reason or "no identity"))
-        human = args.human or decisions.current_human()
-        if not human.startswith("human:"):
-            human = "human:" + human
+        human = args.human
+        if human:
+            if not human.startswith("human:"):
+                human = "human:" + human
+        else:
+            human = _enroll_owner(cfg, db, requester=binding.name, lot=args.lot)
+            if not human:
+                raise DeviceError(
+                    "cannot determine the decision owner: pass --human human:NAME")
         view = decisions.ask(
             cfg, db, requester=binding.name, question=question(human, args.credential_id, fp),
             options=OPTIONS, lot=args.lot, new_lot=args.new_lot, recommend=None,
@@ -415,26 +470,38 @@ def cmd_revoke(cfg, argv: list[str]) -> int:
     fp = normalize_fingerprint(args.fingerprint)
     db = db_mod.open_db(cfg)
     try:
-        done = revoke(db, fp, by=decisions.current_human())
+        rows = revoke(db, fp, by=decisions.current_human())
+        retried = False
+        if not rows:
+            # #11666 (revue cx2/docs-01) : si le retrait du canon a échoué
+            # après la révocation du registre, un nouvel appel ne trouve plus
+            # de ligne active ; les lignes déjà révoquées par cette commande
+            # restent candidates au retrait jusqu'à ce qu'il aboutisse.
+            rows = revoked_rows(db, fp)
+            retried = bool(rows)
     finally:
         db.close()
     # le registre est révoqué d'abord (effet immédiat) ; le canon ensuite
     failed = False
-    for row in done:
+    for row in rows:
         try:
             row["canon"] = propose_canon_removal(cfg, row, fp)
         except (DeviceError, OSError, subprocess.SubprocessError) as exc:
             row["canon"] = {"status": "error", "error": str(exc)}
             failed = True
     if args.json:
-        print(json.dumps(done, ensure_ascii=False, indent=2))
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
         return 1 if failed else 0
-    if not done:
+    if not rows:
         print("no active device key with this fingerprint (already revoked or unknown)")
         return 0
-    for row in done:
-        print("revoked #%d %s %s: no further decision signature is accepted"
-              % (row["id"], row["approver"], row["credential_id"]))
+    for row in rows:
+        if retried:
+            print("device key already revoked #%d %s %s; retrying canon removal"
+                  % (row["id"], row["approver"], row["credential_id"]))
+        else:
+            print("revoked #%d %s %s: no further decision signature is accepted"
+                  % (row["id"], row["approver"], row["credential_id"]))
         canon = row["canon"]
         if canon["status"] == "proposed":
             print("canon: removal proposed in %s (%s): merged by the canon's review, "
