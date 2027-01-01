@@ -379,7 +379,8 @@ _LOT_HARNESSES_SQL = (
 
 
 def lot_harnesses(worker, lot) -> set | None:
-    """#11731 : les harnais tracés de l'auteur sur `lot`, None si illisible."""
+    """#11731 : les harnais tracés de l'auteur sur `lot`, None si illisible
+    ou si une trace n'a pas de harnais."""
     db = worker.db
     if db is None or storage.is_remote(db):
         return None
@@ -390,7 +391,10 @@ def lot_harnesses(worker, lot) -> set | None:
     except Exception as exc:  # noqa: BLE001 - trace illisible : doute
         _log("[%s] lot #%s harnesses unreadable (%s)" % (worker.name, lot, exc))
         return None
-    return {str(r.get("harness") or "").strip() for r in rows} - {""}
+    seen = {str(r.get("harness") or "").strip() for r in rows}
+    # avis B d'ameesh-cx2 : une session mise de côté sans harnais a une
+    # origine inconnue, pas une première session
+    return None if "" in seen else seen
 
 
 def lot_switch_refusal(worker, lot, harness: str) -> str:

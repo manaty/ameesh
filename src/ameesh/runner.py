@@ -6800,13 +6800,24 @@ class AgentWorker(threading.Thread):
             raise
         except Exception:  # noqa: BLE001 - comptes illisibles : harnais propre
             compte = None
+        lot = str((self.agent or {}).get("session_work_item") or "").strip() or None
+        if lot is not None and not self._lot_authored(lot):
+            lot = None
         if account_turn.borrow_forfait(self, harness=harness, account=compte,
-                                       underused=False, probe=True):
+                                       underused=False, probe=True, lot=lot):
             return ""
+        # #11731 : la session vivante d'un lot de l'auteur ne repart pas sous
+        # le harnais propre s'il ajoutait une famille qui la rendrait
+        # irrelisable ; elle attend son forfait
+        refus = lot and account_turn.lot_switch_refusal(
+            self, lot, account_turn.own_harness(self))
         account_turn.release_forfait(
-            self, "forfait %s no longer under its non-critical threshold" % harness,
+            self, "lot #%s waits for its forfait: %s" % (lot, refus) if refus
+            else "forfait %s no longer under its non-critical threshold" % harness,
             harness=harness)
         self._account = self._own_account
+        if refus:
+            return "lot #%s waits for forfait %s: %s (#11731)" % (lot, harness, refus)
         return raison
 
     def _forfait_route(self, lot) -> bool:

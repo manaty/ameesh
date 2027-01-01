@@ -65,6 +65,15 @@ class LotSensibleTest(_Famille):
         self.assertIsNone(worker._borrowed)
         self.assertTrue(worker._budget_paused)
 
+    def test_session_mise_de_cote_sans_harnais_pas_de_bascule(self):
+        """Avis B d'ameesh-cx2 : origine inconnue, pas une première session."""
+        worker = self.prepare()
+        lot = self.lot("dev1")
+        self.db.execute("INSERT INTO agent_lot_sessions (agent, work_item_id, session_id)"
+                        " VALUES ('dev1', %s, 'session')", (lot,))
+        self.assertIsNone(account_turn.lot_harnesses(worker, lot))
+        self.assertTrue(account_turn.lot_switch_refusal(worker, lot, "codex"))
+
     def test_trace_illisible_pas_de_bascule(self):
         worker = self.prepare()
         lot = self.lot("dev1")
@@ -95,3 +104,35 @@ class LotLegerTest(_Famille):
         self.commit(lot, "deepseek")
         with self.classe():
             self.assertEqual(account_turn.lot_switch_refusal(worker, lot, "deepseek"), "")
+
+
+class SessionVivanteTest(_Famille):
+    """`_forfait_keep` : la session vivante d'un lot sensible commencé sous un
+    forfait ne repart pas sous le harnais propre au seuil du forfait."""
+
+    def session_sous_codex(self, lot):
+        worker = self.worker()
+        self.collegue()
+        worker.write_session_file("session-codex")
+        worker._state_note("session_harness", "codex")
+        worker.agent["session_work_item"] = str(lot)
+        return worker
+
+    def test_au_seuil_la_session_attend_son_forfait(self):
+        lot = self.lot("dev1")
+        self.commit(lot, "codex")
+        worker = self.session_sous_codex(lot)
+        with mock.patch.object(account_turn, "borrow_forfait", return_value=False), \
+                self.classe():
+            self.assertFalse(worker.budget_ok())
+        self.assertIsNone(worker._borrowed)
+        self.assertIn("waits for forfait codex", worker._budget_fresh)
+
+    def test_lot_leger_au_seuil_retour_au_harnais_propre(self):
+        lot = self.lot("dev1")
+        self.commit(lot, "codex")
+        worker = self.session_sous_codex(lot)
+        with mock.patch.object(account_turn, "borrow_forfait", return_value=False), \
+                self.classe(lot_class.LIGHT):
+            self.assertTrue(worker.budget_ok())
+        self.assertEqual(worker.turn_harness(), "deepseek")
