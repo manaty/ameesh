@@ -108,6 +108,8 @@ def comparer_topologie(topologie: dict, noeuds: list) -> list:
         ecarts.append("primaires d'EP8.3 : %s (un seul attendu)"
                       % (",".join(primaires) or "aucun"))
     elif primaires[0] in patroni and patroni[primaires[0]]["nofailover"]:
+        # #11658 : prouvé au banc (hub-primaire.sh reelle) ; le plan de
+        # rechange rend le hub candidat et primaire préféré.
         ecarts.append("primaire d'EP8.3 %s : nofailover interdit son adoption comme leader Patroni"
                       % primaires[0])
     return ecarts
