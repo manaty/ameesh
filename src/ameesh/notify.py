@@ -5747,7 +5747,8 @@ class Notifier:
         if not hasattr(self.sender, "channel_state"):
             return
         capable = {}
-        for channel in self.ncfg.channels.values():
+        # configuration minimale (sans `channels`) : aucun canal, rien à publier
+        for channel in (getattr(self.ncfg, "channels", None) or {}).values():
             provider = channel_provider(channel.kind)
             publish = getattr(provider, "publish_decisions", None)
             enabled = getattr(provider, "decisions_enabled", None)
