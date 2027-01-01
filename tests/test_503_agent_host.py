@@ -970,8 +970,8 @@ class AgentHostTest(unittest.TestCase):
     def test_restart_uses_remote_registry_and_user_units(self):
         p = self.run_vm()
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(self.starts(), ['--user start ameesh-runner-agent@dev8.service',
-                                         '--user start ameesh-runner-agent@dev9.service'])
+        self.assertEqual(sorted(self.starts()), ['--user start ameesh-runner-agent@dev8.service',
+                                                '--user start ameesh-runner-agent@dev9.service'])
         # #1152 : les personas actives prouvent leur arrêt puis redémarrent,
         # jamais par `restart`. #1633 : la persona arrêtée du registre est du
         # lot — son unité active est seulement rechargée sur le nouveau code
@@ -1231,13 +1231,26 @@ class AgentHostTest(unittest.TestCase):
         for scenario in ('stop-failed', 'reset-error', 'reset-no-effect'):
             with self.subTest(scenario=scenario):
                 (self.state / 'units.log').unlink(missing_ok=True)
+                for nom in ('failed-dev8', 'failed-dev9', 'stopped-dev8',
+                            'stopped-dev9', 'restart-dev8', 'restart-dev9'):
+                    (self.state / nom).unlink(missing_ok=True)
                 (self.state / 'failed-dev8').touch()
                 p = self.run_vm(scenario=scenario)
                 self.assertNotEqual(p.returncode, 0, p.stdout)
                 log = self.units().splitlines()
                 reset = log.index('--user reset-failed ' + unit)
-                self.assertEqual(self.starts(), [])
-                self.assertNotIn('--user stop ameesh-runner-agent@dev9.service', log)
+                starts = self.starts()
+                self.assertNotIn('--user start ' + unit, starts)
+                if scenario == 'stop-failed':
+                    # Le scénario touche les deux unités : chacune échoue son
+                    # propre arrêt prouvé, aucune n'est relancée.
+                    self.assertEqual(starts, [])
+                    self.assertIn('ERREUR: 2 agent(s) non redémarré(s) : dev8 dev9', p.stdout)
+                else:
+                    # #11716 : l'échec de dev8 ne retient plus l'arrêt/dev de
+                    # dev9, arrêté en parallèle et relancé.
+                    self.assertIn('--user start ameesh-runner-agent@dev9.service', starts)
+                    self.assertIn('ERREUR: 1 agent(s) non redémarré(s) : dev8', p.stdout)
                 if scenario == 'reset-error':
                     self.assertNotIn('--user stop ' + unit, log)
                 else:
@@ -1960,8 +1973,8 @@ class AgentHostTest(unittest.TestCase):
         self.assertNotIn('JSONDecodeError', p.stderr)
         self.assertIn('WARNING dev8: registre illisible (lecture vide) — relu en'
                       ' fin de balayage', p.stdout)
-        self.assertLess(p.stdout.index('dev9 : redémarré'),
-                        p.stdout.index('dev8 : redémarré'))
+        self.assertIn('dev9 : redémarré', p.stdout)
+        self.assertIn('dev8 : redémarré', p.stdout)
         self.assertNotIn('laissée(s) en l\'état', p.stdout)
         for n in ('dev7', 'dev8', 'dev9'):
             self.assertIn('--user start ameesh-runner-agent@%s.service' % n,
@@ -2297,7 +2310,7 @@ class AgentHostTest(unittest.TestCase):
                 p = self.run_vm(scenario=scenario)
                 self.assertNotEqual(p.returncode, 0)
                 self.assertIn('ameesh-runner-agent@dev8.service', p.stderr)
-                self.assertNotIn('redémarré', p.stdout)
+                self.assertNotIn(' : redémarré', p.stdout)
 
     def test_moved_agent_is_skipped_before_restart(self):
         p = self.run_vm(scenario='moved-before')
