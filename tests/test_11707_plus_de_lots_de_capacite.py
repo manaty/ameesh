@@ -15,6 +15,7 @@ from __future__ import annotations
 import datetime as dt
 import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -105,6 +106,37 @@ class PlanAlertTest(unittest.TestCase):
         alerts = fd.plan_alerts(None, self.LISTING, [], canon_error="OSError: boom")
         self.assertEqual(sorted(a["project"] for a in alerts), ["ameesh", "nexlink"])
         self.assertTrue(all("unreadable" in a["detail"] for a in alerts))
+
+    def test_an_index_document_under_plan_is_a_plan(self):
+        # #11707 (mty-amh-impl-08) : plan/nexlink/ ne tient qu'un index.md de
+        # type Index ; le lire au commit de la source, pas seulement les fiches.
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            def git(*args):
+                return subprocess.run(["git", "-C", tmp, *args], check=True,
+                                      capture_output=True, text=True).stdout.strip()
+            git("init", "-q")
+            (Path(tmp) / "plan" / "nexlink").mkdir(parents=True)
+            (Path(tmp) / "plan" / "nexlink" / "index.md").write_text(
+                "---\ntype: Index\n---\n", encoding="utf-8")
+            git("add", ".")
+            git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "plan")
+            source = SimpleNamespace(member="home", mode="git", repo=tmp,
+                                     directory=tmp, prefix="", commit=git("rev-parse", "HEAD"))
+            canon = SimpleNamespace(packages=[], sources=[source])
+            self.assertEqual(fd.plan_state([canon], "nexlink"), ("present", ""))
+            self.assertEqual(fd.plan_state([canon], "ameesh"), ("absent", ""))
+            alerts = fd.plan_alerts(None, self.LISTING, [canon])
+            self.assertEqual([a["project"] for a in alerts], ["ameesh"])
+
+    def test_an_unreadable_source_is_said_unreadable(self):
+        source = SimpleNamespace(member="home", mode="git", repo="/nonexistent/canon",
+                                 directory="", prefix="", commit="0" * 40)
+        canon = SimpleNamespace(packages=[], sources=[source])
+        state, detail = fd.plan_state([canon], "nexlink")
+        self.assertEqual(state, "unreadable")
+        self.assertIn("home:", detail)
 
     def test_no_canon_configured_says_nothing(self):
         self.assertEqual(fd.plan_alerts(None, self.LISTING, []), [])

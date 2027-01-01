@@ -1726,16 +1726,48 @@ def _retired_files(directory: Path) -> list:
             for suffix in (".timer", ".service") if (directory / (unit + suffix)).exists()]
 
 
+#: `systemctl is-active` states of a unit that still runs or may fire again
+_RUNNING_STATES = ("active", "activating", "reloading")
+
+
+def _retired_running(timer: str) -> bool:
+    """#11707: is the retired ``timer`` still active in systemd, with or
+    without its unit file (a unit loaded before its file was removed keeps
+    firing until it is stopped)?"""
+    result = _systemctl("is-active", timer, timeout=5.0)
+    return (result.stdout or "").strip() in _RUNNING_STATES
+
+
 def _remove_retired(directory: Path, *, apply: bool) -> list:
-    """#11707: stop and remove the units of a retired pass; their names."""
+    """#11707: stop and remove the units of a retired pass; their names.
+
+    With ``apply``, each retired timer is stopped and disabled, even when its
+    files are already gone, and must no longer be active before any file is
+    removed: a failed stop raises and keeps the files, so the next ``--check``
+    and ``--install`` still see and retry it. A failed ``daemon-reload``
+    raises too."""
     files = _retired_files(directory)
-    if apply and files:
+    if apply:
         for unit in RETIRED_UNITS:
-            _systemctl("disable", "--now", unit + ".timer")
+            timer = unit + ".timer"
+            if not files and not _retired_running(timer):
+                continue
+            stop = _systemctl("stop", timer)
+            _systemctl("disable", timer)
+            if _retired_running(timer):
+                raise TimerError(
+                    "%s: retired pass still active after stop (%s); its files "
+                    "are kept, rerun `ameesh role timers --install`"
+                    % (timer, ((stop.stderr or stop.stdout or "").strip()
+                               or "exit %s" % stop.returncode)[:200]))
     for path in files:
         path.unlink()
     if apply and files:
-        _systemctl("daemon-reload")
+        reload = _systemctl("daemon-reload")
+        if reload.returncode != 0:
+            raise TimerError("daemon-reload failed after removing the retired pass "
+                             "(%s)" % ((reload.stderr or "").strip()[:200]
+                                       or "exit %s" % reload.returncode))
     return [path.name for path in files]
 
 
@@ -1825,6 +1857,14 @@ def check(report: dict, *, directory: Path, apply: bool = True,
             problems.append("%s: retired pass still installed (#11707); rerun "
                             "`ameesh role timers --role %s --install`"
                             % (path.name, report["role"]))
+        if apply:
+            # #11707 : une unité chargée sans fichier tire encore ; seul
+            # systemd le dit.
+            for unit in RETIRED_UNITS:
+                if _retired_running(unit + ".timer"):
+                    problems.append("%s.timer: retired pass still active in systemd "
+                                    "(#11707); rerun `ameesh role timers --role %s "
+                                    "--install`" % (unit, report["role"]))
     dropin = directory / "ameesh-notify.service.d" / "10-role-timers.conf"
     has_timer = any(not item.get("blocked") for item in report.get("timers") or ())
     if has_timer and _owns_dropin(report) and _notify_unit(directory):

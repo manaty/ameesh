@@ -2401,10 +2401,64 @@ def project_plan(canons, project: str) -> list:
     return out
 
 
+#: #11707 : documents du plan lus par `(dépôt, commit, dossier)` ; un commit ne
+#: change pas, la passe d'alertes ne relit pas git à chaque tour
+_PLAN_DOCUMENTS: dict = {}
+
+
+def _plan_documents(source, project: str) -> list:
+    """#11707 (remarque de mty-amh-impl-08) : les fichiers `.md` sous
+    `plan/<projet>/` d'une source du canon, au commit exact qu'elle a lu (ou
+    dans ses fichiers de travail), quel que soit leur type : une feuille de
+    route tenue en une fiche `Index` (tableau) est un plan. Lève `OSError` ou
+    `subprocess.CalledProcessError` sur une lecture impossible."""
+    import subprocess
+    from pathlib import Path
+    prefix = (getattr(source, "prefix", "") or "").strip("/")
+    rel = "/".join(part for part in (prefix, (PLAN_DIR % project).rstrip("/")) if part)
+    commit = getattr(source, "commit", "") or ""
+    repo = getattr(source, "repo", "") or getattr(source, "directory", "") or ""
+    if getattr(source, "mode", "git") == "git" and commit and repo:
+        key = (repo, commit, rel)
+        if key not in _PLAN_DOCUMENTS:
+            listed = subprocess.run(
+                ["git", "-C", repo, "ls-tree", "-r", "--name-only", commit, "--",
+                 rel + "/"], capture_output=True, text=True, timeout=30, check=True)
+            if len(_PLAN_DOCUMENTS) > 256:
+                _PLAN_DOCUMENTS.clear()
+            _PLAN_DOCUMENTS[key] = [line for line in listed.stdout.splitlines()
+                                    if line.endswith(".md")]
+        return list(_PLAN_DOCUMENTS[key])
+    base = Path(getattr(source, "directory", "") or "") / (PLAN_DIR % project)
+    return sorted(str(p) for p in base.rglob("*.md")) if base.is_dir() else []
+
+
+def plan_state(canons, project: str) -> tuple[str, str]:
+    """#11707 : `("present" | "absent" | "unreadable", détail)` du plan de
+    `project` : une fiche WorkPackage chargée ou un document sous
+    `plan/<projet>/` d'une source du canon. Une source illisible sans plan
+    trouvé ailleurs rend « unreadable »."""
+    if project_plan(canons, project):
+        return "present", ""
+    errors = []
+    for canon in canons or ():
+        for source in getattr(canon, "sources", ()) or ():
+            try:
+                if _plan_documents(source, project):
+                    return "present", ""
+            except Exception as exc:  # noqa: BLE001 - une source illisible est dite
+                errors.append("%s: %s" % (getattr(source, "member", "?"),
+                                          str(exc)[:120]))
+    if errors:
+        return "unreadable", "; ".join(errors)
+    return "absent", ""
+
+
 def plan_alerts(db, listing: list, canons, *, canon_error: str | None = None) -> list:
     """#11707 : `roadmap_plan_missing`, une alerte à l'owner par projet dont le
-    plan est absent du canon (aucune fiche sous `plan/<projet>/`) ou illisible
-    (canon en échec de chargement). Jamais de lot : le notifieur la pousse une
+    plan est absent du canon (ni fiche WorkPackage ni document sous
+    `plan/<projet>/`, `plan_state`) ou illisible (canon en échec de
+    chargement, source illisible). Jamais de lot : le notifieur la pousse une
     fois (dédoublonnage par clé) tant qu'elle dure. Sans canon configuré ni
     erreur de chargement, rien n'est dit : l'absence n'est pas une mesure."""
     from . import projects as projects_mod
@@ -2415,11 +2469,13 @@ def plan_alerts(db, listing: list, canons, *, canon_error: str | None = None) ->
     for project in projects:
         if canon_error:
             why = "unreadable (canon load failed: %s)" % str(canon_error)[:160]
-        elif project_plan(canons, project):
-            continue
         else:
-            why = "absent (no WorkPackage card under %s in the canon)" % (
-                PLAN_DIR % project)
+            state, detail = plan_state(canons, project)
+            if state == "present":
+                continue
+            why = ("unreadable (%s)" % detail if state == "unreadable"
+                   else "absent (no document under %s in the canon)"
+                   % (PLAN_DIR % project))
         rows = [row for row in listing if project in projects_mod.agent_projects(row)]
         out.append(su._alert(
             "roadmap_plan_missing", None, None, 1, None,

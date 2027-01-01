@@ -105,6 +105,65 @@ class InstallTest(unittest.TestCase):
             self.assertEqual(role_timers.check(report, directory=directory, apply=False), [])
 
 
+class RetiredUnitSystemdTest(unittest.TestCase):
+    """#11707 (B mty-amh-impl-11) : le retrait du passage horaire est prouvé
+    par systemd, pas seulement par l'absence de ses fichiers."""
+
+    TIMER = "ameesh-auditeur-court.timer"
+
+    def fake(self, *, stays_active=False, reload_rc=0):
+        state = {"active": True}
+        calls = []
+
+        def systemctl(*args, timeout=30.0):
+            calls.append(args)
+            if args[0] == "is-active":
+                return SimpleNamespace(returncode=0 if state["active"] else 3,
+                                       stdout="active\n" if state["active"]
+                                       else "inactive\n", stderr="")
+            if args[0] == "stop" and not stays_active:
+                state["active"] = False
+            if args[0] == "daemon-reload":
+                return SimpleNamespace(returncode=reload_rc, stdout="",
+                                       stderr="reload refused" if reload_rc else "")
+            return SimpleNamespace(returncode=1 if stays_active else 0, stdout="",
+                                   stderr="Access denied" if stays_active else "")
+        return mock.patch.object(role_timers, "_systemctl", side_effect=systemctl), calls
+
+    def test_a_failed_stop_raises_and_keeps_the_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            leftover = directory / self.TIMER
+            leftover.write_text("[Timer]\n", encoding="utf-8")
+            patch, _calls = self.fake(stays_active=True)
+            with patch, self.assertRaises(role_timers.TimerError) as caught:
+                role_timers._remove_retired(directory, apply=True)
+            self.assertIn("still active", str(caught.exception))
+            self.assertTrue(leftover.exists())
+
+    def test_a_unit_loaded_without_its_file_is_stopped_and_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            patch, calls = self.fake()
+            with patch:
+                report = plan()
+                self.assertTrue(any("still active in systemd" in problem
+                                    for problem in role_timers.check(
+                                        report, directory=directory, apply=True)))
+                self.assertEqual(role_timers._remove_retired(directory, apply=True), [])
+            self.assertIn(("stop", self.TIMER), calls)
+            self.assertNotIn(("daemon-reload",), calls)
+
+    def test_a_failed_daemon_reload_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / self.TIMER).write_text("[Timer]\n", encoding="utf-8")
+            patch, _calls = self.fake(reload_rc=1)
+            with patch, self.assertRaises(role_timers.TimerError) as caught:
+                role_timers._remove_retired(directory, apply=True)
+            self.assertIn("daemon-reload", str(caught.exception))
+
+
 class MainTest(unittest.TestCase):
     def run_main(self, registry_row, argv):
         db = mock.Mock()
