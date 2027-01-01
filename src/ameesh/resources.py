@@ -1495,7 +1495,7 @@ def _runner_unit(unit: str | None) -> bool:
         unit.startswith(prefix) for prefix in RUNNER_UNIT_PREFIXES)
 
 
-def key_processes(prefix: str, *, proc_root: str = "/proc",
+def key_processes(prefix: str, *, proc_root: str = platform.PROC,
                   boot: float | None = None) -> tuple[list[dict], int]:
     """#11660 : les processus lisibles dont l'environnement porte `prefix`
     (non vide) : pid, ppid, comm, commande masquée, unité, démarrage,
@@ -1645,7 +1645,7 @@ def _split(value: str) -> list[str]:
         return value.split()
 
 
-def key_consumers(*, now: float | None = None, proc_root: str = "/proc",
+def key_consumers(*, now: float | None = None, proc_root: str = platform.PROC,
                   unit_dirs: list[str] | None = None, boot: float | None = None,
                   envs: dict | None = None) -> dict:
     """#11660 (#11530) : le relevé, par fournisseur, des porteurs de sa clé
