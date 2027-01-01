@@ -1192,7 +1192,8 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
     carried = () if provenance_exit else tuple(sorted(glob))
     target = review_deltas.minimal_seats(
         deltas, available, required, already=seat_families,
-        policy_families=families, carried_families=carried)
+        policy_families=families, carried_families=carried,
+        lifted=bool(provenance_exit))
     if target is None:
         # #3596/#2447 : la couverture complète est hors de portée, mais les
         # familles présentes sont pourvues tout de suite (au plus les sièges
@@ -1209,7 +1210,7 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
         str(candidate.family or "").strip().lower() for candidate in chosen]
     if target is not None and review_deltas.covered(
             deltas, families_now, required, policy_families=families,
-            carried_families=carried):
+            carried_families=carried, lifted=bool(provenance_exit)):
         why = ("designated %d reviewer(s) covering %d author delta(s)"
                % (len(chosen), len(deltas)))
         if seats:
@@ -1240,7 +1241,8 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
     # libres pour les autres deltas.
     gaps = review_deltas.uncovered(deltas, families_now + available, required,
                                    policy_families=families,
-                                   carried_families=carried)
+                                   carried_families=carried,
+                                   lifted=bool(provenance_exit))
     # #8209 : une famille déjà assise (siège, avis gardé ou désignée à
     # l'instant) n'est plus « éligible » : un second avis de la même famille
     # ne compte pas. La sortie nommait sinon la famille qu'elle venait de

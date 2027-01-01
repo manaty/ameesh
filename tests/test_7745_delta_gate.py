@@ -180,18 +180,17 @@ class ReassignedCommitTest(_Fixture):
             self.verdict(actor, harness)
         out = self.gate()
         # deepseek (identité du commit) + codex (reçu du gel) ferment le
-        # delta : aucun de leurs avis ne le couvre. #10062 : seule claude
-        # reste éligible dans la politique, et un delta à plusieurs familles
-        # d'auteurs n'exige alors qu'un avis ; le plancher est conforme au §2
-        # (« avis d'une autre famille »).
-        self.assertTrue(out["ok"], out)
+        # delta : aucun de leurs avis ne le couvre. Seule claude reste
+        # éligible dans la politique ; #11677 : le besoin n'est ramené à un
+        # avis que par la sortie tracée sur la tête, sinon la porte refuse en
+        # le disant (`SHORT_FAMILIES`), jamais une validation muette.
+        self.assertFalse(out["ok"], out)
+        self.assertIn(review_deltas.SHORT_FAMILIES, out["why"])
         self.assertEqual(out["deltas"][0]["families"], ["codex", "deepseek"])
         self.assertEqual(out["deltas"][0]["eligible"], ["claude"])
-        self.assertTrue(out["deltas"][0]["covered"])
-        # Besoin effectif du delta, calcul partagé par la porte et le train :
-        # la politique ne laisse qu'une famille éligible, un avis suffit.
+        self.assertFalse(out["deltas"][0]["covered"])
         self.assertEqual(review_deltas.needed_verdicts(
-            frozenset(out["deltas"][0]["families"]), FAMILIES, 2), 1)
+            frozenset(out["deltas"][0]["families"]), FAMILIES, 2, lifted=True), 1)
         self.assertEqual([row["actor"] for row in out["accepted"]],
                          ["claude-r"])
         self.assertEqual({(row["actor"], row["reason"]) for row in out["rejected"]},

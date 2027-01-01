@@ -91,13 +91,16 @@ class CarriedDeltaUnitTest(unittest.TestCase):
         self.assertIn(rdl.IMPOSSIBLE_PROVENANCE, out["why"])
 
     def test_mixed_current_commit_keeps_the_10062_reduction(self):
-        # Une tête à un seul commit écrit par claude et codex garde #10062 :
-        # seule deepseek est éligible, un avis suffit.
+        # Une tête à un seul commit écrit par claude et codex : seule deepseek
+        # est éligible. #11677 : un avis ne suffit que levé par la sortie
+        # tracée ; sinon le refus nomme `SHORT_FAMILIES`.
         delta = [{"claude", "codex"}]
-        self.assertEqual(rdl.needed_verdicts({"claude", "codex"}, FAMILIES, 2),
-                         1)
+        self.assertEqual(rdl.needed_verdicts({"claude", "codex"}, FAMILIES, 2,
+                                             lifted=True), 1)
         self.assertTrue(rdl.covered(delta, {"deepseek"}, 2,
-                                    policy_families=FAMILIES))
+                                    policy_families=FAMILIES, lifted=True))
+        gap = rdl.uncovered(delta, {"deepseek"}, 2, policy_families=FAMILIES)
+        self.assertEqual(gap[0]["impossible_provenance"], rdl.SHORT_FAMILIES)
 
 
 class CarriedFamilyQuorumGateTest(_FamiliesFixture, PgTestCase):

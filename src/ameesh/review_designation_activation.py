@@ -1998,9 +1998,9 @@ def _provenance_exit(cfg, db, lot: int, freeze: Mapping, frozen_sha: str,
 
     Le gel lu est provisoire au gel (identifiant au-delà des jalons), sinon le
     jalon ; avec les jalons de gel du lot, il lie l'autorisation à un seul gel
-    (B cx2). Une lecture illisible ne donne aucune sortie."""
-    if not global_families:
-        return None
+    (B cx2). Une lecture illisible ne donne aucune sortie. #11677 : lue même
+    sans famille reportée, car un delta écrit par plusieurs familles peut
+    aussi laisser moins de `required` familles éligibles (`short_families`)."""
     from . import review_provenance_exit
     try:
         freezes = [row for row in (work.milestones(db, int(lot)) or [])
@@ -2208,7 +2208,8 @@ def _completion_covers(inputs: Inputs, seats: Sequence[Mapping]) -> bool:
         deltas, [seat["family"] for seat in seats], required,
         policy_families=inputs.policy.families,
         carried_families=(() if exit_applies(inputs)
-                          else getattr(inputs, "global_families", ()) or ()))
+                          else getattr(inputs, "global_families", ()) or ()),
+        lifted=exit_applies(inputs))
 
 
 def _manual_covers(inputs: Inputs) -> bool:
@@ -2234,7 +2235,8 @@ def _manual_covers(inputs: Inputs) -> bool:
             deltas, [seat["family"] for seat in inputs.manual_seats], required,
             policy_families=inputs.policy.families,
             carried_families=(() if exit_applies(inputs)
-                              else getattr(inputs, "global_families", ()) or ()))
+                              else getattr(inputs, "global_families", ()) or ()),
+            lifted=exit_applies(inputs))
     return len(inputs.manual_seats) >= required
 
 
@@ -2617,8 +2619,8 @@ def prepare(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
         global_families_out=global_families,
         admitted_heads=parent_heads,
         milestone_proof=milestone_proof, doubts_out=doubts)
-    # #10676 : la sortie tracée n'est lue que si une famille reportée existe ;
-    # un journal ou des décisions illisibles ne la supposent jamais (attente).
+    # #10676 : la sortie tracée (#11677 : même sans famille reportée) ; un
+    # journal ou des décisions illisibles ne la supposent jamais (attente).
     provenance_exit = _provenance_exit(cfg, db, int(lot), freeze, frozen_sha,
                                        repo, authors, correctors,
                                        global_families)

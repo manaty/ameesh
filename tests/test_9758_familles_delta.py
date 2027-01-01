@@ -27,9 +27,12 @@ lecture :
 """
 from __future__ import annotations
 
+import dataclasses
 import os
 
 from ameesh import review_deltas
+from ameesh import review_deltas as rdl
+from ameesh import review_provenance_exit as rpe
 from ameesh import review_designation as rd
 from ameesh import review_designation_activation as act
 from ameesh import work
@@ -94,7 +97,8 @@ class _FamiliesFixture(_ActivationFixture):
                          candidates=inputs.candidates, families=list(FAMILIES),
                          already=list(inputs.manual_seats),
                          fixers=inputs.correctors, deltas=deltas,
-                         global_families=inputs.global_families)
+                         global_families=inputs.global_families,
+                         provenance_exit=act.exit_applies(inputs))
 
     def reviewer_names(self, out):
         return {row["name"] for row in out["reviewers"]}
@@ -226,6 +230,13 @@ class MultiFamilyAuthorDeltaTest(_FamiliesFixture, PgTestCase):
         # deux avis : codex y reste recevable et complète claude. La règle de
         # #3584 reste appliquée : les deux familles prouvées ferment les
         # commits de multi.
+        # #11677 : la borne #10062 ne vaut que sous la sortie tracée ; sans
+        # elle, le gel refuse en le disant.
+        with self.assertRaisesRegex(work.WorkError, "#11677"):
+            self.freeze()
+        rpe.record(self.cfg, self.db, self.lot, self.frozen,
+                   reason="auteur codex + deepseek", target="next",
+                   actor="human:smichea")
         _mark, out = self.freeze()
         self.assertEqual(out.get("state"), rd.DESIGNATED, out)
         families = [row["family"] for row in out["reviewers"]]
@@ -265,7 +276,12 @@ class HistoricalReferenceFamilyTest(_FamiliesFixture, PgTestCase):
         # Les deux deltas portent les deux familles prouvées : ni deepseek ni
         # codex ne peut les relire. #10062 : il ne reste que claude, et un
         # seul avis suffit par delta mixte ; la désignation aboutit au lieu
-        # d'attendre un second avis impossible.
+        # d'attendre un second avis impossible — #11677 : sous la sortie
+        # tracée seulement ; sans elle, elle attend et dit pourquoi.
+        self.assertEqual(out["state"], rd.WAITING, out)
+        self.assertIn(rdl.SHORT_FAMILIES, out["why"])
+        out = self.designation(dataclasses.replace(
+            inputs, provenance_exit={"applies": True}))
         self.assertNotIn("ds-reviewer", self.reviewer_names(out))
         self.assertNotIn("cx-reviewer", self.reviewer_names(out))
         self.assertEqual(out["state"], rd.DESIGNATED, out)
