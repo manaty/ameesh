@@ -243,12 +243,14 @@ SAMPLE = os.path.join(os.path.dirname(__file__), "fixtures",
                       "decision-envelope-sample.json")
 
 
-def build_sample() -> dict:
+def build_sample(life=0) -> dict:
     """Une enveloppe chiffrée déterministe (clé de test publique), contrat
     commun avec l'appli Nexlink : clé privée du destinataire, CEK et nonces
     fixés — jamais une clé réelle."""
     view = _view(4242, question="Allumer le canal mesh-alerts en staging ? « oui » 🚀",
                  due_ts=NOW + 86400.0, urgent=True)
+    if life:
+        view["proof_reopen_count"] = life
     env = feed.envelope(view, "pending", KEYS, iso_utc=notify.iso_utc,
                         cek=bytes(range(100, 132)), nonce=bytes(range(12)),
                         ephemeral_private=bytes(range(50, 82)),
@@ -390,6 +392,42 @@ class PublishTest(unittest.TestCase):
         (stored,) = self.server.stored.values()
         self.assertNotIn("content_free", stored)
         self.assertEqual(_decrypt(stored)["view"]["question"], "Privé")
+
+    @requires_cryptography
+    def test_reopen_creates_new_subject_and_each_life_is_idempotent(self):
+        ledger = {}
+        pending = _view(601)
+        answered = _view(601, state="answered", closed_ts=NOW + 1)
+        reopened = _view(601, proof_reopen_count=1)
+        for view in (pending, answered, reopened):
+            self.assertEqual(nx_notify.publish_decisions(
+                self.sender, self.channel, [view], ledger, NOW + 2), 1)
+            self.assertEqual(nx_notify.publish_decisions(
+                self.sender, self.channel, [view], ledger, NOW + 2), 0)
+        posts = [json.loads(p["body"]) for p in self.posts()]
+        self.assertEqual(posts[0]["subject_id"], posts[1]["subject_id"])
+        self.assertNotEqual(posts[0]["subject_id"], posts[2]["subject_id"])
+        self.assertNotEqual(posts[0]["alert_id"], posts[2]["alert_id"])
+        self.assertEqual(posts[2]["subject_id"], feed.subject_id(601, 1))
+        self.assertEqual(nx_notify.publish_decisions(
+            self.sender, self.channel, [reopened], {}, NOW + 2), 1)
+        self.assertEqual(len(self.server.stored), 3)
+
+    @requires_cryptography
+    def test_final_absorbs_stale_pending_in_same_life(self):
+        ledger = {}
+        answered = _view(602, state="answered", closed_ts=NOW)
+        self.assertEqual(nx_notify.publish_decisions(
+            self.sender, self.channel, [answered], ledger, NOW), 1)
+        self.assertEqual(nx_notify.publish_decisions(
+            self.sender, self.channel, [_view(602)], ledger, NOW), 0)
+
+    @requires_cryptography
+    def test_fixture_reopened(self):
+        path = os.path.join(os.path.dirname(__file__), "fixtures",
+                            "decision-envelope-r1-sample.json")
+        with open(path, encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh), build_sample(1))
 
     @requires_cryptography
     def test_echec_rien_marque(self):

@@ -124,6 +124,7 @@ class SignedAnswerOldClientTest(PgTestCase):
         self.assertIn("2.43.29", str(ctx.exception))
         current = decisions.get(self.db, view["id"])
         self.assertEqual(current["state"], "pending")
+        self.assertEqual(current["proof_reopen_count"], 0)
         self.assertIsNone(current["answer"])
         self.assertEqual(self.db.query(
             "SELECT id FROM agent_mailbox WHERE kind = 'reply'"), [])
@@ -397,6 +398,12 @@ class SignedAnswerOldClientTest(PgTestCase):
                 mail["payload"]["decision_proof_reopened"]["decision"], view["id"])
         self.assertEqual(decisions.sweep_signed_answers(self.cfg, self.db), [])
         self.assertEqual(len(self.sweep_mails()), len(mails))
+        # A second invalid answer is another life, even across a fresh read.
+        self.raw_close(view["id"], self.signed_record(current, legacy_digest(current)))
+        second = storage.of(self.db).decisions.proof_reopen(
+            view["id"], expected_digest=legacy_digest(current), marker={"reason": "test"})
+        self.assertEqual(decisions.view_of(second)["proof_reopen_count"], 2)
+        self.assertEqual(decisions.get(self.db, view["id"])["proof_reopen_count"], 2)
 
     def test_old_client_version_marker_below_minimum_is_reopened_by_sweep(self):
         view = self.ask()

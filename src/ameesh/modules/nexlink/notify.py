@@ -354,9 +354,15 @@ def publish_decisions(sender, channel, views, ledger, now, timeout=None):
     for view, state in feed.events(views, now):
         if sent >= feed.MAX_PER_PASS:
             break
-        ident = feed.alert_id(view["id"], state)
+        ident = feed.alert_id(view["id"], state, view.get("proof_reopen_count", 0))
         mark = "%s|%s" % (channel.name, ident)
         if mark in ledger:
+            continue
+        life = view.get("proof_reopen_count", 0)
+        if state in ("pending", "expired") and any(
+            "%s|%s" % (channel.name, feed.alert_id(view["id"], final, life)) in ledger
+            for final in ("answered", "superseded", "withdrawn")
+        ):
             continue
         if keys is None:
             keys = _keys_for(sender, channel, timeout)
