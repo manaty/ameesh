@@ -1789,68 +1789,54 @@ def _composition_cited_lots(message: str) -> set[int]:
     return cited
 
 
-def _test_only_composition_merge(repo: str, sha: str, parents: list[str],
-                                 units: set[int]) -> bool:
-    """#11567: a forward composition merge of a member's test-only correction.
+def _member_composition_merge(repo: str, sha: str, units: set[int]) -> bool:
+    """#11567: a forward composition merge of a member's correction.
 
-    The merge's diff to its first parent must touch `tests/` alone, the commit
-    must cite at least one composed lot (trailer or `composition :` header)
-    and every cited lot must already be a unit of the receipt `units`. The
-    merge prose never adds a lot: it only has to agree with the receipt.
+    The commit must cite at least one composed lot (trailer or `composition :`
+    header) and every cited lot must already be a unit of the receipt `units`.
+    The merge prose never adds a lot: it only has to agree with the receipt.
+    #11686: the correction may touch more than `tests/` (§11 bis review).
     """
     message = _git(repo, "log", "-1", "--format=%B", sha)
     if message.returncode != 0:
         return False
     cited = _composition_cited_lots(message.stdout or "")
-    if not cited or not cited <= units:
-        return False
-    changed = [path for path in _out(repo, "diff", "--name-only", "--no-renames",
-                                     parents[0], sha).splitlines()
-               if path.strip()]
-    return bool(changed) and all(path.startswith("tests/") for path in changed)
+    return bool(cited) and cited <= units
 
 
-def _test_only_corrections(repo: str, ancestor: str, head: str,
-                           units: set[int] | None = None) -> bool:
-    """Are all commits between an ancestor receipt and the delivered head
-    test-only corrections?
+def _in_place_corrections(repo: str, ancestor: str, head: str,
+                          units: set[int] | None = None) -> int:
+    """Number of in-place corrections between an ancestor receipt and the
+    delivered head, or 0 when the receipt cannot be carried to `head`.
 
-    Plain commits touching only `tests/` (no merge, no composition trailer),
-    or (#11567) a forward composition merge of a member's test-only correction
-    whose diff to its first parent touches `tests/` alone and whose cited lot
-    is already a unit of the receipt. Such corrections leave the receipted
-    composition exact: the same units, same composition commits and source
-    heads, only test files adapted (§3). Anything else cannot be attributed to
-    the earlier receipt.
+    Plain commits with no merge and no composition trailer, or (#11567) a
+    forward composition merge of a lot already a unit of the receipt. #10700
+    accepted test-only corrections (§3); #11686: §11 bis lets the review
+    correct the packet on the spot, `src/` included (v2.61.0). Neither adds a
+    unit, so the receipted lots are still the ones delivered. Anything else
+    (a trailer, a merge citing another lot) cannot be attributed to the
+    earlier receipt.
     """
     if not ancestor or not head or ancestor == head:
-        return False
+        return 0
     if _git(repo, "merge-base", "--is-ancestor", ancestor, head).returncode != 0:
-        return False
+        return 0
     commits = [line for line in _out(repo, "rev-list", "--reverse",
                                      "%s..%s" % (ancestor, head)).splitlines()
                if line.strip()]
-    if not commits:
-        return False
     receipt_units = {int(unit) for unit in (units or ())}
     for sha in commits:
         parents = _out(repo, "rev-list", "--parents", "-n", "1", sha).split()
         if len(parents) == 3:
-            if not _test_only_composition_merge(repo, sha, parents[1:],
-                                                receipt_units):
-                return False
+            if not _member_composition_merge(repo, sha, receipt_units):
+                return 0
             continue
         if len(parents) != 2:
-            return False
+            return 0
         message = _git(repo, "log", "-1", "--format=%B", sha)
         if message.returncode != 0 or _TRAILER.search(message.stdout or ""):
-            return False
-        changed = [path for path in _out(repo, "diff-tree", "--no-commit-id",
-                                         "--name-only", "-r", "--no-renames",
-                                         sha).splitlines() if path.strip()]
-        if not changed or not all(path.startswith("tests/") for path in changed):
-            return False
-    return True
+            return 0
+    return len(commits)
 
 
 def _ancestral_receipts(repo: str, head: str,
@@ -1873,17 +1859,19 @@ def _ancestral_receipts(repo: str, head: str,
 
 
 def _inherited_receipt(repo: str, head: str,
-                       ancestors: list[tuple[int, int, dict]]) -> dict | None:
-    """Nearest ancestor receipt whose composition still holds at `head`."""
+                       ancestors: list[tuple[int, int, dict]]) -> tuple[dict | None, int]:
+    """Nearest ancestor receipt whose composition still holds at `head`, and
+    the number of in-place corrections since it."""
     for _distance, _ident, receipt in ancestors:
         units = {
             int(unit["work_item_id"])
             for unit in (receipt.get("payload") or {}).get("units") or ()
             if isinstance(unit, dict) and unit.get("work_item_id") is not None
         }
-        if _test_only_corrections(repo, str(receipt["head_sha"]), head, units):
-            return receipt
-    return None
+        corrections = _in_place_corrections(repo, str(receipt["head_sha"]), head, units)
+        if corrections:
+            return receipt, corrections
+    return None, 0
 
 
 def packets_between(repo: str, since: str, target: str, *, db=None,
@@ -1960,16 +1948,17 @@ def packets_between(repo: str, since: str, target: str, *, db=None,
                 target=target_branch, **snapshot_kwargs) \
                 if carrier_head else None
             ancestors: list[tuple[int, int, dict]] = []
+            corrections = 0
             if receipt is None and carrier_head:
-                # #10700: a test-only correction pushed after the receipted
-                # head keeps the exact composition, with no new receipt at the
-                # corrected head. A receipt at the ancestor head proves it; an
+                # #10700/#11686: an in-place correction pushed after the
+                # receipted head keeps the exact composition, with no new
+                # receipt at the corrected head. A receipt at the ancestor head proves it; an
                 # exact receipt or manifest is still required, never merge prose.
                 receipts = packet_snapshot.branch_receipts(
                     db=db, checkout=repo, branch=branch, target=target_branch,
                     **snapshot_kwargs)
                 ancestors = _ancestral_receipts(repo, carrier_head, receipts)
-                receipt = _inherited_receipt(repo, carrier_head, ancestors)
+                receipt, corrections = _inherited_receipt(repo, carrier_head, ancestors)
             note = ""
             if receipt:
                 # #7560: exact composition is authoritative. Merge prose can
@@ -1978,15 +1967,19 @@ def packets_between(repo: str, since: str, target: str, *, db=None,
                 units = sorted({unit["work_item_id"]
                                 for unit in receipt["payload"]["units"]})
                 manifest = "packet-snapshot:%d" % receipt["id"]
+                if corrections:
+                    note = ("%d in-place correction%s after the receipted head %s"
+                            % (corrections, "" if corrections == 1 else "s",
+                               str(receipt["head_sha"])[:12]))
             elif ancestors:
-                # #10700: an ancestor receipt exists but the head moved outside
-                # test-only corrections with no exact receipt. A manifest left
+                # #10700: an ancestor receipt exists but the head moved by a
+                # composition the receipt does not hold, with no exact receipt. A manifest left
                 # in the tree may be stale; do not announce it as exact.
                 units = []
                 manifest = ""
                 parsed = {"included": [], "excluded": []}
                 note = ("exact composition missing at head %s "
-                        "(delta since receipt is not test-only)"
+                        "(delta since receipt composes another unit)"
                         % carrier_head[:12])
             else:
                 # Historical packets have no structured composition receipt:

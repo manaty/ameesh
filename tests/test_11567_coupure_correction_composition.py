@@ -7,9 +7,9 @@ merged into the carrier with a `composition : #11557 ...` merge (404dc3072),
 without a new receipt. The cutoff announced no lots and the staging request
 carried no `--lots`.
 
-A composition merge of a member's test-only correction keeps the receipted
-composition when its diff to the first parent touches only `tests/` and the
-lot it cites is already one of the receipt's units. The receipt remains the
+A composition merge of a member's correction keeps the receipted
+composition when the lot it cites is already one of the receipt's units
+(#11686: whatever the paths it touches). The receipt remains the
 only source of the delivered units; merge prose never adds a lot.
 """
 from __future__ import annotations
@@ -159,7 +159,7 @@ class ForwardCompositionCorrectionTest(unittest.TestCase):
         packet = packets[0]
         self.assertEqual([10682, 10683, 10686], packet.units)
         self.assertEqual("packet-snapshot:%d" % RECEIPT_ID, packet.manifest)
-        self.assertEqual("", packet.note)
+        self.assertIn("in-place correction", packet.note)
         self.assertEqual([], direct)
         text, included = self.notes(merge, packets, direct)
         self.assertEqual([10682, 10683, 10686], included)
@@ -177,18 +177,18 @@ class ForwardCompositionCorrectionTest(unittest.TestCase):
         self.assertEqual([10682, 10683, 10686], packets[0].units)
         self.assertEqual("packet-snapshot:%d" % RECEIPT_ID, packets[0].manifest)
 
-    def test_forward_merge_with_non_test_delta_is_not_exact(self):
+    def test_forward_merge_of_a_member_src_correction_keeps_the_units(self):
+        # #11686: the member's correction touches `src/`; it composes no
+        # new unit, so the receipt still names the delivered lots.
         self.forward_merge(10682, {"src/release_fix.py": "fix = True\n",
                                    "tests/test_base.py": "correction\n"})
         merge = self.deliver()
         packets, direct = self.packets(merge)
         packet = packets[0]
-        self.assertEqual([], packet.units)
-        self.assertEqual("", packet.manifest)
-        self.assertIn("exact composition missing", packet.note)
+        self.assertEqual([10682, 10683, 10686], packet.units)
+        self.assertEqual("packet-snapshot:%d" % RECEIPT_ID, packet.manifest)
         text, included = self.notes(merge, packets, direct)
-        self.assertEqual([], included)
-        self.assertIn("(units not named)", text)
+        self.assertEqual([10682, 10683, 10686], included)
         self.assertNotIn("#2813", text)
 
     def test_composition_merge_citing_a_lot_absent_from_the_receipt_is_not_exact(self):
