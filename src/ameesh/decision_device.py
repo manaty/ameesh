@@ -369,13 +369,43 @@ def propose_canon_removal(cfg, revoked: dict, fp: str, *, run=_run) -> dict:
         title = ("#11666 %s : retrait de la clé d'appareil de décision révoquée "
                  "(sha256:%s)" % (fiche.path, fp[:16]))
         run(["git", "-C", tree, "commit", "--quiet", "-m", title, "--", fiche.path])
-        run(["git", "-C", tree, "push", "--quiet", remote, "HEAD:refs/heads/" + branch])
+        # Reprise idempotente (revue ameesh-cx2) : un essai précédent a pu
+        # pousser la branche puis échouer à créer la PR. La branche dédiée à
+        # cette empreinte porte déjà le retrait : on la réutilise sans
+        # réécrire son historique (un second push non fast-forward échouerait).
+        remote_branch = run(["git", "-C", source.repo, "ls-remote", "--heads", remote,
+                             "refs/heads/" + branch])
+        if remote_branch:
+            run(["git", "-C", source.repo, "fetch", "--quiet", remote,
+                 "refs/heads/%s:refs/remotes/%s/%s" % (branch, remote, branch)])
+            shown = run(["git", "-C", source.repo, "show",
+                         "%s/%s:%s" % (remote, branch, fiche.path)])
+            if card_without(shown, revoked["credential_id"]) is not None:
+                raise DeviceError(
+                    "branch %s already exists and still carries the key entry" % branch)
+        else:
+            run(["git", "-C", tree, "push", "--quiet", remote,
+                 "HEAD:refs/heads/" + branch])
         body = ("Clé d'appareil de décision %s (%s, sha256:%s) révoquée au registre "
                 "par `ameesh decide device revoke` ; cette PR retire son entrée de la "
                 "fiche pour que canon_sync ne la voie plus.\n"
                 % (revoked["credential_id"], revoked["approver"], fp))
-        url = run(["gh", "pr", "create", "--head", branch, "--base", base,
-                   "--title", title, "--body-file", "-"], cwd=tree, stdin=body)
+        try:
+            url = run(["gh", "pr", "create", "--head", branch, "--base", base,
+                       "--title", title, "--body-file", "-"], cwd=tree, stdin=body)
+        except DeviceError as exc:
+            # La PR a pu naître malgré l'erreur (réponse perdue) : on relit
+            # l'état de la forge avant d'abandonner.
+            try:
+                listed = run(["gh", "pr", "list", "--head", branch, "--state", "open",
+                              "--json", "url", "--limit", "1"], cwd=tree)
+                found = json.loads(listed or "[]")
+            except (DeviceError, ValueError):
+                found = []
+            if not (isinstance(found, list) and found and isinstance(found[0], dict)
+                    and isinstance(found[0].get("url"), str)):
+                raise exc
+            url = found[0]["url"]
         return {"status": "proposed", "branch": branch, "pr": url, "path": fiche.path}
     finally:
         subprocess.run(["git", "-C", source.repo, "worktree", "remove", "--force", tree],

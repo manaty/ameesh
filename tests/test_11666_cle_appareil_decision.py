@@ -249,6 +249,94 @@ class CanonRemovalTest(unittest.TestCase):
             self.assertIn("pk", shown)
             self.assertEqual(sorted(os.listdir(tmp)), ["clone", "origin.git"])
 
+    def _canon_repo(self, tmp):
+        def git(*argv, cwd=None):
+            subprocess.run(["git", *argv], cwd=cwd, check=True, capture_output=True)
+
+        origin, clone = os.path.join(tmp, "origin.git"), os.path.join(tmp, "clone")
+        git("init", "--quiet", "--bare", "-b", "main", origin)
+        git("clone", "--quiet", origin, clone)
+        os.makedirs(os.path.join(clone, "membres"))
+        with open(os.path.join(clone, "membres", "alice.md"), "w") as handle:
+            handle.write(CARD)
+        git("add", ".", cwd=clone)
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "--quiet", "-m",
+            "card", cwd=clone)
+        git("push", "--quiet", "origin", "HEAD:main", cwd=clone)
+        found = (SimpleNamespace(repo=clone, rev="origin/main"),
+                 SimpleNamespace(path="membres/alice.md"))
+        return origin, found
+
+    def test_retry_after_push_succeeded_and_pull_request_failed(self):
+        """Revue ameesh-cx2 : un push réussi suivi d'un échec de création de
+        PR se reprend sans réécrire la branche (le second push serait refusé)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            origin, found = self._canon_repo(tmp)
+            gh_calls = []
+
+            def run(argv, *, cwd=None, stdin=None):
+                if argv[0] == "gh":
+                    gh_calls.append(list(argv[:3]))
+                    if argv[:3] == ["gh", "pr", "create"] and gh_calls.count(
+                            ["gh", "pr", "create"]) == 1:
+                        raise dd.DeviceError("gh pr create failed: HTTP 502")
+                    if argv[:3] == ["gh", "pr", "create"]:
+                        return "https://example.invalid/pr/2"
+                    if argv[:3] == ["gh", "pr", "list"]:
+                        return "[]"
+                if argv[:3] == ["git", "-C", argv[2]] and "commit" in argv:
+                    argv = argv[:3] + ["-c", "user.name=t", "-c", "user.email=t@t"] + argv[3:]
+                return dd._run(argv, cwd=cwd, stdin=stdin)
+
+            with mock.patch.object(dd, "_card_of", return_value=found), \
+                    mock.patch.dict(os.environ, {"TMPDIR": tmp}):
+                with self.assertRaises(dd.DeviceError):
+                    dd.propose_canon_removal(
+                        None, {"approver": ALICE, "credential_id": "device:one"},
+                        "ab" * 32, run=run)
+                branch = "device-revoke/" + "ab" * 8
+                first = subprocess.run(
+                    ["git", "-C", origin, "rev-parse", branch],
+                    capture_output=True, text=True, check=True).stdout.strip()
+                out = dd.propose_canon_removal(
+                    None, {"approver": ALICE, "credential_id": "device:one"},
+                    "ab" * 32, run=run)
+                second = subprocess.run(
+                    ["git", "-C", origin, "rev-parse", branch],
+                    capture_output=True, text=True, check=True).stdout.strip()
+            self.assertEqual(out["status"], "proposed")
+            self.assertEqual(out["pr"], "https://example.invalid/pr/2")
+            self.assertEqual(first, second)      # branche réutilisée telle quelle
+            self.assertEqual(gh_calls, [["gh", "pr", "create"], ["gh", "pr", "list"],
+                                        ["gh", "pr", "create"]])
+            shown = subprocess.run(
+                ["git", "-C", origin, "show", branch + ":membres/alice.md"],
+                capture_output=True, text=True, check=True).stdout
+            self.assertNotIn("device:one", shown)
+            self.assertIn("pk", shown)
+
+    def test_existing_open_pull_request_is_reused_after_create_error(self):
+        """La PR a pu naître malgré l'erreur : on rend son URL au lieu d'échouer."""
+        with tempfile.TemporaryDirectory() as tmp:
+            origin, found = self._canon_repo(tmp)
+
+            def run(argv, *, cwd=None, stdin=None):
+                if argv[:3] == ["gh", "pr", "create"]:
+                    raise dd.DeviceError("gh pr create failed: HTTP 502")
+                if argv[:3] == ["gh", "pr", "list"]:
+                    return '[{"url": "https://example.invalid/pr/3"}]'
+                if argv[:3] == ["git", "-C", argv[2]] and "commit" in argv:
+                    argv = argv[:3] + ["-c", "user.name=t", "-c", "user.email=t@t"] + argv[3:]
+                return dd._run(argv, cwd=cwd, stdin=stdin)
+
+            with mock.patch.object(dd, "_card_of", return_value=found), \
+                    mock.patch.dict(os.environ, {"TMPDIR": tmp}):
+                out = dd.propose_canon_removal(
+                    None, {"approver": ALICE, "credential_id": "device:one"},
+                    "cd" * 32, run=run)
+            self.assertEqual(out["status"], "proposed")
+            self.assertEqual(out["pr"], "https://example.invalid/pr/3")
+
 
 class EnrollCommandTest(PgTestCase):
     """Revue mty-amh-docs-01 : le défaut de `--human` est l'owner du lot/de la
