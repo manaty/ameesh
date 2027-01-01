@@ -102,7 +102,10 @@ CI_SUITE_SCHEMA = "ameesh-ci-suite/1"
 #: états du lot rendus par la vue (décision 0024)
 LOT_STATES = ("active", "review", "blocked", "approved", "merged", "closed")
 #: états d'agent rendus par la vue
-AGENT_STATES = ("working", "idle", "paused", "stopped")
+AGENT_STATES = ("working", "idle", "paused", "stopped", "sans_executeur")
+#: état d'un agent `execute` que rien ne pilote : ni bail de runner vivant,
+#: ni preuve de vie d'exécuteur (`runner_seen`) sur son hôte (#11744)
+NO_EXECUTOR_STATE = "sans_executeur"
 #: `budget.PAUSE_PREFIX` (sans importer budget ici)
 BUDGET_PAUSE_PREFIX = "budget : "
 
@@ -110,7 +113,7 @@ _FR_LOT = {"active": "active", "review": "in review", "blocked": "blocked",
            "approved": "approved", "merged": "merged", "closed": "closed"}
 
 _FR_AGENT = {"working": "working", "idle": "idle", "paused": "paused",
-             "stopped": "stopped"}
+             "stopped": "stopped", NO_EXECUTOR_STATE: "sans exécuteur"}
 
 
 def vocabulary_view(vocabulary=None) -> dict:
@@ -579,23 +582,91 @@ def build_action(row: dict) -> dict:
 # agents
 # --------------------------------------------------------------------------
 
-def agent_state(row: dict) -> str:
-    """travaille | repos | pause | arrêt, depuis le statut et le bail."""
+def _runner_liveness_window_s(cfg) -> float:
+    """Fenêtre de preuve de vie d'un exécuteur, comme `reprise` (#2625)."""
+    return 2.0 * max(
+        60.0,
+        float(getattr(cfg, "poll", 5.0) or 5.0),
+        float(getattr(cfg, "runner_liveness_interval", 60.0) or 60.0),
+    )
+
+
+def _executor_proof_known(row: dict) -> bool:
+    """La ligne porte-t-elle la preuve de vie d'un exécuteur (`runner_seen`) ?
+
+    Les lignes du registre et les vues qui l'étendent la portent toujours,
+    même nulle : son absence signifie alors « aucun exécuteur prouvé ». Une
+    ligne synthétique sans ces clés (bancs qui ne modélisent pas l'exécuteur)
+    garde son état historique."""
+    return any(key in row for key in
+               ("runner_seen_ts", "runner_seen_host", "runner_seen_owner"))
+
+
+def executor_live(row: dict, *, now: float | None = None, cfg=None) -> bool:
+    """Un exécuteur vivant pilote-t-il cet agent sur son hôte ?
+
+    Preuve : un bail vivant tenu par un runner (pas une session attachée),
+    ou un `runner_seen` frais de l'exécuteur sur l'hôte déclaré de l'agent
+    (`review_designation.has_live_runner`, #10506 ; même fenêtre que
+    `reprise`). Une preuve périmée, absente, d'un autre hôte ou sans
+    propriétaire ne compte pas."""
+    row = row or {}
+    now = time.time() if now is None else float(now)
+    owner = str(row.get("lease_owner") or "").strip()
+    lease_live = row.get("lease_live")
+    if lease_live is None and owner:
+        exp = row.get("lease_expires_ts")
+        try:
+            lease_live = exp is not None and float(exp) > now
+        except (TypeError, ValueError):
+            lease_live = False
+    if lease_live and owner and not owner.startswith("attach:"):
+        return True
+    host = str(row.get("host") or "").strip()
+    seen_host = str(row.get("runner_seen_host") or "").strip()
+    seen_owner = str(row.get("runner_seen_owner") or "").strip()
+    seen = row.get("runner_seen_ts")
+    if not host or seen_host != host or not seen_owner or seen is None:
+        return False
+    try:
+        age = now - float(seen)
+    except (TypeError, ValueError):
+        return False
+    return 0.0 <= age <= _runner_liveness_window_s(cfg)
+
+
+def agent_state(row: dict, *, now: float | None = None, cfg=None) -> str:
+    """travaille | repos | pause | arrêt | sans exécuteur, depuis le statut,
+    le bail et la preuve de vie de l'exécuteur (#11744)."""
     status = row.get("status") or ""
     # L242b (4) : une pause budget se lit « paused », quel que soit le statut
     # (jamais « stopped » faute de bail pendant la pause)
     if status not in ("stopped", "dead") \
             and (row.get("status_text") or "").startswith(BUDGET_PAUSE_PREFIX):
-        return "paused"
-    if status == "running":
-        return "working" if row.get("lease_live") else "stopped"
-    if row.get("operator_paused") and status not in ("stopped", "dead"):
-        return "paused"
-    if status == "blocked":
-        return "paused"                 # pause budget ou comptable (L13)
-    if status in ("stopped", "dead"):
-        return "stopped"
-    return "idle"                       # idle, queued
+        state = "paused"
+    elif status == "running":
+        state = "working" if row.get("lease_live") else "stopped"
+    elif row.get("operator_paused") and status not in ("stopped", "dead"):
+        state = "paused"
+    elif status == "blocked":
+        state = "paused"                # pause budget ou comptable (L13)
+    elif status in ("stopped", "dead"):
+        state = "stopped"
+    else:
+        state = "idle"                  # idle, queued
+    # #11744 : un agent `execute` au repos dont la ligne porte la preuve
+    # d'exécuteur, sans bail vivant ni `runner_seen` frais sur son hôte, n'est
+    # pas « idle » : aucun exécuteur vivant ne le relèvera. Un mode `externe`
+    # ou retiré n'attend pas d'exécuteur ; une pause ou un arrêt nommé garde
+    # sa raison.
+    if (state == "idle" and now is not None
+            and _executor_proof_known(row)
+            and (row.get("mode") or "execute") == "execute"
+            and not row.get("retired_ts")
+            and str(row.get("host") or "").strip()
+            and not executor_live(row, now=now, cfg=cfg)):
+        return NO_EXECUTOR_STATE
+    return state
 
 
 def operator_pause_of(row: dict) -> dict | None:
@@ -645,8 +716,9 @@ def read_effort(cfg, row: dict) -> str | None:
         return None
 
 
-def build_agent(row: dict, now: float, effort: str | None = None) -> dict:
-    state = agent_state(row)
+def build_agent(row: dict, now: float, effort: str | None = None,
+                cfg=None) -> dict:
+    state = agent_state(row, now=now, cfg=cfg)
     turn = None
     if state == "working":
         started = row.get("turn_started_ts") or row.get("updated_ts")
@@ -1141,7 +1213,7 @@ def snapshot(db, cfg=None, *, since: str | None = None, project: str | None = No
     action_rows.sort(key=lambda r: (r.get("created_ts") or 0, r["action_id"]))
 
     agent_rows = st.agents(project)
-    agents = [build_agent(r, now, read_effort(cfg, r)) for r in agent_rows]
+    agents = [build_agent(r, now, read_effort(cfg, r), cfg=cfg) for r in agent_rows]
     from . import conversation
     conversation.attach_progress(db, agents)
     cost_rows = st.costs(since_ts=since_ts,

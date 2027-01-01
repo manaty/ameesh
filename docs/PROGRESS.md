@@ -203,7 +203,7 @@ due), otherwise `review` (a refrozen lot goes back to review); `active` otherwis
 |---|---|
 | `name`, `harness`, `model`, `host`, `project` (`team`, otherwise `chantier`) | identity |
 | `effort` | `ameesh set … effort=` setting; **null** = harness default or unknown (local setting of another host) |
-| `state` | `working` \| `idle` \| `paused` \| `stopped` |
+| `state` | `working` \| `idle` \| `paused` \| `stopped` \| `sans_executeur` (#11744 : agent `execute` au repos sans exécuteur vivant sur son hôte) |
 | `status`, `status_text` | raw registry status and its text (reason for a pause) |
 | `paused_on_budget` | (L242b, #1070) `true` when the pause is the budget/pace guard (`status` `blocked` and text `budget : …`, the rule of `handoff.paused`); another `blocked` cause (host not ready, authentication) keeps `false` |
 | `since_ts` | start of the current turn (`working`), end of the last turn (`idle`), last update otherwise |

@@ -417,6 +417,8 @@ class SessionCommandAliasTest(PgTestCase):
         # sans bail vivant : l'oubli local porte sur le primaire, pas sur l'alias
         self.db.execute("UPDATE agent_registry SET lease_expires_at = now() - interval '1 second' "
                         "WHERE name = 'worker'")
+        # #11744 : le runner reste vivant sur l'hôte de l'agent
+        registry.runner_seen(self.db, self.cfg.host, "runner-test@host", ["worker"])
         os.makedirs(self.cfg.agent_dir("worker"), exist_ok=True)
         with open(os.path.join(self.cfg.agent_dir("worker"), "session"), "w",
                   encoding="utf-8") as fh:

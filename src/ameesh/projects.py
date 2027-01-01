@@ -64,8 +64,9 @@ NO_PROJECT = "(no project)"
 
 #: états d'agent (mêmes valeurs que `ameesh progress`)
 _FR_STATE = {"working": "working", "paused": "paused", "idle": "idle",
-             "stopped": "stopped"}
-_STATE_ORDER = {"working": 0, "paused": 1, "idle": 2, "stopped": 3}
+             "stopped": "stopped", "sans_executeur": "sans exécuteur"}
+_STATE_ORDER = {"working": 0, "paused": 1, "idle": 2, "sans_executeur": 3,
+                "stopped": 4}
 #: modes de paiement
 _FR_PAYMENT = {"plan": "plan", "token": "token", None: "?"}
 #: pourquoi un lot ouvert n'a pas d'agent
@@ -170,10 +171,10 @@ def _lot_of(row: dict) -> dict | None:
     return None
 
 
-def build_agent(row: dict, now: float, paid_harnesses=None) -> dict:
+def build_agent(row: dict, now: float, paid_harnesses=None, cfg=None) -> dict:
     from . import progress
 
-    state = progress.agent_state(row)
+    state = progress.agent_state(row, now=now, cfg=cfg)
     if state == "working":
         since = row.get("turn_started_ts") or row.get("status_since_ts")
     else:
@@ -249,12 +250,13 @@ def build_agent(row: dict, now: float, paid_harnesses=None) -> dict:
         "on_task_since_ts": round(float(on_task), 3) if on_task else None,
         "usd_24h": round(float(row.get("usd_24h") or 0.0), 6),
         "turns_24h": int(row.get("turns_24h") or 0),
-        "active": state != "stopped",
+        "active": state not in ("stopped", "sans_executeur"),
     }
 
 
 def build(board: dict, *, now: float | None = None, project: str | None = None,
-          paid_harnesses=None, max_lots: int = MAX_LOTS, viewer: str | None = None) -> dict:
+          paid_harnesses=None, max_lots: int = MAX_LOTS, viewer: str | None = None,
+          cfg=None) -> dict:
     """La vue `ameesh-projects/1` depuis la lecture `projects.board`.
 
     `viewer` (L124) : l'humain qui lit (`human:<id>`), pour l'en-tête des
@@ -266,7 +268,7 @@ def build(board: dict, *, now: float | None = None, project: str | None = None,
     # L123 : le chat du propriétaire n'est l'agent d'aucun projet
     rows = [r for r in board.get("agents") or [] if not is_chat_agent(r)]
     lot_rows = list(board.get("lots") or [])
-    agents = [build_agent(r, now, paid_harnesses) for r in rows]
+    agents = [build_agent(r, now, paid_harnesses, cfg=cfg) for r in rows]
     # L121 (added key): the agent's watch, None when it has none
     watches = {w["agent"]: w for w in board.get("watches") or []}
     for a in agents:
@@ -414,7 +416,7 @@ def snapshot(db, *, project: str | None = None, now: float | None = None,
     if paid_harnesses is None:
         paid_harnesses = _paid_harnesses()
     return build(board, now=now, project=project, paid_harnesses=paid_harnesses,
-                 max_lots=max_lots, viewer=viewer)
+                 max_lots=max_lots, viewer=viewer, cfg=getattr(db, "cfg", None))
 
 
 def viewer_of_session() -> str | None:
@@ -469,7 +471,8 @@ def state_label(agent: dict, now: float) -> str:
 
 def _headline(p: dict) -> str:
     c = p["counts"]
-    parts = ["%d %s" % (c[s], _FR_STATE[s]) for s in ("working", "paused", "idle", "stopped")
+    parts = ["%d %s" % (c[s], _FR_STATE[s])
+             for s in ("working", "paused", "idle", "stopped", "sans_executeur")
              if c.get(s)]
     head = "%s — %d agent(s)%s" % (project_label(p["name"]), len(p["agents"]),
                                    " : " + ", ".join(parts) if parts else "")

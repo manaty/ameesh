@@ -147,6 +147,8 @@ class ProjectsPgTest(PgTestCase):
             registry.upsert(self.db, name, chantier=team, harness=harness, host=self.cfg.host)
             self.db.execute("UPDATE agent_registry SET team = %s, credential_mode = %s,"
                             " responsible = 'human:test' WHERE name = %s", (team, mode, name))
+        # #11744 : preuve d'exécuteur vivant pour l'agent au repos w2
+        registry.runner_seen(self.db, self.cfg.host, "runner-test@host", ["w2"])
         lot = work.add(self.db, title="Écrire la vue par projet", app="alpha", assignee="w1")
         work.move(self.db, lot["id"], "build")
         other = work.add(self.db, title="Deuxième lot", app="alpha", assignee="w1")
