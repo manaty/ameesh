@@ -267,7 +267,7 @@ def parked_lots(lots, held_ids, *, now, horizon):
 def project(reading, history, agents, lots, *, now, idle_after_s=1800,
             fresh_within=180, capacity='burst', cost_eur_h=None, holds=None,
             runs_declared=None, cost=None, latest_ts=None, rest_after_s=None,
-            session_lots=(), frozen_lots=()):
+            session_lots=(), frozen_lots=(), dormant_marks=()):
     """Pure projection. None inputs mean unreadable sources, never empty ones.
 
     `runs_declared` (#5905) is the `(interface, origin)` of `runs_interface`;
@@ -292,10 +292,22 @@ def project(reading, history, agents, lots, *, now, idle_after_s=1800,
     `frozen_lots` (#10759) names the lots whose due wake is currently deferred
     by an open human gate (#8285): their wake does not keep the host busy and
     their contribution to the aggregate `actionable_lots` is subtracted, since
-    the runner will not run them until a human gesture or the 24 h backstop."""
+    the runner will not run them until a human gesture or the 24 h backstop.
+    `dormant_marks` (#11709) names the assigned `intake` lots of this host
+    without start, attribution, note of their assignee or turn for 2 h: they
+    no longer count as work of the host — no lease, no actionable contribution,
+    no quiet interval, no wake — until the sweep returns them to the queue.
+    They are exposed as `dormant_lots` for the view."""
     reading = reading or {}
     rest_s = idle_after_s if rest_after_s is None else min(idle_after_s, rest_after_s)
     out = resources.footprint(reading)
+    dormant = set()
+    for ident in dormant_marks or ():
+        try:
+            dormant.add(int(ident))
+        except (TypeError, ValueError):
+            continue
+    out['dormant_lots'] = sorted(dormant)
     interface, origin = runs_declared or (None, None)
     ts = resources.finite_float(reading.get('sampled_ts'))
     fresh = ts is not None and 0 <= now - ts <= fresh_within
@@ -378,6 +390,7 @@ def project(reading, history, agents, lots, *, now, idle_after_s=1800,
                 and planned_waits.frozen_beyond(lot, now + idle_after_s)):
             exempt_frozen.add(ident)
     frozen_keys = {str(ident) for ident in exempt_frozen}
+    dormant_keys = {str(ident) for ident in dormant}
     future_wakes = {str(lot['id']) for lot in lots
                     if lot.get('id') is not None
                     and (resources.finite_float(lot.get('wake_ts')) or 0) > now}
@@ -403,7 +416,8 @@ def project(reading, history, agents, lots, *, now, idle_after_s=1800,
                      {str(ident) for ident in held_lots})
         lot_lease = (lot_lease
                      and str(agent.get('session_work_item')) not in future_wakes
-                     and str(agent.get('session_work_item')) not in frozen_keys)
+                     and str(agent.get('session_work_item')) not in frozen_keys
+                     and str(agent.get('session_work_item')) not in dormant_keys)
         leases += bool(lot_lease)
         held_actions = 0
         for lot in lots:
@@ -417,7 +431,7 @@ def project(reading, history, agents, lots, *, now, idle_after_s=1800,
             # (`ac` lateral of operations.listing) is subtracted; a
             # follow-up, future or non-active held/frozen lot contributes
             # zero and must not mask another due lot or a due review.
-            if ident in held_lots or ident in exempt_frozen:
+            if ident in held_lots or ident in exempt_frozen or ident in dormant:
                 counted = planned_waits.actionable_contribution(
                     lot, now=now, today=today)
             else:
@@ -459,16 +473,18 @@ def project(reading, history, agents, lots, *, now, idle_after_s=1800,
         updated = _lot_activity(lot)
         try:
             only_session = lot.get('id') is not None and int(lot['id']) in session_only
+            is_dormant = lot.get('id') is not None and int(lot['id']) in dormant
         except (TypeError, ValueError):
             only_session = False
-        if updated is not None and not only_session:
+            is_dormant = False
+        if updated is not None and not only_session and not is_dormant:
             since = max(since, updated)
         # #10672: a wake belongs to the lot's holder and its host. A lot
         # another agent owns and this host only carries as an agent's session
         # must not keep it up: #10664's unanswered 09:04Z wake on rel-01's
         # lot held AG1 (codex1's review session) busy after staging, with no
         # turn, lease or run, and no draining request issued.
-        if not only_session and wake_holds(lot, now + idle_after_s):
+        if not only_session and not is_dormant and wake_holds(lot, now + idle_after_s):
             try:
                 ident = int(lot.get('id'))
             except (TypeError, ValueError):
@@ -810,6 +826,7 @@ def snapshot(cfg, db, canons, readings, *, now=None, listing=None, controls=None
     """
     from . import canon as canon_mod
     from . import planned_waits
+    from . import unstarted
     now = time.time() if now is None else now
     idle_s = max(1.0, float(cfg.idle_after_s))
     fresh = staleness_s(cfg.resource_interval)
@@ -823,6 +840,7 @@ def snapshot(cfg, db, canons, readings, *, now=None, listing=None, controls=None
     agents = lots = None
     latest = {}
     holds = {}
+    dormant = set()
     candidates = {host for host, reading in readings.items()
                   if _can_prove_idle(reading, now=now, fresh_within=fresh)}
     try:
@@ -913,9 +931,16 @@ def snapshot(cfg, db, canons, readings, *, now=None, listing=None, controls=None
                                 'executors': routes, 'enrolled': enrolled}
                 except Exception:  # noqa: BLE001 - doubt keeps #9961
                     gate = None
+        # #11709 : les lots dormants (attribués, jamais démarrés depuis 2 h)
+        # ne retiennent plus leur hôte ; une seule marque par lecture, le même
+        # prédicat que le balayage `unstarted.sweep`.
+        dormant = unstarted.marks(
+            [lot for rows in lots.values() if rows is not None for lot in rows],
+            agents, now=now, holds=holds)
     except Exception:  # unavailable inputs must prevent an idle verdict
         agents = None
         gate = None
+        dormant = set()
     capacity, costs = capacities(canons, names, protected=protected,
                                  baseline_hosts=cfg.baseline_hosts)
     # Ordinary views need elections only for an underspecified baseline
@@ -1000,6 +1025,7 @@ def snapshot(cfg, db, canons, readings, *, now=None, listing=None, controls=None
                             capacity=capacity[host], cost=costs.get(host), holds=holds,
                             latest_ts=latest_ts, rest_after_s=rest_s,
                             session_lots=session_only, frozen_lots=frozen,
+                            dormant_marks=dormant,
                             runs_declared=runs_interface(cfg, canons, host))
         out[host]["baseline_guard"] = host in protected
         control = (controls or {}).get(host) if isinstance(controls, dict) else None

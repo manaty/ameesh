@@ -1148,6 +1148,8 @@ class WorkItems(interface.WorkItems):
         external_claim = ("w.external_claim_session"
                           if has_current_item_columns(self.db)
                           else "to_jsonb(w)->>'external_claim_session'")
+        assign_starts = " OR ".join(
+            "starts_with(e.note, %s)" for _ in interface.ASSIGN_NOTE_PREFIXES)
         rows = self.db.query(
             "SELECT assignee, max(activity_ts) AS latest_updated_ts,"
             " CASE WHEN count(*) FILTER (WHERE state NOT IN (%s)) < %d"
@@ -1164,7 +1166,12 @@ class WorkItems(interface.WorkItems):
             # #9961 ; projetées avec la réduction, sans lecture par lot.
             "     'wake_claim_ts', wake_claim_ts,"
             "     'external_claim_session', external_claim_session,"
-            "     'updated_ts', updated_ts, 'activity_ts', activity_ts)"
+            "     'updated_ts', updated_ts, 'activity_ts', activity_ts,"
+            # #11709 : la preuve de travail de `unstarted.dormant` — début
+            # mesuré, dernière attribution, dernière ligne de l'assigné ou
+            # tour de sa session, et branche déjà posée.
+            "     'started_ts', started_ts, 'assigned_ts', assigned_ts,"
+            "     'holder_ts', holder_ts, 'branch', branch)"
             "   ORDER BY updated_at DESC, id DESC) FILTER (WHERE state NOT IN (%s)), '[]'::jsonb)"
             " END AS open"
             " FROM ("
@@ -1173,7 +1180,12 @@ class WorkItems(interface.WorkItems):
             "          w.updated_at, w.wake_at,"
             "          extract(epoch from w.wake_claim_at)::float8 AS wake_claim_ts,"
             "          %s AS external_claim_session,"
+            "          w.branch AS branch,"
             "          extract(epoch from w.updated_at)::float8 AS updated_ts,"
+            "          extract(epoch from w.started_at)::float8 AS started_ts,"
+            "          extract(epoch from j.assigned_at)::float8 AS assigned_ts,"
+            "          greatest(extract(epoch from j.holder_at)::float8,"
+            "                   extract(epoch from tc.turn_at)::float8) AS holder_ts,"
             "          CASE WHEN w.state IN (%s)"
             "               THEN extract(epoch from w.updated_at)::float8"
             "               ELSE greatest("
@@ -1184,18 +1196,30 @@ class WorkItems(interface.WorkItems):
             "     FROM work_items w"
             "     LEFT JOIN LATERAL ("
             "       SELECT max(e.created_at) FILTER ("
-            "                WHERE (coalesce(e.actor, '') IN ('', %%s)"
-            "                       OR e.actor = w.assignee"
+            "                WHERE (btrim(coalesce(e.actor, '')) IN ('', %%s)"
+            "                       OR btrim(e.actor) = btrim(w.assignee)"
             "                       OR e.state IN (%s)))"
             "                AS qualifying_ts,"
+            "              max(e.created_at) FILTER ("
+            "                WHERE (%s)) AS assigned_at,"
+            "              max(e.created_at) FILTER ("
+            "                WHERE (btrim(coalesce(e.actor, '')) IN ('', %%s)"
+            "                       OR btrim(e.actor) = btrim(w.assignee))) AS holder_at,"
             "              count(*) AS lines"
             "         FROM work_item_events e"
             "        WHERE e.work_item_id = w.id) j ON true"
+            "     LEFT JOIN LATERAL ("
+            "       SELECT max(coalesce(t.started_at, t.recorded_at)) FILTER ("
+            "                WHERE btrim(t.agent) = btrim(w.assignee)) AS turn_at"
+            "         FROM turn_costs t"
+            "        WHERE t.work_item_id = w.id) tc ON true"
             "    WHERE w.assignee = ANY(%%s::text[])"
             " ) a"
             " GROUP BY assignee"
-            % (done_in, limit, done_in, external_claim, active_in, active_in),
-            (*done, *done, *active, interface.UNKNOWN_ACTOR, *active, names))
+            % (done_in, limit, done_in, external_claim, active_in, active_in,
+               assign_starts),
+            (*done, *done, *active, interface.UNKNOWN_ACTOR, *active,
+             *interface.ASSIGN_NOTE_PREFIXES, interface.UNKNOWN_ACTOR, names))
         found = {row["assignee"]: row for row in rows}
         out = {}
         for name in names:
@@ -1232,6 +1256,233 @@ class WorkItems(interface.WorkItems):
             " FROM work_items WHERE id = ANY(%s::bigint[])",
             (sorted(set(wanted)),))
         return {int(row["id"]): row["planned_start"] for row in rows}
+
+    def unstarted_lots(self, *, now, threshold_s, limit=1000) -> list[dict]:
+        """#11709 : candidats au retour à la file (voir l'interface). Même
+        preuve de travail que la projection `activity` : début mesuré du lot,
+        dernière attribution, dernière ligne de l'assigné ou d'un auteur
+        vide/`inconnu`, dernier tour de l'assigné. Les holds, attentes
+        déclarées et l'état de l'agent sont relus par `unstarted.sweep`."""
+        if limit is not None and int(limit) <= 0:
+            return []
+        try:
+            today = _dt.date.fromtimestamp(float(now)).isoformat()
+        except (TypeError, ValueError, OverflowError, OSError):
+            return []
+        assign_starts = " OR ".join(
+            "starts_with(e.note, %s)" for _ in interface.ASSIGN_NOTE_PREFIXES)
+        external = ("w.external_executor" if has_current_item_columns(self.db)
+                    else "to_jsonb(w)->>'external_executor'")
+        sql = (
+            "SELECT w.id, w.state, w.assignee, w.type, w.branch,"
+            "       to_char(w.planned_start, 'YYYY-MM-DD') AS planned_start,"
+            "       extract(epoch from w.wake_at)::float8 AS wake_ts,"
+            "       coalesce(" + external + ", '') AS external_executor,"
+            "       w.title, w.package_id,"
+            "       extract(epoch from w.created_at)::float8 AS created_ts,"
+            "       extract(epoch from w.updated_at)::float8 AS updated_ts,"
+            "       extract(epoch from w.started_at)::float8 AS started_ts,"
+            "       extract(epoch from j.assigned_at)::float8 AS assigned_ts,"
+            "       greatest(extract(epoch from j.holder_at)::float8,"
+            "                extract(epoch from tc.turn_at)::float8) AS holder_ts"
+            "  FROM work_items w"
+            "  LEFT JOIN LATERAL ("
+            "    SELECT max(e.created_at) FILTER (WHERE ("
+            + assign_starts + ")) AS assigned_at,"
+            "           max(e.created_at) FILTER ("
+            "             WHERE btrim(coalesce(e.actor, '')) IN ('', %s)"
+            "                OR btrim(e.actor) = btrim(w.assignee)) AS holder_at"
+            "      FROM work_item_events e"
+            "     WHERE e.work_item_id = w.id) j ON true"
+            "  LEFT JOIN LATERAL ("
+            "    SELECT max(coalesce(t.started_at, t.recorded_at)) FILTER ("
+            "             WHERE btrim(t.agent) = btrim(w.assignee)) AS turn_at"
+            "      FROM turn_costs t"
+            "     WHERE t.work_item_id = w.id) tc ON true"
+            " WHERE w.state = %s"
+            "   AND w.assignee IS NOT NULL AND btrim(w.assignee) <> ''"
+            "   AND NOT starts_with(btrim(w.assignee), %s)"
+            "   AND w.type IS DISTINCT FROM %s"
+            "   AND btrim(coalesce(" + external + ", '')) = ''"
+            "   AND btrim(coalesce(w.branch, '')) = ''"
+            # #11709 B impl-11 : un début par l'assigné courant (postérieur à
+            # la dernière attribution, ou attribution non datée) est un lot
+            # commencé, jamais candidat ; un début antérieur à une
+            # réattribution ne protège pas le nouvel assigné.
+            "   AND (w.started_at IS NULL"
+            "        OR (j.assigned_at IS NOT NULL"
+            "            AND w.started_at < j.assigned_at))"
+            "   AND (w.planned_start IS NULL OR w.planned_start <= %s::date)"
+            "   AND (w.wake_at IS NULL OR w.wake_at <= to_timestamp(%s))"
+            "   AND to_timestamp(%s) - coalesce(greatest("
+            "         w.started_at, j.assigned_at, j.holder_at, tc.turn_at),"
+            "         w.updated_at) >= make_interval(secs => %s::float8)"
+            " ORDER BY coalesce(greatest(w.started_at, j.assigned_at,"
+            "                   j.holder_at, tc.turn_at), w.updated_at), w.id"
+        )
+        params = [*interface.ASSIGN_NOTE_PREFIXES, interface.UNKNOWN_ACTOR,
+                  lifecycle.REQUESTED, "human:", lifecycle.FOLLOW_UP, today,
+                  float(now), float(now), float(threshold_s)]
+        if limit is not None:
+            sql += " LIMIT %s"
+            params.append(int(limit))
+        return self.db.query(sql, tuple(params))
+
+    def unassign_unstarted(self, item_id, *, current, note, actor, now,
+                           threshold_s) -> dict | None:
+        """#11709 : rend un lot d'intake dormant, sous les verrous de l'agent
+        puis du lot (voir l'interface ; ordre invariant agent -> lots, #753).
+        L'agent est relu sous `FOR SHARE` (un tour qui commence, un prompt en
+        attente ou un marqueur comptable le rendent actif) ; ce verrou de ligne
+        est le même que celui pris `FOR UPDATE` par `PendingSpend.put_get`
+        (#11709 B impl-11) : la pose d'un marqueur ne peut ni se glisser
+        pendant la relecture de son absence ni après la désattribution avant
+        son commit. Le lot est relu sous son verrou et sa preuve de travail
+        recomptée dans le journal et le grand livre ; les holds et attentes
+        déclarées (dépendances, date, réveil, engagements, paquet) sont relus
+        dans la même transaction. None si l'une des conditions ne tient plus
+        ou si une preuve est plus récente."""
+        ident = int(item_id)
+        holder = str(current or "").strip()
+        if not holder:
+            return None
+        assign_starts = " OR ".join(
+            "starts_with(e.note, %s)" for _ in interface.ASSIGN_NOTE_PREFIXES)
+        external = ("w.external_executor" if has_current_item_columns(self.db)
+                    else "to_jsonb(w)->>'external_executor'")
+        with self.db.transaction() as tx:
+            # #11709 (B impl-11) : l'état de l'agent est relu et verrouillé
+            # AVANT la ligne du lot (ordre stable agent -> lots, #753/#1425) :
+            # un tour ouvert entre la lecture du balayage et le retour fait
+            # échouer la restitution.
+            agent_rows = tx.query(
+                "SELECT status, (pending_prompt IS NOT NULL) AS has_pending_prompt"
+                "  FROM agent_registry WHERE name = %s FOR SHARE", (holder,))
+            if not agent_rows:
+                return None
+            agent_row = agent_rows[0]
+            status = agent_row.get("status")
+            if status is None:
+                return None
+            if str(status).strip().lower() in ("running", "working"):
+                return None
+            if agent_row.get("has_pending_prompt"):
+                return None
+            pending = tx.query(
+                "SELECT extract(epoch from created_at)::float8 AS turn_started_ts"
+                "  FROM spend_pending WHERE agent = %s", (holder,))
+            if pending and pending[0].get("turn_started_ts") is not None:
+                return None
+            rows = tx.query(
+                "SELECT w.id, w.state, w.assignee, w.type, w.branch,"
+                "       w.priority, w.package_id,"
+                "       to_char(w.planned_start, 'YYYY-MM-DD') AS planned_start,"
+                "       extract(epoch from w.wake_at)::float8 AS wake_ts,"
+                "       coalesce(" + external + ", '') AS external_executor,"
+                "       extract(epoch from w.started_at)::float8 AS started_ts,"
+                "       extract(epoch from w.updated_at)::float8 AS updated_ts"
+                "  FROM work_items w WHERE w.id = %s FOR UPDATE", (ident,))
+            if not rows:
+                return None
+            row = rows[0]
+            assignee = str(row.get("assignee") or "").strip()
+            if (str(row.get("state") or "") != lifecycle.REQUESTED
+                    or not assignee
+                    or assignee.startswith("human:")
+                    or assignee != holder
+                    or lifecycle.is_follow_up(row)
+                    or str(row.get("external_executor") or "").strip()
+                    or str(row.get("branch") or "").strip()):
+                return None
+            planned = row.get("planned_start")
+            if planned not in (None, ""):
+                try:
+                    day = _dt.date.fromisoformat(str(planned)[:10])
+                    today = _dt.date.fromtimestamp(float(now))
+                except (TypeError, ValueError, OverflowError, OSError):
+                    return None
+                if day > today:
+                    return None
+            raw_wake = row.get("wake_ts")
+            if raw_wake is not None:
+                try:
+                    wake = float(raw_wake)
+                except (TypeError, ValueError):
+                    return None
+                if not (wake <= float(now)):
+                    return None
+            ev = tx.query(
+                "SELECT extract(epoch from max(e.created_at) FILTER (WHERE ("
+                + assign_starts + ")))::float8 AS assigned_ts,"
+                "       extract(epoch from max(e.created_at) FILTER ("
+                " WHERE btrim(coalesce(e.actor, '')) IN ('', %s)"
+                "    OR btrim(e.actor) = btrim(%s)))::float8 AS holder_ts"
+                "  FROM work_item_events e WHERE e.work_item_id = %s",
+                (*interface.ASSIGN_NOTE_PREFIXES, interface.UNKNOWN_ACTOR,
+                 assignee, ident))
+            turn_rows = tx.query(
+                "SELECT extract(epoch from max(coalesce(t.started_at,"
+                " t.recorded_at)) FILTER ("
+                " WHERE btrim(t.agent) = btrim(%s)))::float8 AS turn_ts"
+                "  FROM turn_costs t WHERE t.work_item_id = %s",
+                (assignee, ident))
+            started_raw = row.get("started_ts")
+            assigned_raw = ev[0].get("assigned_ts") if ev else None
+            if started_raw is not None:
+                try:
+                    started = float(started_raw)
+                except (TypeError, ValueError):
+                    return None
+                # #11709 B impl-11 : le début relu sous le verrou du lot est
+                # celui de l'assigné courant (postérieur à la dernière
+                # attribution) ou l'attribution n'est pas datée : le lot est
+                # commencé, il n'est pas rendu (§4).
+                if assigned_raw is None:
+                    return None
+                try:
+                    assigned = float(assigned_raw)
+                except (TypeError, ValueError):
+                    return None
+                if started >= assigned:
+                    return None
+            stamps = []
+            for value in (started_raw, assigned_raw,
+                          ev[0].get("holder_ts") if ev else None,
+                          turn_rows[0].get("turn_ts") if turn_rows else None):
+                if value is None:
+                    continue
+                try:
+                    stamps.append(float(value))
+                except (TypeError, ValueError):
+                    return None
+            if not stamps:
+                updated = row.get("updated_ts")
+                if updated is None:
+                    return None
+                try:
+                    stamps.append(float(updated))
+                except (TypeError, ValueError):
+                    return None
+            if float(now) - max(stamps) < float(threshold_s):
+                return None
+            # #11709 (B impl-11) : holds et attentes déclarées relus dans la
+            # même transaction, sous le verrou du lot : un hold ou une
+            # dépendance apparu depuis la lecture du balayage l'emporte.
+            from ... import planned_waits, storage as storage_mod
+            st = storage_mod.of(tx)
+            events = st.progress.lot_hold_events(
+                [ident], planned_waits.HOLD_NOTE_PATTERNS)
+            cfg = getattr(tx, "cfg", None) or getattr(self.db, "cfg", None)
+            if planned_waits.active_holds(
+                    tx, events, cfg=cfg, strict=True).get(ident):
+                return None
+            waits = planned_waits.read(
+                tx, [row], now=now, holds={}, decisions=(), packets=False)
+            if waits.get(ident):
+                return None
+            return WorkItems(tx)._unassign_locked(
+                ident, row.get("assignee"), note, actor,
+                states=(lifecycle.REQUESTED,))
 
     def items_missing_ref(self, *, states, ref_prefix, limit,
                           attempt_prefix="", retry_s=0, terminal_prefix="",

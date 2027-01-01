@@ -3994,6 +3994,8 @@ class Notifier:
         # dans le résumé ; il est marqué livré avec lui, jamais re-poussé.
         self._notice_settle(db, now)
         take = selected is None or "take" in selected
+        if take:
+            self._unstarted_sweep(db, now)
         if take and self.handoff:
             self._budget_handoff(db, now)
         if take and self.take:
@@ -4044,6 +4046,8 @@ class Notifier:
                     self.cfg, db, now=now, local_pool=False,
                     gate_cache=gate_cache, disk_episodes=disk_episodes,
                     **thresholds)
+            if not self._hold_tripped():
+                self._unstarted_sweep(db, now)
             if self.handoff and not self._hold_tripped():
                 self._budget_handoff(db, now)
             if self.take and not self._hold_tripped():
@@ -4574,6 +4578,30 @@ class Notifier:
                                "lot": int(item["id"]), "title": item.get("title")},
                      "human": None, "source": "limite d'en-cours (§4)"}
             self._record("wip_return", entry, "a_blanc" if dry else "rendu", {})
+
+    def _unstarted_sweep(self, db, now: float) -> None:
+        """#11709 : rend à la file les lots d'intake attribués à un agent au
+        repos, jamais démarrés depuis 2 h ; l'hôte qui les portait ne les
+        compte plus (`host_idle`)."""
+        if db is None or self._hold_tripped():
+            return
+        from . import unstarted
+        try:
+            returned = unstarted.sweep(self.cfg, db, now=now,
+                                       dry_run=self.dry_run)
+        except db_mod.DbError:
+            raise
+        except Exception as exc:     # le balayage ne fait jamais tomber les alertes
+            self.log("unstarted sweep failed: %s" % _clean(exc, 200))
+            return
+        for row in returned:
+            item = row["item"]
+            entry = {"alert": {"type": "unstarted_return", "agent": row["agent"],
+                               "lot": int(item["id"]), "title": item.get("title")},
+                     "human": None,
+                     "source": "lot attribué non démarré (2 h)"}
+            self._record("unstarted_return", entry,
+                         "a_blanc" if self.dry_run else "rendu", {})
 
     def _budget_handoff(self, db, now: float) -> None:
         if self._hold_tripped():
