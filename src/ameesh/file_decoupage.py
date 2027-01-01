@@ -118,6 +118,11 @@ courrier toutes les quelques minutes, son dernier tour ne dit pas son repos.
   `roadmap_exhausted` n'est pas émis et le pilote reçoit, une fois par note,
   la tâche d'en sortir la part code (marque `exhausted note refused:`). Le
   sommeil des agents en trop garde son cours.
+* **#11640, hold sans lot cité** : un hold de découpage non daté qui ne
+  cite aucun lot (hors exécutant externe), alors qu'aucune tâche de sous-usage n'est due, est
+  rangé d'office en fenêtre datée (`split hold window:`, réveil armé à
+  l'heure où la tâche peut repartir, au plus 24 h) ; le pilote peut découper
+  plus tôt, son propre réveil armé fait foi.
 """
 from __future__ import annotations
 
@@ -2642,6 +2647,19 @@ def run(cfg, db, *, now: float | None = None, state: dict | None = None,
                     if reviewed:
                         out.append(dict(reviewed, kind="hold_review",
                                         project=project))
+                    # #11640 : sans lot attendu ni tâche due, le hold est
+                    # daté d'office jusqu'à la prochaine tâche de sous-usage.
+                    try:
+                        dated = (None if item.startable or item.baskets
+                                 else date_hold(db, project, split, hold,
+                                                now=now,
+                                                plan_alerts=plan_alerts(),
+                                                actor=actor))
+                    except Exception:  # noqa: BLE001 - une date ne renverse pas la passe
+                        dated = None
+                    if dated:
+                        out.append(dict(dated, kind="hold_window",
+                                        project=project))
         if item.startable or item.baskets or verdict == REOPENED_STATE:
             reason = REOPEN_REASON % project if verdict == REOPENED_STATE else None
             woken = [] if dry_run else _wake(db, project, listing, reason=reason)
@@ -2893,6 +2911,15 @@ HOLD_REVIEW_NOTE_PREFIX = "split hold review:"
 #: #11595 : état du notifieur, `{lot de découpage: {"key": hold, "waited":
 #: [lots cités non résolus à la première lecture du hold]}}`
 HOLD_REVIEW_STATE_KEY = "split_hold_waited"
+#: #11640 : marque, sur le lot de découpage, de la fenêtre datée posée d'office
+#: sur un hold sans lot attendu : `split hold window: <clé du hold> …` avec le
+#: réveil armé à l'heure où la tâche de sous-usage peut repartir. Le débit la
+#: lit comme une fenêtre d'observation du pilote (#4235).
+HOLD_WINDOW_NOTE_PREFIX = "split hold window:"
+#: #11640 : borne de la fenêtre posée d'office ; au-delà, le hold redevient
+#: une attente ordinaire et le pilote est relancé (canon §4 : file vide, il
+#: découpe), même si la prochaine fenêtre du forfait est plus loin.
+HOLD_WINDOW_MAX_S = 24 * 3600.0
 
 
 def unclaimed_intake(lots: list, project: str, *, exclude=()) -> list:
@@ -3120,6 +3147,124 @@ def hold_cited_lots(db, split_id: int, note: str) -> tuple[list[int], list[int]]
     return known, pending
 
 
+def hold_key(hold: dict) -> str:
+    """#11595, #11640 : la clé d'un hold de découpage — sa pose et l'empreinte
+    de sa note ; un hold reposé ou réécrit porte une autre clé."""
+    import hashlib
+    note = str((hold or {}).get("note") or "")
+    digest = hashlib.sha256(note.encode("utf-8")).hexdigest()[:12]
+    return "%d-%s" % (int(float((hold or {}).get("since") or 0.0)), digest)
+
+
+def _earliest_fire(resets_at: float, window_s: float, tail_s: float) -> float:
+    """#11640 : le premier instant où `plan_underused` peut alerter sur la
+    fenêtre qui finit à `resets_at` : le début de la queue (`fin_de_fenetre`),
+    ou le quart écoulé d'une fenêtre d'un jour ou plus (`sous_rythme`)."""
+    tail = min(float(tail_s), su.PLAN_TAIL_MAX_FRACTION * window_s)
+    earliest = resets_at - tail
+    if window_s >= su.PLAN_PACE_MIN_WINDOW_S:
+        earliest = min(earliest, resets_at - window_s
+                       + su.PLAN_PACE_MIN_ELAPSED * window_s)
+    return earliest
+
+
+def _served_windows(db, lot: int) -> set:
+    """#11640 : les clés de fenêtre déjà servies par une tâche de sous-usage
+    sur le lot de découpage (`underuse task: <clé> …`)."""
+    served = set()
+    for row in work.events_noted(db, int(lot), UNDERUSE_NOTE_PREFIX) or ():
+        rest = str((row or {}).get("note") or "")[len(UNDERUSE_NOTE_PREFIX):]
+        head = rest.strip().split(" ", 1)[0]
+        served.update(part for part in head.split(",") if part)
+    return served
+
+
+def next_underuse_at(gauges: dict, served, now: float, *,
+                     tail_s: float = su.DEFAULT_PLAN_TAIL_S
+                     ) -> tuple[float, str] | None:
+    """#11640 : `(instant, clé)` de la prochaine fenêtre où la tâche de
+    sous-usage peut repartir, d'après les jauges des comptes
+    (`latest_account_gauges`) et les fenêtres déjà servies (`served`, clés de
+    `underuse_window_key`). Une fenêtre en cours non servie dont la queue
+    n'est pas encore ouverte compte à l'ouverture de sa queue ; une fenêtre
+    servie, ou dont la queue est ouverte sans alerte, compte à la fenêtre
+    suivante (reset + même règle). Rend None sans jauge datée."""
+    best = None
+    for (harness, account), rows in sorted(
+            (gauges or {}).items(), key=lambda kv: (kv[0][0], kv[0][1] or "")):
+        for gauge, _seen in rows or ():
+            if getattr(gauge, "scope", None):
+                continue
+            span = su.expiring(gauge, now)
+            window_s = float(getattr(gauge, "window_s", 0.0) or 0.0)
+            if span is None or window_s <= 0:
+                continue
+            resets_at = float(span[0])
+            key = "%s/%s/%s@%d" % (harness or "?", account or "default",
+                                   gauge.key or "?", int(resets_at))
+            at = _earliest_fire(resets_at, window_s, tail_s)
+            if key in served or at <= now:
+                at = _earliest_fire(resets_at + window_s, window_s, tail_s)
+            if at > now and (best is None or at < best[0]):
+                best = (at, key)
+    return best
+
+
+def date_hold(db, project: str, split: dict, hold: dict, *, now: float,
+              plan_alerts: list, gauges: dict | None = None,
+              actor: str = DECOUPAGE_ACTOR) -> dict | None:
+    """#11640 : un hold de découpage qui ne cite aucun lot (références
+    étrangères et lots réservés à un exécutant externe ignorés, comme
+    `hold_cited_lots`), posé sans date, alors qu'aucune tâche de sous-usage n'est
+    due, est rangé d'office en fenêtre datée : marque `split hold window:` sur
+    le lot de découpage, réveil armé à l'heure où la tâche peut repartir
+    (`next_underuse_at`, borné à `HOLD_WINDOW_MAX_S`). Le débit la lit comme la
+    fenêtre du pilote : ni attente d'agent, ni alerte de capacité, ni relance
+    horaire avant l'échéance. Le pilote garde le droit de découper plus tôt ;
+    une fois par hold. Rien si le lot a déjà un réveil armé (celui du pilote
+    fait foi) ou si le hold est déjà une fenêtre, une déclaration externe ou
+    une note d'épuisement. Rend le geste ou None."""
+    if split is None or not hold:
+        return None
+    lot = int(split["id"])
+    note = str(hold.get("note") or "")
+    if (EXHAUSTED_RE.match(note) or planned_waits.observation_hold(note)
+            or planned_waits.external_hold(note) is not None):
+        return None
+    # Seul un hold qui ne cite aucun lot connu est daté : un hold qui cite des
+    # lots, même tous pris, relève de `review_hold` (#11577, #11595), dont le
+    # réveil ne doit pas être masqué par une fenêtre.
+    known, _pending = hold_cited_lots(db, lot, note)
+    if known:
+        return None
+    if plan_alerts:
+        keys = [key for key in underuse_window_key(plan_alerts).split(",") if key]
+        if any(not _marked(db, lot, UNDERUSE_NOTE_PREFIX, key) for key in keys):
+            return None             # la tâche est due : elle part cette passe
+    key = hold_key(hold)
+    if _marked(db, lot, HOLD_WINDOW_NOTE_PREFIX, key):
+        return None
+    from .debit import wake_state
+    try:
+        armed = wake_state(work.events(db, lot, None) or ())
+    except Exception:  # noqa: BLE001 - journal illisible : rien d'office
+        return None
+    if armed is not None and float(armed.get("due_ts") or 0.0) > now:
+        return None
+    if gauges is None:
+        gauges = su.latest_account_gauges(db, now)
+    found = next_underuse_at(gauges, _served_windows(db, lot), now)
+    if found is None:
+        return None
+    due_ts, window = found
+    due_ts = min(float(due_ts), now + HOLD_WINDOW_MAX_S)
+    work.note(db, lot, "%s %s prochaine tâche de sous-usage (%s), hold sans "
+              "lot attendu de %s ; le pilote peut découper plus tôt"
+              % (HOLD_WINDOW_NOTE_PREFIX, key, window, hold.get("by") or "?"),
+              actor=actor, wake_ts=due_ts)
+    return {"lot": lot, "due_ts": due_ts, "window": window, "hold": key}
+
+
 def review_hold(db, project: str, split: dict, hold: dict, *, listing=(),
                 cfg=None, canons=None, actor: str = DECOUPAGE_ACTOR,
                 state: dict | None = None) -> dict | None:
@@ -3141,9 +3286,7 @@ def review_hold(db, project: str, split: dict, hold: dict, *, listing=(),
     lot = int(split["id"])
     note = str(hold.get("note") or "")
     known, pending = hold_cited_lots(db, lot, note)
-    import hashlib
-    digest = hashlib.sha256(note.encode("utf-8")).hexdigest()[:12]
-    key = "%d-%s" % (int(float(hold.get("since") or 0.0)), digest)
+    key = hold_key(hold)
     memo = {} if state is None else state.setdefault(HOLD_REVIEW_STATE_KEY, {})
     entry = memo.get(str(lot))
     if not isinstance(entry, dict) or entry.get("key") != key:
