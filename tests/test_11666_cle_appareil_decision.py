@@ -241,7 +241,7 @@ class CanonRemovalTest(unittest.TestCase):
                     None, {"approver": ALICE, "credential_id": "device:one"}, "ab" * 32,
                     run=run)
             self.assertEqual(out["status"], "proposed")
-            self.assertEqual(out["branch"], "device-revoke/" + "ab" * 8)
+            self.assertEqual(out["branch"], dd.removal_branch("ab" * 32, "device:one"))
             shown = subprocess.run(
                 ["git", "-C", origin, "show", out["branch"] + ":membres/alice.md"],
                 capture_output=True, text=True, check=True).stdout
@@ -294,7 +294,7 @@ class CanonRemovalTest(unittest.TestCase):
                     dd.propose_canon_removal(
                         None, {"approver": ALICE, "credential_id": "device:one"},
                         "ab" * 32, run=run)
-                branch = "device-revoke/" + "ab" * 8
+                branch = dd.removal_branch("ab" * 32, "device:one")
                 first = subprocess.run(
                     ["git", "-C", origin, "rev-parse", branch],
                     capture_output=True, text=True, check=True).stdout.strip()
@@ -443,6 +443,61 @@ class RevokeCommandTest(unittest.TestCase):
         self.assertEqual((first, second), (1, 0))
         self.assertEqual(calls, [("device:one", fp), ("device:one", fp)])
         self.assertIn("already revoked", out.getvalue())
+
+
+class SharedKeyRemovalTest(unittest.TestCase):
+    """Revue ameesh-cx2 (#61033) : deux credentials d'une même clé."""
+
+    CARD = CARD.replace("""  # une passkey""", """  - facade: device-es256
+    credential_id: device:two
+    public_key: AAAA
+  # une passkey""")
+
+    def test_each_credential_has_its_own_branch_and_retry(self):
+        def git(*argv, cwd=None):
+            subprocess.run(["git", *argv], cwd=cwd, check=True, capture_output=True)
+
+        def run(argv, *, cwd=None, stdin=None):
+            if argv[:3] == ["gh", "pr", "create"]:
+                return "https://example.invalid/pr/%s" % argv[argv.index("--head") + 1]
+            if argv[:3] == ["gh", "pr", "list"]:
+                return "[]"
+            if argv[:2] == ["git", "-C"] and "commit" in argv:
+                argv = argv[:3] + ["-c", "user.name=t", "-c", "user.email=t@t"] + argv[3:]
+            return dd._run(argv, cwd=cwd, stdin=stdin)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            origin, clone = os.path.join(tmp, "origin.git"), os.path.join(tmp, "clone")
+            git("init", "--quiet", "--bare", "-b", "main", origin)
+            git("clone", "--quiet", origin, clone)
+            os.makedirs(os.path.join(clone, "membres"))
+            with open(os.path.join(clone, "membres", "alice.md"), "w") as handle:
+                handle.write(self.CARD)
+            git("add", ".", cwd=clone)
+            git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "--quiet", "-m",
+                "card", cwd=clone)
+            git("push", "--quiet", "origin", "HEAD:main", cwd=clone)
+            found = (SimpleNamespace(repo=clone, rev="origin/main"),
+                     SimpleNamespace(path="membres/alice.md"))
+            fp = "ab" * 32
+            with mock.patch.object(dd, "_card_of", return_value=found), \
+                    mock.patch.dict(os.environ, {"TMPDIR": tmp}):
+                for attempt in ("first", "retry"):
+                    outs = {cred: dd.propose_canon_removal(
+                        None, {"approver": ALICE, "credential_id": cred}, fp, run=run)
+                        for cred in ("device:one", "device:two")}
+                    with self.subTest(attempt):
+                        self.assertEqual({o["status"] for o in outs.values()},
+                                         {"proposed"}, outs)
+                        self.assertEqual(len({o["branch"] for o in outs.values()}), 2)
+            for cred, out in outs.items():
+                shown = subprocess.run(
+                    ["git", "-C", origin, "show", out["branch"] + ":membres/alice.md"],
+                    capture_output=True, text=True, check=True).stdout
+                creds = [e["credential_id"] for e in canon_mod.load_yaml(
+                    canon_mod.split_frontmatter(shown))["authenticators"]]
+                other = "device:two" if cred == "device:one" else "device:one"
+                self.assertEqual(creds, [other, "pk"])
 
 
 class PureTest(unittest.TestCase):

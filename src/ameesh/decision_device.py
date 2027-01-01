@@ -21,7 +21,7 @@ la clé du PC.
   modification, l'authentificateur reste tel qu'il était.
 * Révocation : `ameesh decide device revoke <empreinte>` révoque aussitôt au
   registre (sans la clé d'appareil), puis ouvre la PR du canon qui retire
-  l'entrée de la fiche Member (`device-revoke/<empreinte>`, fusion par le
+  l'entrée de la fiche Member (`device-revoke/<empreinte>-<credential>`, fusion par le
   circuit du canon). Une empreinte ainsi révoquée n'est jamais réenrôlée par
   la synchronisation, même tant que le canon la porte encore. Une signature non
   encore consommée est refusée : la vérification relit la ligne ACTIVE.
@@ -341,9 +341,17 @@ def _card_of(cfg, approver: str, credential_id: str):
     return None
 
 
+def removal_branch(fp: str, credential_id: str) -> str:
+    """Branche du retrait d'UNE entrée : empreinte et credential (revue cx2 :
+    deux credentials d'une même clé ont chacun leur branche et leur PR)."""
+    return "device-revoke/%s-%s" % (
+        fp[:16], hashlib.sha256(credential_id.encode("utf-8")).hexdigest()[:8])
+
+
 def propose_canon_removal(cfg, revoked: dict, fp: str, *, run=_run) -> dict:
     """Ouvre la PR du canon qui retire l'entrée révoquée de la fiche Member
-    (branche `device-revoke/<empreinte>` depuis la révision canonique) ;
+    (branche `removal_branch(empreinte, credential)` depuis la révision
+    canonique) ;
     la fusion suit le circuit du canon, jamais cette commande."""
     found = _card_of(cfg, revoked["approver"], revoked["credential_id"])
     if found is None:
@@ -352,7 +360,7 @@ def propose_canon_removal(cfg, revoked: dict, fp: str, *, run=_run) -> dict:
     remote, _, base = source.rev.partition("/")
     if not base:
         raise DeviceError("canonical revision %s is not a remote branch" % source.rev)
-    branch = "device-revoke/%s" % fp[:16]
+    branch = removal_branch(fp, revoked["credential_id"])
     run(["git", "-C", source.repo, "fetch", "--quiet", remote, base])
     tree = tempfile.mkdtemp(prefix="device-revoke-", dir=os.environ.get("TMPDIR"))
     try:
