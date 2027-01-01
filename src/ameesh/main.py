@@ -193,10 +193,6 @@
   ameesh migrate [--dry-run [--json] | --additive-only]
         apply schema migrations; `--dry-run --json` is the stable
         `ameesh-migrate-dry-run/1` report (pending, modified, unknown);
-  ameesh plan-elements link <lot> <project>/<key> | unlink <lot>
-        | show --project P [--days 7] [--json]
-        #11734: typed lot → plan/<project>/ element link (checked against the
-        applied canon) and the elements in production (canon §4, §5);
   ameesh model-report [--json] [--project P] [--days N] [--at T] [--start T] [--end T]
         rapport d'évaluation des modèles en lecture seule (étude #6650, unité
         M1) : fenêtre UTC, cohortes d'intégration et de staging séparées,
@@ -225,6 +221,10 @@
         roadmap: dated commitments, proposals drawn from decisions,
         text Gantt (schema ameesh-roadmap/1, L96); planned dates of a
         task or a card: `ameesh work plan <id> --start DATE --end DATE --delivery DATE`;
+  ameesh plan-elements link <lot> <project>/<key> | unlink <lot>
+        | show --project P [--days 7] [--json]
+        #11734: typed lot → plan/<project>/ element link (checked against the
+        applied canon) and the elements in production (canon §4, §5);
   ameesh pod-admission [--set-ca] [--template FILE] [--cert FILE] [--key FILE]
         child-pod admission webhook: checks each pod against its
         `pod_requests` row and the frozen template (independent authority,
