@@ -216,6 +216,61 @@ class WakeForHostPgTest(PgTestCase):
         self.assertEqual(len(self.mails(lot)), 1)
         self.assertEqual(len(self.wakes(lot)), 1)
 
+    def reconciled(self):
+        """Ce que fait `reconcile_loss` : l'hôte perdu repasse directement
+        `available` prises ouvertes, et la réouverture est journalisée."""
+        from ameesh.storage.postgres import host_lifecycle as pg
+        with self.db.transaction() as tx:
+            row = tx.query(
+                "UPDATE host_lifecycle SET mode='available', claims_open=true,"
+                " release_state='busy', updated_at=clock_timestamp()"
+                " WHERE host=%s RETURNING generation", (self.host,))[0]
+            pg._claims_reopened(tx, self.host, row["generation"], None,
+                                "reconcile")
+
+    def test_mediated_reconciled_host_is_served_by_the_server_pass(self):
+        """Revue B : un hôte médié rouvert directement `available` n'est ni
+        `draining`/`returning` ni l'hôte local du serveur ; la passe du
+        serveur médié le sert quand même."""
+        from ameesh.mediated_executor import server
+        lot = self.lot()
+        self.drain()
+        self.hold(lot, "hold: %s perdu, ménage propre à l'hôte" % self.host)
+        self.reconciled()
+        with mock.patch.object(server, "mediated_hosts",
+                               return_value=[self.host]), \
+                mock.patch.object(host_release, "_canon_read",
+                                  return_value=((), False)):
+            server.release_once(self.cfg, self.db)
+        self.assertEqual(len(self.mails(lot)), 1)
+        self.assertEqual(len(self.wakes(lot)), 1)
+
+    def test_an_available_host_of_another_runner_keeps_its_scan_slot(self):
+        lot = self.lot()
+        self.drain()
+        self.hold(lot, "hold: attendre %s" % self.host)
+        self.reconciled()
+        with mock.patch.object(host_release, "_canon_read",
+                               return_value=((), False)):
+            result = host_release.once(self.cfg, self.db, local_host=None,
+                                       actor="runner-test")
+        self.assertEqual(result["hosts"], [])
+        self.assertEqual(len(self.mails(lot)), 1)
+        self.assertEqual(self.db.query(
+            "SELECT host FROM host_release_locks WHERE host=%s",
+            (self.host,)), [])
+
+    def test_a_served_wave_is_not_read_again(self):
+        lot = self.lot()
+        self.drain()
+        self.hold(lot, "hold: attendre %s" % self.host)
+        self.reconciled()
+        self.assertEqual(len(hrw.wake_for_host(self.db, self.host)), 1)
+        with mock.patch.object(storage.of(self.db).operations.__class__,
+                               "open_lots_activity",
+                               side_effect=AssertionError("relu")):
+            self.assertEqual(hrw.wake_for_host(self.db, self.host), [])
+
     def test_a_failing_wake_never_stops_the_scanner(self):
         self.drain()
         self.api.undrain(self.host, actor="human:proprio")

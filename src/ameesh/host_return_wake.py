@@ -33,7 +33,10 @@ Un lot est réveillé pour un retour seulement si :
 La passe s'exécute dans `host_release.once`, sous le verrou par hôte du
 balayage : un hôte `returning` est balayé par tous les exécuteurs, un hôte
 `available` par le sien (revenu, il tourne). Elle ne lit les holds que si un
-retour récent existe ; un hôte fermé, perdu ou jamais drainé ne lit rien.
+retour récent existe, une fois par vague (`host.return_woken`) ; un hôte
+fermé, perdu ou jamais drainé ne lit rien. #11700 (revue B) : un hôte rouvert
+directement en `available` (`reconcile_loss`, hôte médié sans exécuteur
+propre) est servi après la boucle de `once`, hors verrou.
 """
 from __future__ import annotations
 
@@ -48,6 +51,9 @@ from . import work_lifecycle as lifecycle
 RETURN_WAKE_WINDOW_S = 3600.0
 #: événement écrit par le stockage à chaque réouverture des prises
 REOPENED_EVENT = "host.claims_reopened"
+#: une vague servie : ses holds qualifiants, posés avant la réouverture, ont
+#: tous été lus ; les passes suivantes ne relisent plus les lots ouverts
+DONE_EVENT = "host.return_woken"
 #: marqueur d'idempotence au journal du lot (une fois par vague)
 MARK = "host %s returned (generation %s)"
 
@@ -144,9 +150,15 @@ def wake_for_host(db, host: str, *, now: float | None = None,
         now=now)
     if episode is None:
         return []
+    done = store.events.recent_type(DONE_EVENT, 2, 20, object="host:" + host)
+    if any((event.get("data") or {}).get("generation") == episode["generation"]
+           and float(event.get("ts") or 0.0) >= episode["reopened_ts"]
+           for event in done):
+        return []
     lots = [row for row in store.operations.open_lots_activity(None) or ()
             if row.get("assignee")]
     if not lots:
+        _served(store, episode, 0)
         return []
     events = store.progress.lot_hold_events(
         [int(row["id"]) for row in lots], planned_waits.HOLD_NOTE_PATTERNS)
@@ -178,4 +190,13 @@ def wake_for_host(db, host: str, *, now: float | None = None,
         except (work_mod.WorkError, ValueError):
             continue  # lot fermé ou changé entre-temps : rien à réveiller
         woken.append(row)
+    _served(store, episode, len(woken))
     return woken
+
+
+def _served(store, episode, woken: int) -> None:
+    """La vague est servie : un hold posé après la réouverture ne la concerne
+    pas, aucune passe suivante n'a donc de lot à lire pour elle."""
+    store.events.record(DONE_EVENT, "host:" + episode["host"], None, {
+        "generation": episode["generation"],
+        "reopened_ts": episode["reopened_ts"], "woken": woken})

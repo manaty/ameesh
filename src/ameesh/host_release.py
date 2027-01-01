@@ -2620,7 +2620,20 @@ def once(cfg, db, *, local_host=None, actor="", now=None, runner=None,
     if local_host and (wanted is None or local_host in wanted):
         owners.append(local_host)
     owners = sorted(set(owners))
+    # #11700: a host reopened straight to `available` (`reconcile_loss`, a
+    # mediated host with no runner of its own) is in no lock loop: its
+    # return wake is served after the loop, without taking its scan lock
+    # (that would spend its idle-scan slot). `updated_ts` only preselects;
+    # the `host.claims_reopened` event stays the proof.
+    returned_open = sorted(
+        host for host, control in controls.items()
+        if control.get("mode") == "available" and host not in owners
+        and (wanted is None or host in wanted)
+        and control.get("updated_ts") is not None
+        and now - float(control["updated_ts"])
+        <= host_return_wake.RETURN_WAKE_WINDOW_S)
     if not owners:
+        _wake_returned_open(db, returned_open, now=now, actor=actor, cfg=cfg)
         return {"now": now, "hosts": []}
     # #4148: the release scanner runs on every agent runner, every minute.
     # The expensive work views are read only when a controlled host needs them
@@ -2709,7 +2722,19 @@ def once(cfg, db, *, local_host=None, actor="", now=None, runner=None,
             except Exception:  # noqa: BLE001 - the scanner must live
                 pass
             api.finish_release_scan(host, owner=owner)
+    _wake_returned_open(db, returned_open, now=now, actor=actor, cfg=cfg)
     return {"now": now, "hosts": owners}
+
+
+def _wake_returned_open(db, hosts, *, now, actor, cfg):
+    """#11700: the return wake of hosts outside the lock loop. Without the
+    lock, the mail idempotency key keeps one message per lot and wave."""
+    for host in hosts:
+        try:
+            host_return_wake.wake_for_host(db, host, now=now,
+                                           actor=actor or "ameesh", cfg=cfg)
+        except Exception:  # noqa: BLE001 - the scanner must live
+            pass
 
 
 def _pending_adapter_requests(db, host):
