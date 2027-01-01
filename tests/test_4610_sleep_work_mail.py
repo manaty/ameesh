@@ -22,7 +22,7 @@ from unittest import mock
 from ameesh import file_decoupage as fd
 from ameesh import mail, mechanics, registry, undeliverable, work
 
-from .support import PgTestCase
+from .support import PgTestCase, legacy_split
 
 #: La fenêtre du courrier est large : les témoins sautent de 1800 s pour
 #: créer le lot de découpage, un courrier déposé au début resterait sinon plus
@@ -68,9 +68,9 @@ class SleepWorkMailTest(PgTestCase):
         return int(rows[0]["id"])
 
     def make_split(self):
+        # #11707 : le module n'ouvre plus de découpage ; lot d'avant la règle
         self.run_pass(0, self.listing())
-        self.run_pass(1800, self.listing())
-        return self.split_lot()
+        return legacy_split(self.db)
 
     def notes(self, lot):
         return [r["note"] for r in self.db.query(

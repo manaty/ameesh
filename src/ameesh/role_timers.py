@@ -84,6 +84,12 @@ and no head or gate changed (freeze, merge, CI, staging), and journals the
 skip as an ``auditor.pass`` event without a mail (no turn is opened). A read
 error plays the pass; only a played pass mails the auditor.
 
+#11707 (canon §4): steering is on events only. The hourly short pass is no
+longer planned; ``--install`` stops and removes ``ameesh-auditeur-court``
+where it is posed and ``--check`` names it while it remains. The auditor's
+only weekly cadence is ``ameesh-auditeur-hebdo`` (Mondays 06:00Z, ``ameesh
+auditor hebdo``): three figures to the owner, one ``info`` mail per ISO week.
+
 #6777: the daily impact-map measurement (``carte.yml``) is a role timer too.
 GitHub starts its cron six to eight hours late, outside the measurement
 window [00:00, 07:00)Z; the hand-posed ``ameesh-carte.timer`` of #6157 was
@@ -221,6 +227,21 @@ AUDITOR_MAIL = ("Passage court (chaque heure). Consigne : ameesh/docs/%s.md, à 
 #: instead of judging N's unit stale under N-1 (and turning the rollback red).
 AUDITOR_TICK = True
 
+#: #11707 (canon §4, cadrage #11705) : pilotage sur événement seulement. Le
+#: passage horaire ci-dessus n'est plus planifié : ses unités, déjà posées sur
+#: les candidats, sont arrêtées et retirées par `--install` et signalées par
+#: `--check`. Les noms restent (clé du courrier de passe, sonde de `vm.sh`).
+RETIRED_UNITS = (AUDITOR_UNIT,)
+#: #11707 : la seule cadence qui reste à l'auditeur hors des nuits : les trois
+#: chiffres du lundi à l'owner (`ameesh auditor hebdo`), un courrier `info`
+#: par semaine ISO. La passe n'ouvre ni tour ni lot.
+WEEKLY_PASS = AUDITOR_ROLE + "-hebdo"
+WEEKLY_UNIT = "ameesh-" + WEEKLY_PASS
+WEEKLY_INTERVAL_S = 7 * 24 * 3600
+WEEKLY_CALENDAR = "Mon *-*-* 06:00:00 UTC"
+WEEKLY_DESCRIPTION = ("ameesh — auditor weekly figures to the owner, under the "
+                      "elected role lease (#11707)")
+
 #: #10186: la table de référence (L157b) reste le passage de l'auditeur, mais
 #: le maillage n'a plus à attendre un tour d'agent pour la publier : la fiche
 #: Agent qui déclare `auditeur` porte aussi cette minuterie quotidienne, et
@@ -274,6 +295,8 @@ class TimerSpec:
             return RELEASE_UNIT
         if self.name == AUDITOR_PASS:
             return AUDITOR_UNIT
+        if self.name == WEEKLY_PASS:
+            return WEEKLY_UNIT
         if self.name == CARTE_PASS:
             return CARTE_UNIT
         if self.name == NOCTURNE_PASS:
@@ -831,8 +854,9 @@ def plan(*, host: str, role: str, row: dict, settings, watch_intervals,
     nothing, and an unreadable declaration is reported blocked.
     ``release`` is the ``(blocked, detail)`` of :func:`release_reach`; ``None``
     leaves the release tick out of the plan (#5748).
-    A card declaring the auditor role carries its short pass and the nightly
-    reference-table publication (#5863, #10186).
+    A card declaring the auditor role carries its weekly figures (#11707,
+    which retired the hourly short pass of #5863) and the nightly
+    reference-table publication (#10186).
     ``roles`` overrides the roles read on ``row`` (tests, callers holding the
     card); the default reads the projection ``canon sync`` wrote, never a name.
     """
@@ -856,8 +880,9 @@ def plan(*, host: str, role: str, row: dict, settings, watch_intervals,
         return report
     if auditor:
         report["timers"] = [
-            TimerSpec(AUDITOR_PASS, AUDITOR_PASS, AUDITOR_INTERVAL_S,
-                      AUDITOR_DESCRIPTION).as_json(),
+            # #11707 : plus de passage horaire ; le relevé du lundi seulement.
+            TimerSpec(WEEKLY_PASS, WEEKLY_PASS, WEEKLY_INTERVAL_S,
+                      WEEKLY_DESCRIPTION).as_json(),
             # #10186 : la table de référence (L157b) se publie chaque nuit sous
             # le même bail ; le maillage n'attend plus un tour d'auditeur.
             TimerSpec(ESTIMATES_PASS, ESTIMATES_PASS, ESTIMATES_INTERVAL_S,
@@ -994,6 +1019,8 @@ def render_service(spec: TimerSpec, *, role: str, bin_path: str = DEFAULT_BIN) -
         return render_release_service(bin_path=bin_path)
     if spec.name == AUDITOR_PASS:
         return render_auditor_service(role=role, bin_path=bin_path)
+    if spec.name == WEEKLY_PASS:
+        return render_weekly_service(role=role, bin_path=bin_path)
     if spec.name == ESTIMATES_PASS:
         return render_estimates_service(role=role, bin_path=bin_path)
     if spec.name == SWEEP_PASS:
@@ -1178,6 +1205,34 @@ def render_auditor_service(*, role: str, bin_path: str = DEFAULT_BIN) -> str:
     ))
 
 
+def render_weekly_service(*, role: str, bin_path: str = DEFAULT_BIN) -> str:
+    """#11707: the auditor's three Monday figures to the owner (canon §4).
+
+    Under the role's live lease; the mail carries a per-week idempotency key,
+    so a takeover or a catch-up (``Persistent=true``) never sends twice. The
+    pass mails the owner ``info`` only: it wakes no agent and opens no lot.
+    """
+    binary = _check_bin(bin_path)
+    return "\n".join((
+        "# generated by `ameesh role timers` — do not edit; rerun the command",
+        "# #11707: on every candidate of the %s role; only the live lease holder"
+        " sends the weekly figures, once per ISO week." % role,
+        "[Unit]",
+        "Description=%s" % WEEKLY_DESCRIPTION,
+        "After=network-online.target",
+        "Wants=network-online.target",
+        "",
+        "[Service]",
+        "Type=oneshot",
+        "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin",
+        "EnvironmentFile=%h/.config/ameesh/env",
+        "ExecStart=%s role run %s -- %s auditor hebdo" % (binary, role, binary),
+        "TimeoutStartSec=10min",
+        "NoNewPrivileges=yes",
+        "",
+    ))
+
+
 def render_estimates_service(*, role: str, bin_path: str = DEFAULT_BIN) -> str:
     """#10186: the nightly publication of the reference table (L157b).
 
@@ -1339,6 +1394,24 @@ def render_timer(spec: TimerSpec) -> str:
             "",
             "[Timer]",
             "OnCalendar=%s" % AUDITOR_CALENDAR,
+            "AccuracySec=1min",
+            "Persistent=true",
+            "",
+            "[Install]",
+            "WantedBy=timers.target",
+            "",
+        ))
+    if spec.name == WEEKLY_PASS:
+        # #11707: the Monday wall clock, so a takeover keeps the same slot;
+        # Persistent=true catches up a host that was off (the mail is keyed
+        # by ISO week: a catch-up after a send writes nothing).
+        return "\n".join((
+            "# generated by `ameesh role timers` — do not edit; rerun the command",
+            "[Unit]",
+            "Description=ameesh auditor weekly figures, Mondays (#11707)",
+            "",
+            "[Timer]",
+            "OnCalendar=%s" % WEEKLY_CALENDAR,
             "AccuracySec=1min",
             "Persistent=true",
             "",
@@ -1589,6 +1662,11 @@ def install(report: dict, *, directory: Path, bin_path: str = DEFAULT_BIN,
             out("wrote %s" % spec.timer)
         timers.append(spec.timer)
 
+    if report.get("auditor"):
+        # #11707 : les unités du passage horaire retiré sont arrêtées et
+        # retirées ; sans ce geste, l'hôte déjà posé le garderait.
+        removed.extend(_remove_retired(directory, apply=apply))
+
     # the notifier drop-in belongs to the role timers only: a watch timer does
     # not carry the github-watch/issues/ci passes and must not silence them.
     role_timers = list(timers)
@@ -1641,6 +1719,56 @@ def install(report: dict, *, directory: Path, bin_path: str = DEFAULT_BIN,
     if watch_error:
         result["watch_error"] = watch_error
     return result
+
+
+def _retired_files(directory: Path) -> list:
+    return [directory / (unit + suffix) for unit in RETIRED_UNITS
+            for suffix in (".timer", ".service") if (directory / (unit + suffix)).exists()]
+
+
+#: `systemctl is-active` states of a unit that still runs or may fire again
+_RUNNING_STATES = ("active", "activating", "reloading")
+
+
+def _retired_running(timer: str) -> bool:
+    """#11707: is the retired ``timer`` still active in systemd, with or
+    without its unit file (a unit loaded before its file was removed keeps
+    firing until it is stopped)?"""
+    result = _systemctl("is-active", timer, timeout=5.0)
+    return (result.stdout or "").strip() in _RUNNING_STATES
+
+
+def _remove_retired(directory: Path, *, apply: bool) -> list:
+    """#11707: stop and remove the units of a retired pass; their names.
+
+    With ``apply``, each retired timer is stopped and disabled, even when its
+    files are already gone, and must no longer be active before any file is
+    removed: a failed stop raises and keeps the files, so the next ``--check``
+    and ``--install`` still see and retry it. A failed ``daemon-reload``
+    raises too."""
+    files = _retired_files(directory)
+    if apply:
+        for unit in RETIRED_UNITS:
+            timer = unit + ".timer"
+            if not files and not _retired_running(timer):
+                continue
+            stop = _systemctl("stop", timer)
+            _systemctl("disable", timer)
+            if _retired_running(timer):
+                raise TimerError(
+                    "%s: retired pass still active after stop (%s); its files "
+                    "are kept, rerun `ameesh role timers --install`"
+                    % (timer, ((stop.stderr or stop.stdout or "").strip()
+                               or "exit %s" % stop.returncode)[:200]))
+    for path in files:
+        path.unlink()
+    if apply and files:
+        reload = _systemctl("daemon-reload")
+        if reload.returncode != 0:
+            raise TimerError("daemon-reload failed after removing the retired pass "
+                             "(%s)" % ((reload.stderr or "").strip()[:200]
+                                       or "exit %s" % reload.returncode))
+    return [path.name for path in files]
 
 
 def check(report: dict, *, directory: Path, apply: bool = True,
@@ -1724,6 +1852,19 @@ def check(report: dict, *, directory: Path, apply: bool = True,
                     reason = stalled(timer)
                     if reason:
                         problems.append("watch of %s: %s" % (agent, reason))
+    if report.get("auditor"):
+        for path in _retired_files(directory):
+            problems.append("%s: retired pass still installed (#11707); rerun "
+                            "`ameesh role timers --role %s --install`"
+                            % (path.name, report["role"]))
+        if apply:
+            # #11707 : une unité chargée sans fichier tire encore ; seul
+            # systemd le dit.
+            for unit in RETIRED_UNITS:
+                if _retired_running(unit + ".timer"):
+                    problems.append("%s.timer: retired pass still active in systemd "
+                                    "(#11707); rerun `ameesh role timers --role %s "
+                                    "--install`" % (unit, report["role"]))
     dropin = directory / "ameesh-notify.service.d" / "10-role-timers.conf"
     has_timer = any(not item.get("blocked") for item in report.get("timers") or ())
     if has_timer and _owns_dropin(report) and _notify_unit(directory):
@@ -1797,6 +1938,8 @@ def remove(report: dict, *, directory: Path, apply: bool = True) -> dict:
             if path.exists():
                 path.unlink()
                 removed.append(path.name)
+    if report.get("auditor"):
+        removed.extend(_remove_retired(directory, apply=apply))
     dropin_dir = directory / "ameesh-notify.service.d"
     dropin = dropin_dir / "10-role-timers.conf"
     if _owns_dropin(report) and dropin.exists():

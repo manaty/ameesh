@@ -25,7 +25,7 @@ from unittest import mock
 from ameesh import file_decoupage as fd
 from ameesh import mail, mechanics, registry, undeliverable, work
 
-from .support import PgTestCase
+from .support import PgTestCase, legacy_split
 
 SETTINGS = mechanics.QueueFill(repos_part=0.20, repos_s=1800, wake_mail_s=7200)
 
@@ -63,11 +63,9 @@ class Panier4610Test(PgTestCase):
                       listing=listing, canons=[], settings=SETTINGS)
 
     def make_split(self):
+        # #11707 : le module n'ouvre plus de découpage ; lot d'avant la règle
         self.run_pass(0, self.listing())
-        self.run_pass(1800, self.listing())
-        rows = self.db.query("SELECT id FROM work_items WHERE source = %s",
-                             ("file-decoupage:ameesh",))
-        return int(rows[0]["id"])
+        return legacy_split(self.db)
 
     def sleep_all(self):
         split = self.make_split()

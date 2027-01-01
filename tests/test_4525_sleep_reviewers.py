@@ -23,7 +23,7 @@ from unittest import mock
 from ameesh import agent_pause, alert_briefs, exploitation, file_decoupage as fd
 from ameesh import mechanics, registry, storage, work
 
-from .support import PgTestCase
+from .support import PgTestCase, legacy_split
 from .test_l1616_mechanics import MECHANICS
 
 SETTINGS = mechanics.QueueFill(repos_part=0.20, repos_s=1800)
@@ -81,9 +81,9 @@ class SleepSparesTest(PgTestCase):
         return int(rows[0]["id"])
 
     def make_split(self):
+        # #11707 : le module n'ouvre plus de découpage ; lot d'avant la règle
         self.run_pass(0)
-        self.run_pass(1800)
-        return self.split_lot()
+        return legacy_split(self.db)
 
     def notes(self, lot):
         return [r["note"] for r in self.db.query(

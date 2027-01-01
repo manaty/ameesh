@@ -28,7 +28,7 @@ from ameesh import file_decoupage as fd
 from ameesh import lot_schedule, mechanics, planned_waits, registry, storage, work
 from ameesh.storage.postgres import work_dependencies as pg_deps
 
-from .support import PgTestCase
+from .support import PgTestCase, legacy_split
 
 # un midi local fixe : les jours ne dépendent pas du fuseau de la machine
 NOW = dt.datetime(2026, 10, 31, 12, 0).timestamp()
@@ -172,9 +172,7 @@ class SleepTest(PgTestCase):
 
     def exhausted(self):
         self.run_pass(0)
-        self.run_pass(1800)
-        split = int(self.db.query("SELECT id FROM work_items WHERE source = %s",
-                                  ("file-decoupage:ameesh",))[0]["id"])
+        split = legacy_split(self.db)  # #11707 : lot d'avant la règle
         work.note(self.db, split, "roadmap: épuisée ameesh (test)", actor="pilote")
         return split
 

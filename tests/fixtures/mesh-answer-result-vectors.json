@@ -1,0 +1,24 @@
+{
+ "schema": "ameesh-mesh-answer-result-vectors/1",
+ "source": "#11733; TEST SECRET ONLY. body = JSON of decision_answers.result_body, sort_keys, separators (',',':'), UTF-8; signature = 'v1=' + hex(HMAC-SHA-256(secret, key_id '\\n' timestamp '\\n' body)); the path is NOT signed: the hub refuses a body whose answer_id is missing or differs from the path's id",
+ "secret": "ameesh #11733 TEST secret",
+ "key_id": "ameesh",
+ "timestamp": "1798758060",
+ "answer_id": "a4c081cb-8819-59d8-bf4e-a7d397eae0dc",
+ "cases": [
+  {
+   "name": "applied",
+   "method": "POST",
+   "path": "/mesh/alerts/answers/a4c081cb-8819-59d8-bf4e-a7d397eae0dc/result",
+   "body": "{\"answer_id\":\"a4c081cb-8819-59d8-bf4e-a7d397eae0dc\",\"code\":\"applied\",\"result\":\"applied\"}",
+   "signature": "v1=d78f8515bf53d3536ae32b82c62d945f5556340cbe5cd8590f8a9617080b99b2"
+  },
+  {
+   "name": "refused-replay",
+   "method": "POST",
+   "path": "/mesh/alerts/answers/a4c081cb-8819-59d8-bf4e-a7d397eae0dc/result",
+   "body": "{\"answer_id\":\"a4c081cb-8819-59d8-bf4e-a7d397eae0dc\",\"code\":\"replay\",\"result\":\"refused\"}",
+   "signature": "v1=2f98dde0fa219be68658c9e7bbc6b4c7ccfb5e5506f827155a88ceabbf2e4a1e"
+  }
+ ]
+}

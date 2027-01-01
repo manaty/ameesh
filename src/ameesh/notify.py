@@ -239,6 +239,9 @@ DEFAULT_TYPES = ("stopped_with_mail", "avatar_failover", "orphan_lot",
                  "host_unavailable", "host_drain_overdue", "lease_not_taken", "backlog_empty", "mail_undeliverable",
                  # #3256 A : feuille de route épuisée (une alerte à l'owner)
                  "roadmap_exhausted",
+                 # #11707 : plan du projet absent ou illisible (une alerte à
+                 # l'owner, jamais un lot)
+                 "roadmap_plan_missing",
                  # #2341 : un hôte dont l'échantillonneur s'est tu n'alimente plus
                  # les autres alertes ; son propriétaire l'apprend
                  "host_unsampled",
@@ -518,6 +521,7 @@ TYPE_LABELS = {
     "host_power_low": "host battery low",
     "backlog_empty": "improvement backlog empty",
     "roadmap_exhausted": "roadmap exhausted",
+    "roadmap_plan_missing": "project plan missing or unreadable",
     "mail_undeliverable": "undeliverable mail",
     # #3007: cet hôte n'a aucune route pour l'humain — rien ne lui est poussé
     "notify_undeliverable": "human not reachable by the notifier",

@@ -219,6 +219,10 @@ ACTION_GATE_KEY = "action_gate"
 #: PREMIER niveau de `extensions.ameesh` ; lue au commit exact du canon par
 #: `forge_checks.py`, elle n'est pas une clé inconnue de `canon check`.
 FORGE_CHECKS_KEY = "forge_checks"
+#: #11707 : réglages du relevé du lundi de l'auditeur (`weekly_report.project` :
+#: le projet suivi), au PREMIER niveau de `extensions.ameesh` ; lus par
+#: `auditor_weekly`, jamais un nom de client en dur dans le dépôt (§7).
+WEEKLY_REPORT_KEY = "weekly_report"
 #: L243 (#468) : un segment de nom est en minuscules, 2 à 6 caractères.
 #: `\Z` (et non `$`) : `$` accepte une fin de ligne, donc `"mty\n"` passerait
 #: et engendrerait un nom invalide.
@@ -4856,6 +4860,7 @@ class _Loader:
                 allowed.add(NAMING_KEY)     # L243 (#468) : le nommage est à la racine
                 allowed.add(STANDING_APPROVALS_KEY)  # #7629 : plafond des grants
                 allowed.add(FORGE_CHECKS_KEY)  # #6832/#11356 : checks requis de la forge
+                allowed.add(WEEKLY_REPORT_KEY)  # #11707 : relevé du lundi
             for unknown in sorted(set(map(str, raw)) - allowed):
                 self.add("ameesh-key-unknown", WARNING,
                          "`%s.%s`: unknown key (ignored)" % (label, unknown), **where)

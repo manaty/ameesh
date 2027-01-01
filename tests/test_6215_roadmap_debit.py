@@ -111,7 +111,8 @@ class RuleTest(unittest.TestCase):
             debit._roadmap_verdicts(notes, [split_lot(5138, "nexlink")]), {})
         cap = nexlink(notes)
         self.assertIsNone(cap["projects"][0]["roadmap_exhausted"])
-        self.assertEqual(len(cap["alerts"]), 1)
+        # #11707 (canon §4) : rouverte sans travail qui attend, pas d'alerte
+        self.assertEqual(cap["alerts"], [])
 
     def test_a_later_exhaustion_after_a_reopening_holds(self):
         notes = [note("roadmap: rouverte nexlink", at=T - 2 * H, eid=1),

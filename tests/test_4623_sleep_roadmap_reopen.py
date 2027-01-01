@@ -16,7 +16,7 @@ from unittest import mock
 from ameesh import file_decoupage as fd
 from ameesh import mechanics, registry, work
 
-from .support import PgTestCase
+from .support import PgTestCase, legacy_split
 
 SETTINGS = mechanics.QueueFill(repos_part=0.20, repos_s=1800)
 
@@ -113,10 +113,9 @@ class PassTest(PgTestCase):
             (int(lot),))]
 
     def make_split(self):
+        # #11707 : le module n'ouvre plus de découpage ; lot d'avant la règle
         self.assertEqual(self.run_pass(0), [])
-        out = self.run_pass(1800)
-        self.assertEqual([g["kind"] for g in out], ["split"])
-        return int(self.split_lots()[0]["id"])
+        return legacy_split(self.db)
 
     def asleep(self, *names, ts=1900):
         return [agent(name, operator_paused=True,

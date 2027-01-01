@@ -19,7 +19,7 @@ from unittest import mock
 from ameesh import file_decoupage as fd
 from ameesh import mechanics, registry, storage, work
 
-from .support import PgTestCase
+from .support import PgTestCase, legacy_split
 from .test_l1616_mechanics import MECHANICS
 
 SETTINGS = mechanics.QueueFill(repos_part=0.20, repos_s=1800)
@@ -142,16 +142,6 @@ class ExhaustedNoteTest(unittest.TestCase):
         self.assertFalse(fd.exhausted([{"note": "la roadmap: épuisée ameesh"}], "ameesh"))
 
 
-class BodyTest(unittest.TestCase):
-    def test_the_roadmap_source_is_the_project_plan_in_the_canon(self):
-        # #7177 : docs/ROADMAP.md n'existe dans aucun dépôt ; la source est le
-        # plan du canon, propre au projet du lot
-        item = fd.Measure("nexlink", wakeable=["a", "b"], idle=["a"])
-        body = fd.body_of("nexlink", item, 0.0, 1800.0, [])
-        self.assertIn("`plan/nexlink/`", body)
-        self.assertNotIn("ROADMAP.md", body)
-
-
 class MechanicsBlockTest(unittest.TestCase):
     BASE = MECHANICS
 
@@ -217,21 +207,11 @@ class PassTest(PgTestCase):
             "SELECT note FROM work_item_events WHERE work_item_id = %s ORDER BY id",
             (int(lot),))]
 
-    def test_one_split_lot_assigned_to_the_pilot_and_never_a_second(self):
-        self.assertEqual(self.run_pass(0), [])
+    def test_idle_capacity_never_opens_a_split_lot(self):
+        # #11707 (canon §4) : un agent libre dort ; aucun lot de découpage
+        for offset in (0, 1800, 2400, 3 * 3600):
+            self.assertEqual(self.run_pass(offset), [])
         self.assertEqual(self.split_lots(), [])
-        out = self.run_pass(1800)
-        self.assertEqual([g["kind"] for g in out], ["split"])
-        rows = self.split_lots()
-        self.assertEqual(len(rows), 1)
-        lot = rows[0]
-        self.assertEqual((lot["assignee"], lot["priority"], lot["type"]),
-                         ("pilote", 1, "evolution"))
-        self.assertIn("ameesh", lot["title"])
-        self.assertIn("2 agent(s)", lot["title"])
-        self.assertIn("dev0, dev1", lot["body"])
-        self.assertEqual(self.run_pass(2400), [])
-        self.assertEqual(len(self.split_lots()), 1)
 
     def test_no_split_when_a_startable_lot_exists(self):
         work.add(self.db, title="lot prêt", app="ameesh", actor="test")
@@ -239,60 +219,11 @@ class PassTest(PgTestCase):
         self.assertEqual(self.run_pass(3600), [])
         self.assertEqual(self.split_lots(), [])
 
-    def test_a_covered_lot_does_not_hold_the_split(self):
-        # #4717, témoin de bout en bout : un lot d'intake recouvert par un lot
-        # en cours n'est pas démarrable ; le projet n'a donc aucun lot
-        # démarrable et le découpage se déclenche comme si la file était vide.
-        occupe = work.add(self.db, title="occupe", app="ameesh", actor="test")
-        self.db.execute("UPDATE work_items SET state = 'build', assignee = 'devb0'"
-                        " WHERE id = %s", (occupe["id"],))
-        recouvert = work.add(self.db, title="recouvert", app="ameesh", actor="test")
-        _footprint(self.db, occupe, "src/ameesh/x.py")
-        _footprint(self.db, recouvert, "src/ameesh/x.py")
-        self.run_pass(0)
-        out = self.run_pass(1800)
-        self.assertEqual([g["kind"] for g in out], ["split"])
-        self.assertEqual(len(self.split_lots()), 1)
-
     def test_no_split_under_twenty_percent(self):
         listing = team(1, 9)
         self.run_pass(0, listing)
         self.assertEqual(self.run_pass(3600, listing), [])
         self.assertEqual(self.split_lots(), [])
-
-    def test_fallback_mails_the_auditor_once_after_an_hour(self):
-        # #7661 : le repli vise l'agent dont la fiche déclare le rôle.
-        listing = self.listing() + [agent("auditeur", roles=["auditeur"])]
-        self.run_pass(0, listing)
-        self.run_pass(1800, listing)
-        lot = int(self.split_lots()[0]["id"])
-        self.assertEqual(self.run_pass(1800 + 1200, listing), [])
-        out = self.run_pass(1800 + 3700, listing)
-        self.assertEqual([g["kind"] for g in out], ["fallback"])
-        mails = self.db.query("SELECT recipient FROM agent_mailbox WHERE work_item_id = %s",
-                              (str(lot),))
-        self.assertEqual([m["recipient"] for m in mails], ["auditeur"])
-        self.assertTrue(any(n.startswith(fd.FALLBACK_MARK) for n in self.notes(lot)))
-        self.assertEqual(self.run_pass(1800 + 4000, listing), [])
-
-    def test_no_fallback_when_a_startable_lot_was_created(self):
-        self.run_pass(0)
-        self.run_pass(1800)
-        made = work.add(self.db, title="découpé", app="ameesh", actor="pilote")
-        work.assign(self.db, int(made["id"]), "devb0", actor="pilote")
-        out = self.run_pass(1800 + 3700)
-        self.assertNotIn("fallback", [g["kind"] for g in out])
-
-    def test_a_lot_created_already_assigned_is_not_a_startable_arrival(self):
-        listing = self.listing() + [agent("auditeur", roles=["auditeur"])]
-        self.run_pass(0, listing)
-        self.run_pass(1800, listing)
-        registry.upsert(self.db, "devb9", harness="deepseek", host=self.cfg.host, cwd=self.tmp)
-        with mock.patch("ameesh.pilot_gesture.gate", return_value=None):
-            work.add(self.db, title="déjà confié", app="ameesh", actor="pilote",
-                     assignee="devb9")
-        out = self.run_pass(1800 + 3700, listing)
-        self.assertEqual([g["kind"] for g in out], ["fallback"])
 
     def post_note(self, lot, text, *, actor="pilote", at=None):
         """Écrit une note, puis la date dans le temps du passage si demandé.
@@ -312,131 +243,9 @@ class PassTest(PgTestCase):
             row["ts"] = float(at)
         return row
 
-    def test_a_lot_held_by_footprint_does_not_hold_the_fallback(self):
-        # #8388, témoin de l'incident #8035 : un lot créé après le découpage
-        # mais retenu par l'empreinte n'est pas du découpage produit ; le
-        # repli part quand même après une heure de silence.
-        listing = self.listing() + [agent("auditeur", roles=["auditeur"])]
-        self.run_pass(0, listing)
-        self.run_pass(1800, listing)
-        lot = int(self.split_lots()[0]["id"])
-        # le sentinelle de l'incident : ouvert depuis six jours
-        self.db.execute("UPDATE work_items SET created_at = now() - interval '6 days'"
-                        " WHERE id = %s", (lot,))
-        occupe = work.add(self.db, title="occupe", app="ameesh", actor="pilote")
-        self.db.execute("UPDATE work_items SET state = 'build', assignee = 'devb0'"
-                        " WHERE id = %s", (occupe["id"],))
-        retenu = work.add(self.db, title="retenu", app="ameesh", actor="pilote")
-        _footprint(self.db, occupe, "src/ameesh/x.py")
-        _footprint(self.db, retenu, "src/ameesh/x.py")
-        out = self.run_pass(1800 + 3700, listing)
-        self.assertEqual([g["kind"] for g in out], ["fallback"])
-        mails = self.db.query("SELECT recipient FROM agent_mailbox"
-                              " WHERE work_item_id = %s", (str(lot),))
-        self.assertEqual([m["recipient"] for m in mails], ["auditeur"])
-        self.assertTrue(any(n.startswith(fd.FALLBACK_MARK) for n in self.notes(lot)))
-
-    def test_a_reopening_rearms_the_fallback(self):
-        # #8388 : la marque du repli se réarme à chaque « roadmap: rouverte » ;
-        # un second silence après la réouverture produit un nouveau courrier.
-        listing = self.listing() + [agent("auditeur", roles=["auditeur"])]
-        self.run_pass(0, listing)
-        self.run_pass(1800, listing)
-        lot = int(self.split_lots()[0]["id"])
-        out = self.run_pass(1800 + 3700, listing)
-        self.assertEqual([g["kind"] for g in out], ["fallback"])
-        self.post_note(lot, "roadmap: rouverte ameesh (reprise)",
-                       at=self.t0 + 5600)
-        out = self.run_pass(5600 + 100, listing)
-        self.assertNotIn("fallback", [g["kind"] for g in out])
-        out = self.run_pass(5600 + 3700, listing)
-        self.assertEqual([g["kind"] for g in out], ["fallback"])
-        mails = self.db.query("SELECT recipient FROM agent_mailbox"
-                              " WHERE work_item_id = %s ORDER BY id", (str(lot),))
-        self.assertEqual([m["recipient"] for m in mails],
-                         ["auditeur", "auditeur"])
-        # une troisième passe ne redouble pas le second courrier
-        self.assertEqual(self.run_pass(5600 + 4000, listing), [])
-
-    def test_a_roadmap_move_restarts_the_fallback_clock(self):
-        # #8388 : le délai court depuis le dernier mouvement utile, pas
-        # depuis la création du sentinelle.
-        listing = self.listing() + [agent("auditeur", roles=["auditeur"])]
-        self.run_pass(0, listing)
-        self.run_pass(1800, listing)
-        lot = int(self.split_lots()[0]["id"])
-        self.post_note(lot, "roadmap: point du 27/11, rien à découper",
-                       at=self.t0 + 1800 + 2000)
-        out = self.run_pass(1800 + 2000 + 100, listing)
-        self.assertNotIn("fallback", [g["kind"] for g in out])
-        out = self.run_pass(1800 + 2000 + 3700, listing)
-        self.assertEqual([g["kind"] for g in out], ["fallback"])
-
-    def test_a_capacity_alert_persisting_sends_the_same_fallback_mail(self):
-        # #8388 : l'alerte de capacité qui dure au-delà de FALLBACK_S déclenche
-        # le courrier de repli, avec la même marque que la passe de découpage.
-        listing = self.listing() + [agent("auditeur", roles=["auditeur"])]
-        self.run_pass(0, listing)
-        self.run_pass(1800, listing)
-        lot = int(self.split_lots()[0]["id"])
-        # un lot créé depuis mais retenu par l'empreinte ne compte pas non
-        # plus par cette voie (#8388).
-        occupe = work.add(self.db, title="occupe", app="ameesh", actor="pilote")
-        self.db.execute("UPDATE work_items SET state = 'build', assignee = 'devb0'"
-                        " WHERE id = %s", (occupe["id"],))
-        retenu = work.add(self.db, title="retenu", app="ameesh", actor="pilote")
-        _footprint(self.db, occupe, "src/ameesh/x.py")
-        _footprint(self.db, retenu, "src/ameesh/x.py")
-        report = {"capacity": {"alerts": [{
-            "project": "ameesh", "fallback": True,
-            "decoupage": {"lot": lot, "quiet_s": 4000.0}}]}}
-        out = fd.fallbacks_from_capacity(self.db, report, self.t0 + 5500,
-                                         auditor="auditeur")
-        self.assertEqual([g["lot"] for g in out], [lot])
-        mails = self.db.query("SELECT recipient FROM agent_mailbox"
-                              " WHERE work_item_id = %s", (str(lot),))
-        self.assertEqual([m["recipient"] for m in mails], ["auditeur"])
-        self.assertTrue(any(n.startswith(fd.FALLBACK_MARK) for n in self.notes(lot)))
-        # la passe de découpage ne redouble pas le même courrier
-        self.assertEqual(self.run_pass(5500, listing), [])
-        mails = self.db.query("SELECT recipient FROM agent_mailbox"
-                              " WHERE work_item_id = %s", (str(lot),))
-        self.assertEqual(len(mails), 1)
-
-    def test_an_exhausted_route_does_not_send_the_capacity_fallback(self):
-        listing = self.listing() + [agent("auditeur", roles=["auditeur"])]
-        self.run_pass(0, listing)
-        self.run_pass(1800, listing)
-        lot = int(self.split_lots()[0]["id"])
-        self.post_note(lot, "roadmap: épuisée ameesh (feuille de route)",
-                       at=self.t0 + 2000)
-        report = {"capacity": {"alerts": [{
-            "project": "ameesh", "fallback": True,
-            "decoupage": {"lot": lot, "quiet_s": 4000.0}}]}}
-        self.assertEqual(fd.fallbacks_from_capacity(
-            self.db, report, self.t0 + 5500, auditor="auditeur"), [])
-        mails = self.db.query("SELECT recipient FROM agent_mailbox"
-                              " WHERE work_item_id = %s", (str(lot),))
-        self.assertEqual(mails, [])
-
-    def test_a_capacity_alert_without_fallback_does_not_send(self):
-        listing = self.listing() + [agent("auditeur", roles=["auditeur"])]
-        self.run_pass(0, listing)
-        self.run_pass(1800, listing)
-        lot = int(self.split_lots()[0]["id"])
-        report = {"capacity": {"alerts": [{
-            "project": "ameesh", "fallback": False,
-            "decoupage": {"lot": lot, "quiet_s": 4000.0}}]}}
-        self.assertEqual(fd.fallbacks_from_capacity(
-            self.db, report, self.t0 + 5500, auditor="auditeur"), [])
-        mails = self.db.query("SELECT recipient FROM agent_mailbox"
-                              " WHERE work_item_id = %s", (str(lot),))
-        self.assertEqual(mails, [])
-
     def test_exhausted_roadmap_sleeps_idle_executors_alerts_and_wakes(self):
         self.run_pass(0)
-        self.run_pass(1800)
-        lot = int(self.split_lots()[0]["id"])
+        lot = legacy_split(self.db)  # #11707 : lot d'avant la règle
         work.note(self.db, lot, "roadmap: épuisée ameesh (docs/ROADMAP.md)", actor="pilote")
         listing = self.listing() + [agent("auditeur", roles=["auditeur"])]
         out = self.run_pass(1900, listing)
@@ -467,8 +276,7 @@ class PassTest(PgTestCase):
         # #10570 : l'alerte nomme les lots en intake et ce qui les retient, au
         # lieu de « add roadmap items » quand du travail attend déjà.
         self.run_pass(0)
-        self.run_pass(1800)
-        split = int(self.split_lots()[0]["id"])
+        split = legacy_split(self.db)  # #11707 : lot d'avant la règle
         work.note(self.db, split, "roadmap: épuisée ameesh (docs/ROADMAP.md)",
                   actor="pilote")
         held = int(work.add(self.db, title="étape confiée", app="ameesh",

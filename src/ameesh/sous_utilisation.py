@@ -57,7 +57,7 @@ from . import storage
 from .roles import CRITICAL_ROLES, DESIGN_ROLES, ORCHESTRATOR_ROLES, ROLE_SYNONYMS
 
 UNDERUSE_TYPES = ("host_idle_reserved", "baseline_oversized", "plan_underused", "idle_capacity", "orchestrator_held", "host_underused",
-                  "backlog_empty", "roadmap_exhausted")
+                  "backlog_empty", "roadmap_exhausted", "roadmap_plan_missing")
 
 #: `balance_low` (L94, ajout validé par le propriétaire) : solde bas d'un
 #: fournisseur payé au token — autonomie au rythme RÉEL sous 48 h, ou solde
@@ -2087,10 +2087,12 @@ def alerts(cfg, db, listing: list, now: float | None = None, *,
     les agents d'un hôte en pause voulue."""
     now = time.time() if now is None else float(now)
     from . import canon as canon_mod
+    canon_error = None
     try:
         canons = canon_mod.load_configured(cfg) if cfg is not None else []
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - #11707 : un plan illisible est dit
         canons = []
+        canon_error = "%s: %s" % (type(exc).__name__, exc)
     paid = paid_harnesses(getattr(cfg, "host", None))
     out = plan_underused(db, listing, now, tail_s=plan_tail_s, used_pct=plan_used_pct,
                          pace_gap_pct=plan_pace_gap_pct, paid=paid, held=held, cfg=cfg)
@@ -2151,6 +2153,8 @@ def alerts(cfg, db, listing: list, now: float | None = None, *,
     # #3256 A : la feuille de route notée épuisée sur un lot de découpage
     from . import file_decoupage
     out += file_decoupage.exhausted_alerts(db, listing)
+    # #11707 : plan du projet absent ou illisible, une alerte et jamais un lot
+    out += file_decoupage.plan_alerts(db, listing, canons, canon_error=canon_error)
     # #4148: adapter failures and withdrawals stuck past their bound are
     # addressed to the mesh agents, like the reserved-capacity warnings.
     from . import host_release
