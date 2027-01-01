@@ -869,6 +869,14 @@ REFERENCE_SCHEMAS = (REFERENCE_SCHEMA, REFERENCE_SCHEMA_V2)
 #: n'a pas d'estimation propre (`work backlog add` d'un panier). Distinct de
 #: l'agent qui crée l'élément : le biais par auteur garde la vraie origine.
 REFERENCE_ESTIMATOR = "reference"
+#: #11663 : pseudo-estimateur des porteurs « Paquet horaire h-… ». Leur
+#: estimation est posée d'office par `scripts/paquet-horaire.py`
+#: (`CARRIER_ESTIMATE`, constante mesurée une fois) au nom du pilote qui fait
+#: tourner le tic : ce n'est pas un jugement du pilote. Le biais est rattaché
+#: à l'outil, dont la constante est le seul geste à corriger ; sans cela, ces
+#: porteurs (58 % des 466 lots de mesh-design au 01/01, ×0,30) faisaient
+#: seuls l'alerte du pilote (×0,45, contre ×1,74 sur ses estimations jugées).
+PACKET_ESTIMATOR = "paquet-horaire"
 #: un groupe de moins de lots ne sert pas de référence (on remonte d'un cran)
 MIN_LOTS = 3
 #: ratio réel/estimé médian d'un estimateur hors de cette plage : `estimate_bias`
@@ -963,6 +971,23 @@ def bias_reason(level, tier_since, biased_since) -> str | None:
     return "bias-tier%s" % token if token else None
 
 
+def estimator_of(row: Mapping) -> str:
+    """#11663 : l'auteur d'une estimation pour le biais. Un porteur de paquet
+    horaire est estimé par l'outil (`PACKET_ESTIMATOR`), quel que soit le
+    pilote enregistré comme `estimate_by` ; sinon `estimate_by`, ou le
+    pseudo-auteur « inconnu » (#8130)."""
+    from .packet_composition import HOURLY_TITLE_RE
+    if HOURLY_TITLE_RE.match(str(row.get("title") or "").strip()):
+        return PACKET_ESTIMATOR
+    return row.get("estimate_by") or work_mod.UNKNOWN_ACTOR
+
+
+def is_tool_estimator(name) -> bool:
+    """#11663 : l'estimateur est un outil (constante d'un script), pas un
+    agent : le geste attendu est de corriger la constante."""
+    return name == PACKET_ESTIMATOR
+
+
 def build_reference(rows: list[dict], agents: dict | None = None, *,
                     now: float | None = None) -> dict:
     """La table `ameesh-estimate-reference/1` depuis les lots livrés
@@ -994,7 +1019,8 @@ def build_reference(rows: list[dict], agents: dict | None = None, *,
                      # #10087 : le biais compare l'estimation au réel de
                      # même nature (l'effort mesuré pour le module)
                      "real": measured(row, actual),
-                     "by": row.get("estimate_by") or work_mod.UNKNOWN_ACTOR,
+                     # #11663 : le porteur de paquet horaire, à l'outil
+                     "by": estimator_of(row),
                      "late": bool(row.get("late"))})
     groups = []
     for level in LEVELS:
