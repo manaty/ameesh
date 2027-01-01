@@ -80,11 +80,21 @@ class ContractTest(unittest.TestCase):
 
     def test_answered_window_cannot_be_revoked_but_pending_can(self):
         now = 1_800_000_000
-        view = {'id': 42, 'question': question(now), 'options': OPTIONS, 'state': 'answered'}
+        view = {'id': 42, 'question': question(now), 'options': OPTIONS, 'state': 'answered',
+                'answer': {'option': 'a', 'text': 'a'}}
         with self.assertRaisesRegex(prod_go.ProdGoError, 'cancel the production run'):
             prod_go.require_unlocked(view, now=now)
         prod_go.require_unlocked(view, now=now + 7200)
         prod_go.require_unlocked({**view, 'state': 'pending'}, now=now)
+
+    def test_lock_uses_effective_authorizing_option(self):
+        now = 1_800_000_000
+        view = {'id': 42, 'question': question(now), 'options': OPTIONS,
+                'state': 'answered', 'answer': {'option': None, 'text': 'a — approved'}}
+        with self.assertRaises(prod_go.ProdGoError):
+            prod_go.require_unlocked(view, now=now)
+        view['answer'] = {'option': 'b', 'text': 'b'}
+        prod_go.require_unlocked(view, now=now)
 
     def test_compiler_exports_optional_positive_bound_without_a_default(self):
         self.assertIsNone(mechanics.compile_document(MECHANICS).prod_go_max_hours)

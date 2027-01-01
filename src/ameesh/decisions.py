@@ -418,6 +418,24 @@ def request_digest(view: dict) -> str:
         {key: view.get(key) for key in REQUEST_DIGEST_FIELDS}, doubles=True)).hexdigest()
 
 
+def _reject_duplicate_signed_request(db, project, question, options, supersedes, now):
+    for row in storage.of(db).decisions.answered_with_question(project, question):
+        previous = view_of(row, now)
+        if supersedes == previous["id"]:
+            continue
+        if (previous["state"] != "answered" or previous["options"] != options
+                or not (previous.get("answer") or {}).get("proof")):
+            continue
+        if not verify_proof(db, previous)[0]:
+            continue
+        try:
+            require_current(db, previous)
+        except DecisionError:
+            continue
+        raise DecisionError("identical signed decision #%s already exists; "
+                            "use --supersedes with the reason" % previous["id"])
+
+
 def view_of(row: dict, now: float | None = None) -> dict:
     """La demande d'une ligne de `agent_mailbox` (schéma `ameesh-decision/1`)."""
     now = time.time() if now is None else float(now)
@@ -1178,6 +1196,7 @@ def ask(cfg: Config, db, *, requester: str, question: str, options=(), lot: str 
         if frozen_sums:
             bind_approved_checksums(opts, frozen_sums, recommend=recommend,
                                     approved_option=approved_option)
+        _reject_duplicate_signed_request(db, project, question, opts, supersedes, now)
         from . import prod_go
         try:
             prod_rule = prod_go.validate_request(cfg, question, opts, project, now=now)
@@ -2872,9 +2891,10 @@ def _release_lot(db, view: dict, *, actor: str, note: str, replay: bool = False)
     item = work.get(db, int(lot))
     if item is None:
         return {"lot": lot, "state": None, "moved": False, "others": 0}
-    if (view.get("state") == "answered" and view.get("options")
-            and not (view.get("answer") or {}).get("option")):
-        return {"lot": int(lot), "state": item["state"], "moved": False, "others": 0}
+    if view.get("state") == "answered" and view.get("options"):
+        from .review_provenance import option_of_signed_answer
+        if not ((view.get("answer") or {}).get("option") or option_of_signed_answer(view)):
+            return {"lot": int(lot), "state": item["state"], "moved": False, "others": 0}
     others = [r for r in storage.of(db).decisions.pending_for_lot(str(lot))
               if int(r["id"]) != int(view["id"])]
     if replay and (item["state"] != "waiting_human" or others):

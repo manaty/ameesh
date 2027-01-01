@@ -134,6 +134,12 @@ def require_unlocked(view, *, now=None):
     rule = (parse(view.get("question"), view.get("options") or ())
             or parse_op(view.get("question")))
     now = time.time() if now is None else now
+    answer = view.get("answer") or {}
+    if rule and "allowed" in rule:
+        from .review_provenance import option_of_signed_answer
+        selected = answer.get("option") or option_of_signed_answer(view)
+        if not any(selected in keys for keys in rule["allowed"].values()):
+            return
     if rule and view.get("state") == "answered" and now < rule["until"]:
         raise ProdGoError("prod-go/1 decision #%s cannot be withdrawn or replaced before until; cancel the production run and hold prod-deploy" % view.get("id"))
 
@@ -182,7 +188,9 @@ def authorize(cfg, db, decision_id, *, project, sha, operation, now=None):
     rule = parse(view["question"], view["options"])
     if rule["project"] != project or rule["sha"] != sha:
         raise ProdGoError("production decision project/SHA differs from target")
-    if operation not in rule["allowed"] or view["answer"].get("option") not in rule["allowed"][operation]:
+    from .review_provenance import option_of_signed_answer
+    selected = view["answer"].get("option") or option_of_signed_answer(view)
+    if operation not in rule["allowed"] or selected not in rule["allowed"][operation]:
         raise ProdGoError("chosen option does not authorize production " + operation)
     return proof
 

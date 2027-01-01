@@ -23,6 +23,24 @@ class DecisionOptionTest(unittest.TestCase):
         reordered['options'] = list(reversed(reordered['options']))
         self.assertNotEqual(decisions.request_digest(reordered), vectors[1]['request_digest'])
 
+    def test_duplicate_requires_same_options_valid_proof_and_current_authority(self):
+        previous = {**self.view, 'state': 'answered',
+                    'answer': {'proof': {'digest': 'signed'}}}
+        store = mock.Mock()
+        store.decisions.answered_with_question.return_value = [object()]
+        with mock.patch.object(decisions.storage, 'of', return_value=store), \
+             mock.patch.object(decisions, 'view_of', return_value=previous), \
+             mock.patch.object(decisions, 'verify_proof', return_value=(True, 'ok')), \
+             mock.patch.object(decisions, 'require_current') as current:
+            check = lambda opts, supersedes=None: decisions._reject_duplicate_signed_request(
+                object(), 'project', 'question', opts, supersedes, 0)
+            with self.assertRaisesRegex(decisions.DecisionError, 'identical signed decision #42'):
+                check(previous['options'])
+            check(list(reversed(previous['options'])))
+            check(previous['options'], supersedes=42)
+            current.side_effect = decisions.DecisionError('replaced')
+            check(previous['options'])
+
     def test_option_shaped_free_answer_refused_before_signing(self):
         with mock.patch.object(decisions, 'get', return_value=self.view), \
              mock.patch.object(decisions, '_sign') as sign:
