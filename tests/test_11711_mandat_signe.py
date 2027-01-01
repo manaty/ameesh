@@ -190,6 +190,11 @@ class DelegatedAnswerRaceTest(_Mandate):
 
     def setUp(self):
         super().setUp()
+        if not hasattr(self.db, "conn"):
+            # Pilote psql : un backend par requête, pg_backend_pid ne désigne
+            # pas la connexion qui attend le verrou ; l'attente n'est pas
+            # observable. Couvert par la part psycopg.
+            self.skipTest("course de verrous observable sous psycopg seulement")
         from ameesh import authority, signing
         self.private, public, _ = signing.write_keypair(
             os.path.join(self.tmp, "keys"), "alice")
