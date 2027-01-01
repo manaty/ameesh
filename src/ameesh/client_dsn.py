@@ -448,7 +448,7 @@ def main(argv: list[str] | None = None) -> int:
                                          "without --home, else <home>/.pgpass)")
     parser.add_argument("--json", action="store_true", help="one JSON object (%s)" % SCHEMA)
     parser.add_argument("--apply", action="store_true",
-                        help="redo the bureau's gesture: dated copy, atomic write, 0600; "
+                        help="redo the #8556 gesture: dated copy, atomic write, 0600; "
                              "restarts nothing")
     parser.add_argument("--lot", help="with --apply: the lot named in the copies "
                                       "(.avant-<lot>-<ts>)")
