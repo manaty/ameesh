@@ -419,6 +419,39 @@ class Decisions(interface.Decisions):
             (str(answer_id), str(fingerprint), int(decision_id), str(approver),
              str(result), str(code), str(reason or "")[:500])))
 
+    _MANDATE_COLUMNS = (
+        "approver, seq, state, families, extract(epoch FROM not_after) AS not_after,"
+        " nonce, fingerprint, credential_id, mandate_id::text AS mandate_id, applied_by,"
+        " extract(epoch FROM applied_at) AS applied_ts")
+
+    def mandate_lock(self, approver):
+        self.db.query("SELECT pg_advisory_xact_lock(hashtextextended(%s, 11711))",
+                      ("avatar-mandate:" + str(approver),))
+
+    def mandate_current(self, approver):
+        rows = self.db.query(
+            "SELECT %s FROM avatar_mandates WHERE approver = %%s"
+            " ORDER BY seq DESC LIMIT 1" % self._MANDATE_COLUMNS, (str(approver),))
+        return rows[0] if rows else None
+
+    def mandate_by_id(self, mandate_id):
+        rows = self.db.query(
+            "SELECT %s FROM avatar_mandates WHERE mandate_id = %%s" % self._MANDATE_COLUMNS,
+            (str(mandate_id),))
+        return rows[0] if rows else None
+
+    def mandate_record(self, *, approver, seq, state, families, not_after, nonce,
+                       fingerprint, credential_id, mandate_id, applied_by):
+        return bool(self.db.query(
+            "INSERT INTO avatar_mandates (approver, seq, state, families, not_after,"
+            " nonce, fingerprint, credential_id, mandate_id, applied_by)"
+            " VALUES (%s, %s, %s, %s, to_timestamp(%s), %s, %s, %s, %s, %s)"
+            " ON CONFLICT DO NOTHING RETURNING seq",
+            (str(approver), int(seq), str(state), [str(f) for f in families],
+             None if not_after is None else float(not_after), str(nonce),
+             str(fingerprint), str(credential_id or ""),
+             None if mandate_id is None else str(mandate_id), str(applied_by or ""))))
+
     def proof_reopen(self, decision_id, *, expected_digest, marker):
         # #11290 : rouvre la demande EN ATTENTE sous verrou de ligne, sans
         # toucher la question ni `previous_state` ; une preuve inchangée est

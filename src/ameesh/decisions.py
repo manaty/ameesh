@@ -1826,6 +1826,16 @@ def avatar_answerer(cfg: Config, db, accord: dict) -> tuple[Answerer, dict]:
 
 def delegated_signer_policy(cfg: Config) -> tuple[str, int]:
     """Read the delegated identity from one unambiguous, readable canon."""
+    section = delegated_signer_section(cfg)
+    role, decision = section.get("role"), section.get("decision")
+    if not isinstance(role, str) or not role.strip() or type(decision) is not int or decision <= 0:
+        raise DecisionError("invalid canon delegated decision signer")
+    return role, decision
+
+
+def delegated_signer_section(cfg: Config) -> dict:
+    """The one `extensions.ameesh.delegated_decision_signer` block of the
+    configured canons (#11711: also read for its `families`)."""
     from . import canon as canon_mod
     policies = []
     for canon in canon_mod.load_configured(cfg):
@@ -1843,10 +1853,7 @@ def delegated_signer_policy(cfg: Config) -> tuple[str, int]:
             policies.append(policy)
     if len(policies) != 1 or not isinstance(policies[0], dict):
         raise DecisionError("one canon delegated decision signer is required")
-    role, decision = policies[0].get("role"), policies[0].get("decision")
-    if not isinstance(role, str) or not role.strip() or type(decision) is not int or decision <= 0:
-        raise DecisionError("invalid canon delegated decision signer")
-    return role, decision
+    return policies[0]
 
 
 def delegated_answerer(cfg: Config, db) -> tuple[Answerer, dict]:
@@ -3304,6 +3311,16 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
         check_delegation_conflict(view, signer.get("agent") or "", item)
         mark = check_delegation(view, signer, text, key_path, cfg=cfg, db=db,
                                 item=item, option=option)
+        # #11711 (A1 de #11706) : le mandat signé de l'humain de l'avatar
+        # délégué, relu à CETTE signature sur la base partagée (suspendu,
+        # échu, famille retirée ou état illisible : refus)
+        from . import mandates
+        refusal = mandates.delegation_refusal(
+            cfg, db, who.human,
+            mandates.FAMILY_COURANTE if mark is not None else mandates.FAMILY_STAGING,
+            now=now)
+        if refusal:
+            raise DecisionError(refusal)
     elif signer is not None:
         if not key_path:
             raise DecisionError("an avatar signs with the owner key (--key), on an accord "

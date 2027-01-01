@@ -2,7 +2,7 @@
 import unittest
 from unittest import mock
 
-from ameesh import decisions, identity, programme, migration_signature
+from ameesh import decisions, identity, mandates, programme, migration_signature
 import hashlib
 
 
@@ -226,8 +226,10 @@ class BureauSignedIntegrationTest(_Base):
         view = self.ask(category="courante", needs_signature=True)
         signer = {"by": "delegated", "agent": "bureau", "delegation": "§10", "decision": 272525}
         who = decisions.Answerer("human:alice", "cli")
+        # #11711 : sans mandat inscrit, le canon seul vaut (ses familles)
         with mock.patch.object(decisions, "delegated_answerer", return_value=(who, signer)), \
-             mock.patch.object(decisions, "check_delegation"):
+             mock.patch.object(decisions, "check_delegation"), \
+             mock.patch.object(mandates, "canon_families", return_value=mandates.DEFAULT_FAMILIES):
             result = self.answer(view["id"], "a — saisi par le bureau, délégation §10, #272525", key_path=self.private, signer=signer)
         signed = result["decision"]
         guard = self.db.query("SELECT pg_get_functiondef('ameesh_decision_answer_guard()'::regprocedure) AS body")

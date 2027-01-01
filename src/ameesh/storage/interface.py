@@ -6038,6 +6038,28 @@ class Decisions(Domain):
     def proof_sweep_lock(self) -> None:
         raise NotImplementedError
 
+    # #11711 : journal des mandats signés de l'avatar délégué
+    # (`avatar_mandates`, 0677). Opérations serveur seules (domaine refusé au
+    # contrat médié) ; l'état courant d'un approbateur = la ligne de plus
+    # grand seq.
+    def mandate_lock(self, approver: str) -> None:
+        """Sérialise, dans la transaction courante, l'application des mandats
+        de `approver` (verrou consultatif transactionnel)."""
+        raise NotImplementedError
+
+    def mandate_current(self, approver: str) -> dict | None:
+        raise NotImplementedError
+
+    def mandate_by_id(self, mandate_id: str) -> dict | None:
+        raise NotImplementedError
+
+    def mandate_record(self, *, approver: str, seq: int, state: str, families: list,
+                       not_after: float | None, nonce: str, fingerprint: str,
+                       credential_id: str, mandate_id: str | None,
+                       applied_by: str) -> bool:
+        """Inscrit le mandat ; faux si (approver, seq) ou mandate_id l'est déjà."""
+        raise NotImplementedError
+
     @abc.abstractmethod
     def close(self, decision_id: int, *, status: str, record: dict) -> dict | None:
         """Clôt la demande si elle est encore en attente : `status`
