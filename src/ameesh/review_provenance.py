@@ -1500,6 +1500,83 @@ def _historic_identity(db, *, actor, harness, host, session, families,
             "host": host, "first_binding": first}
 
 
+def option_of_signed_answer(view: dict) -> str | None:
+    """Interpret only an unambiguous leading key in a signed decision answer."""
+    answer = view.get("answer") or {}
+    text = str(answer.get("text") or "").strip()
+    choices = [str(o.get("key") or "") for o in view.get("options") or ()
+               if o.get("key") and re.fullmatch(
+                   re.escape(str(o["key"])) + r"(?:\s*[—):\-].*)?", text, re.I | re.S)]
+    selected = answer.get("option")
+    if len(choices) != 1 or (selected is not None and selected != choices[0]):
+        return None
+    return choices[0]
+
+
+def record_decision_commit(db, sha, *, harness, host, families, lot,
+                           approval_id, actor="", cwd=None):
+    """Record an owner-session commit from an exact, signed decision."""
+    from . import decisions, review_lot
+    approval = storage.of(db).approvals.get(int(approval_id)) or {}
+    consumed = str(approval.get("consumed_by") or "")
+    if not re.fullmatch(r"decision:[1-9][0-9]*", consumed):
+        raise ProvenanceError("approval is not consumed by a decision")
+    view = decisions.get(db, int(consumed.split(":")[1]))
+    if not view or view.get("state") != "answered":
+        raise ProvenanceError("decision is not answered")
+    answer = view.get("answer") or {}
+    if ((answer.get("proof") or {}).get("approval_id") != int(approval_id)
+            or (answer.get("signer") or {}).get("by") != "owner"
+            or answer.get("by") != view.get("owner")):
+        raise ProvenanceError("decision is not signed by its owner")
+    valid, why = decisions.verify_proof(db, view)
+    if not valid:
+        raise ProvenanceError("invalid decision proof: %s" % why)
+    try:
+        decisions.require_current(db, view)
+    except decisions.DecisionError as exc:
+        raise ProvenanceError(str(exc)) from exc
+    selected = option_of_signed_answer(view)
+    options = [o for o in view.get("options") or () if o.get("key") == selected]
+    if len(options) != 1:
+        raise ProvenanceError("decision does not select an option")
+    # A narrowly recognised affirmative, never arbitrary decision prose.
+    label = str(options[0].get("label") or "")
+    match = re.fullmatch(
+        r"Oui\s*:\s*le commit ([0-9a-f]{12,64}) vient de ma session "
+        r"([A-Za-z0-9_-]+) sur ([A-Za-z0-9_.-]+), je le publie pour #([0-9]+)"
+        r"(?: \([^()]*\))?", label, re.I)
+    full = resolve_commit(sha, cwd=cwd)
+    if not match or not full:
+        raise ProvenanceError("decision does not contain a supported affirmative attestation")
+    prefix, signed_harness, signed_host, signed_lot = match.groups()
+    question = str(view.get("question") or "")
+    shas = re.findall(r"(?<![0-9a-f])[0-9a-f]{40}(?:[0-9a-f]{24})?(?![0-9a-f])", question, re.I)
+    if (shas != [full] or not full.startswith(prefix.lower())
+            or int(signed_lot) != int(lot) or view.get("lot") != int(lot)
+            or signed_harness.lower() != str(harness).lower()
+            or signed_host != host or not review_lot.family_of(signed_harness.lower(), families)):
+        raise ProvenanceError("decision does not match commit, lot, harness or host")
+    author = str(answer.get("by") or "")
+    if not author.startswith("human:") or (actor and actor != author):
+        raise ProvenanceError("decision owner does not match actor")
+    subject = subject_of_commit(full)
+    ops = storage.of(db).provenance
+    revoked = ops.revocation(subject)
+    if revoked is not None:
+        raise _revoked_error(subject, revoked)
+    turn = "decision:%s:%s" % (view["id"], approval_id)
+    row = ops.add(subject, full, author, UNBOUND_SESSION, turn,
+                  signed_harness.lower(), work_item_id=int(signed_lot))
+    if any(row.get(k) != v for k, v in (("actor", author), ("session", UNBOUND_SESSION),
+                                         ("turn", turn), ("harness", signed_harness.lower()))):
+        raise ProvenanceError("commit already has a different provenance receipt")
+    revoked = ops.revocation(subject)
+    if revoked is not None:
+        raise _revoked_error(subject, revoked)
+    return row
+
+
 def record_historic_commit(db, sha, *, actor: str, harness: str, host: str,
                            families, lot, session: str = "",
                            approval_id: int | None = None,
@@ -2598,22 +2675,30 @@ def main(argv: list[str] | None = None) -> int:
             if not args.signed:
                 print("error: --historic requires --signed", file=sys.stderr)
                 return 2
-            if not (args.commit and args.actor and args.host
-                    and args.lot is not None):
-                print("error: --signed --historic requires --commit, --actor, "
-                      "--host and --lot", file=sys.stderr)
+            if not (args.commit and args.host and args.lot is not None
+                    and (args.actor or (args.approval is not None and not args.session))):
+                print("error: --signed --historic requires --commit, --host, "
+                      "--lot, and either --actor or a decision approval", file=sys.stderr)
                 return 2
             if bool(args.key) == (args.approval is not None):
                 print("error: --signed requires exactly one of --key or --approval",
                       file=sys.stderr)
                 return 2
-            row = record_historic_commit(
-                db, args.commit, actor=args.actor, harness=args.harness,
-                host=args.host, session=args.session,
-                families=compiled_families(db), lot=args.lot,
-                approval_id=args.approval, approver=args.as_agent,
-                key_path=args.key, cwd=os.path.abspath(args.repo),
-                expires=args.expires)
+            approval = (storage.of(db).approvals.get(args.approval)
+                        if args.approval is not None and not args.session else None)
+            if approval and str(approval.get("consumed_by") or "").startswith("decision:"):
+                row = record_decision_commit(
+                    db, args.commit, actor=args.actor, harness=args.harness,
+                    host=args.host, families=compiled_families(db), lot=args.lot,
+                    approval_id=args.approval, cwd=os.path.abspath(args.repo))
+            else:
+                row = record_historic_commit(
+                    db, args.commit, actor=args.actor, harness=args.harness,
+                    host=args.host, session=args.session,
+                    families=compiled_families(db), lot=args.lot,
+                    approval_id=args.approval, approver=args.as_agent,
+                    key_path=args.key, cwd=os.path.abspath(args.repo),
+                    expires=args.expires)
             if args.json:
                 print(json.dumps(row, default=str))
             elif not args.quiet:
