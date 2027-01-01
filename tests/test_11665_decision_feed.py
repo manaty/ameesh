@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#11665 (A1 « voir » de #11664) : décisions de l'owner publiées chiffrées.
 
-Aucun envoi réel : le faux hub de #3536 sur la boucle locale, route
-``POST /mesh/decisions`` ajoutée. Les vecteurs
+Aucun envoi réel : le faux hub de #3536 sur la boucle locale, `POST
+/mesh/alerts` avec `kind=decision` (contrat #11668). Les vecteurs
 ``tests/fixtures/decision-answer-vectors.json`` sont le contrat de la
 signature côté appli (N2) : ce test les régénère et compare au bit près
 (``AMEESH_REGEN_DECISION_VECTORS=1`` les réécrit).
@@ -23,7 +23,8 @@ from ameesh.modules.nexlink import decision_feed as feed
 from ameesh.modules.nexlink import notify as nx_notify
 
 from tests.test_3536_notify_nexlink import (  # noqa: E402
-    ACCOUNT, RECIPIENT_PRIVATE, SECRET, FakeMesh, requires_cryptography)
+    ACCOUNT, RECIPIENT_PRIVATE, RECIPIENT_PUBLIC, SECRET, FakeMesh,
+    requires_cryptography)
 
 FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures",
                        "decision-answer-vectors.json")
@@ -147,14 +148,18 @@ class StateTest(unittest.TestCase):
         self.assertEqual(feed.feed_state(_view(state="closed"), NOW), "withdrawn")
         self.assertIsNone(feed.feed_state(_view(state="qa"), NOW))
 
-    def test_identite_stable_par_decision_et_etat(self):
-        a = feed.envelope_id(42, "pending")
-        self.assertEqual(a, feed.envelope_id(42, "pending"))
-        self.assertNotEqual(a, feed.envelope_id(42, "answered"))
-        self.assertNotEqual(a, feed.envelope_id(43, "pending"))
+    def test_identites_stables(self):
+        a = feed.alert_id(42, "pending")
+        self.assertEqual(a, feed.alert_id(42, "pending"))
+        self.assertNotEqual(a, feed.alert_id(42, "answered"))
+        self.assertNotEqual(a, feed.alert_id(43, "pending"))
+        self.assertEqual(feed.subject_id(42), feed.subject_id(42))
+        self.assertNotEqual(feed.subject_id(42), feed.subject_id(43))
+        self.assertNotIn(feed.subject_id(42), {feed.alert_id(42, s) for s in feed.STATES})
         uuid.UUID(a)
+        self.assertEqual(a, a.lower())
         with self.assertRaises(ValueError):
-            feed.envelope_id(42, "bogus")
+            feed.alert_id(42, "bogus")
 
     def test_fenetre_des_closes(self):
         old = _view(1, state="answered", closed_ts=NOW - feed.CLOSED_WINDOW_S - 1)
@@ -164,39 +169,125 @@ class StateTest(unittest.TestCase):
         self.assertEqual(got, [(2, "answered"), (3, "pending")])
 
 
+KEYS = {"account_id": ACCOUNT, "keys": [{"key_id": "wrap-1", "gen": 1,
+                                         "public_key": RECIPIENT_PUBLIC}]}
+
+
+def _aad(envelope):
+    return nx.decision_content_aad(envelope["alert_id"], envelope["occurred_at"],
+                                   envelope["subject_id"], envelope["state"])
+
+
+def _open(envelope, aad=None):
+    cek = nx.unwrap_from_x25519(RECIPIENT_PRIVATE, nx.WrapContext(ACCOUNT, 1),
+                                base64.b64decode(envelope["wraps"][0]["wrap"]))
+    return nx.open_content(cek, base64.b64decode(envelope["nonce"]),
+                           base64.b64decode(envelope["ciphertext"]),
+                           _aad(envelope) if aad is None else aad)
+
+
 def _decrypt(envelope):
-    cek = None
-    for wrap in envelope["wraps"]:
-        cek = nx.unwrap_from_x25519(RECIPIENT_PRIVATE, nx.WrapContext(ACCOUNT, 1),
-                                    base64.b64decode(wrap["wrap"]))
-    aad = feed.content_aad(envelope["envelope_id"], envelope["occurred_at"],
-                           envelope["state"])
-    return json.loads(nx.open_content(cek, base64.b64decode(envelope["nonce"]),
-                                      base64.b64decode(envelope["ciphertext"]), aad))
+    return json.loads(_open(envelope))
+
+
+@requires_cryptography
+class EnvelopeTest(unittest.TestCase):
+    def test_aad_longue_et_courte_refusee(self):
+        env = feed.envelope(_view(7), "pending", KEYS, iso_utc=notify.iso_utc)
+        self.assertEqual(_aad(env).decode(), "1|%s|%s|decision|%s|pending" % (
+            env["alert_id"], env["occurred_at"], env["subject_id"]))
+        self.assertEqual(_decrypt(env)["view"]["id"], 7)
+        with self.assertRaises(Exception):
+            _open(env, nx.content_aad(env["alert_id"], env["occurred_at"]))
+        # l'AAD courte des autres alertes est inchangée
+        self.assertEqual(nx.content_aad("x", "t"), b"1|x|t")
+
+    def test_contenu_repete_kind_sujet_etat(self):
+        env = feed.envelope(_view(8, urgent=True, due_ts=NOW + 60), "pending", KEYS,
+                            iso_utc=notify.iso_utc)
+        plain = _decrypt(env)
+        self.assertEqual((plain["kind"], plain["subject_id"], plain["state"]),
+                         ("decision", env["subject_id"], "pending"))
+        self.assertEqual(plain["due_ts"], NOW + 60)
+        self.assertEqual(env["severity"], "urgent")
+
+    def test_trop_grand_jamais_coupe(self):
+        big = _view(9, question="x" * (feed.MAX_CIPHERTEXT_B64 + 10), due_ts=NOW + 5)
+        env = feed.envelope(big, "pending", KEYS, iso_utc=notify.iso_utc)
+        self.assertLessEqual(len(env["ciphertext"]), feed.MAX_CIPHERTEXT_B64)
+        plain = _decrypt(env)
+        self.assertEqual(plain, {"kind": "decision", "subject_id": env["subject_id"],
+                                 "state": "pending", "too_large": True, "id": 9,
+                                 "requester": "mesh-design", "lot": 11665,
+                                 "due_ts": NOW + 5})
+
+    def test_sans_cle_pas_d_enveloppe(self):
+        self.assertIsNone(feed.envelope(_view(10), "pending",
+                                        {"account_id": ACCOUNT, "keys": []},
+                                        iso_utc=notify.iso_utc))
+
+    def test_enveloppe_exemple_du_contrat(self):
+        built = build_sample()
+        if os.environ.get("AMEESH_REGEN_DECISION_VECTORS") == "1":
+            with open(SAMPLE, "w", encoding="utf-8") as fh:
+                json.dump(built, fh, ensure_ascii=False, indent=2, sort_keys=True)
+                fh.write("\n")
+        with open(SAMPLE, encoding="utf-8") as fh:
+            stored = json.load(fh)
+        self.assertEqual(stored, built)
+        plain = _decrypt(stored["envelope"])
+        self.assertEqual(plain, stored["plaintext"])
+
+
+SAMPLE = os.path.join(os.path.dirname(__file__), "fixtures",
+                      "decision-envelope-sample.json")
+
+
+def build_sample() -> dict:
+    """Une enveloppe chiffrée déterministe (clé de test publique), contrat
+    commun avec l'appli Nexlink : clé privée du destinataire, CEK et nonces
+    fixés — jamais une clé réelle."""
+    view = _view(4242, question="Allumer le canal mesh-alerts en staging ? « oui » 🚀",
+                 due_ts=NOW + 86400.0, urgent=True)
+    env = feed.envelope(view, "pending", KEYS, iso_utc=notify.iso_utc,
+                        cek=bytes(range(100, 132)), nonce=bytes(range(12)),
+                        ephemeral_private=bytes(range(50, 82)),
+                        wrap_nonce=bytes(range(20, 32)))
+    return {"schema": "ameesh-decision-envelope-sample/1",
+            "source": "#11665 / #11668 : test key only, never a real key",
+            "recipient": {"account_id": ACCOUNT, "gen": 1,
+                          "private_key_hex": RECIPIENT_PRIVATE.hex(),
+                          "public_key_hex": KEYS["keys"][0]["public_key"].hex()},
+            "aad": _aad(env).decode("utf-8"),
+            "plaintext": feed.content(view, "pending"),
+            "envelope": env}
 
 
 class FeedMesh(FakeMesh):
-    """Le faux hub de #3536, plus la route des décisions (dédup par clé)."""
+    """Le faux hub de #3536 : sur `POST /mesh/alerts`, la première enveloppe
+    acceptée par `alert_id` gagne (comme le hub #11668)."""
 
     def __init__(self, **kw):
         super().__init__(**kw)
         self.stored: dict = {}
         handler = self.server.RequestHandlerClass
         owner = self
-        original = handler.do_POST
 
         def do_post(inner):
-            if inner.path != feed.FEED_PATH:
-                return original(inner)
             inner._record()
             request = owner.requests[-1]
+            if inner.path != "/mesh/alerts":
+                inner._json(404, {"error": "not_found"})
+                return
+            body = json.loads(request["body"])
             key = request["headers"].get("X-Mesh-Idempotency-Key")
-            duplicate = key in owner.stored
-            owner.stored.setdefault(key, json.loads(request["body"]))
+            duplicate = body["alert_id"] in owner.stored
+            owner.stored.setdefault(body["alert_id"], body)
             if owner.responses:
                 status, payload = owner.responses.pop(0)
             else:
-                status, payload = 202, {"accepted": True, "duplicate": duplicate}
+                status, payload = 202, {"accepted": True, "duplicate": duplicate,
+                                        "id": key}
             inner._json(status, payload)
 
         handler.do_POST = do_post
@@ -214,7 +305,7 @@ class PublishTest(unittest.TestCase):
         self.sender = notify.Sender(env={"MESH_SECRET": SECRET})
 
     def posts(self):
-        return self.server.by_path(feed.FEED_PATH, "POST")
+        return self.server.by_path("/mesh/alerts", "POST")
 
     @requires_cryptography
     def test_emission_par_etat_et_contenu_jamais_en_clair(self):
@@ -235,9 +326,11 @@ class PublishTest(unittest.TestCase):
         states = {}
         for post, view in zip(posts, views):
             body = json.loads(post["body"])
-            self.assertEqual(set(body) - {"ciphertext", "nonce", "wraps"},
-                             {"v", "type", "envelope_id", "state", "occurred_at"})
-            self.assertEqual(body["type"], "decision")
+            self.assertEqual(set(body), {"v", "alert_id", "severity", "occurred_at",
+                                         "kind", "subject_id", "state", "ciphertext",
+                                         "nonce", "wraps"})
+            self.assertEqual(body["kind"], "decision")
+            self.assertEqual(body["subject_id"], feed.subject_id(view["id"]))
             # hors des champs opaques (base64), aucun contenu de la décision
             raw = json.dumps({k: v for k, v in body.items()
                               if k not in ("ciphertext", "nonce", "wraps")},
@@ -245,11 +338,9 @@ class PublishTest(unittest.TestCase):
             for secret in (view["question"], "mesh-design", "11665", "titre du lot",
                            str(view["id"])):
                 self.assertNotIn(secret, raw)
-            self.assertEqual(post["headers"]["X-Mesh-Idempotency-Key"],
-                             body["envelope_id"])
+            self.assertEqual(post["headers"]["X-Mesh-Idempotency-Key"], body["alert_id"])
             plain = _decrypt(body)
             self.assertEqual(plain["view"]["question"], view["question"])
-            self.assertEqual(plain["view"]["id"], view["id"])
             self.assertEqual(plain["state"], body["state"])
             states[view["id"]] = body["state"]
         self.assertEqual(states, {101: "pending", 102: "expired", 103: "answered",
@@ -267,14 +358,38 @@ class PublishTest(unittest.TestCase):
         # registre perdu (panne) : même identité, même instant, le hub déduplique
         nx_notify.publish_decisions(self.sender, self.channel, views, {}, NOW + 60)
         first, second = (json.loads(p["body"]) for p in self.posts())
-        self.assertEqual(first["envelope_id"], second["envelope_id"])
+        self.assertEqual(first["alert_id"], second["alert_id"])
         self.assertEqual(first["occurred_at"], second["occurred_at"])
         self.assertEqual(len(self.server.stored), 1)
-        # changement d'état : nouvelle enveloppe
+        # changement d'état : nouvelle enveloppe, même sujet
         nx_notify.publish_decisions(self.sender, self.channel,
                                     [_view(201, state="answered", closed_ts=NOW + 90)],
                                     ledger, NOW + 120)
         self.assertEqual(len(self.server.stored), 2)
+        self.assertEqual({e["subject_id"] for e in self.server.stored.values()},
+                         {feed.subject_id(201)})
+
+    @requires_cryptography
+    def test_sans_cle_puis_cle_publie_chiffre(self):
+        # relecture #11665 : sans clé, rien n'est envoyé ni marqué ; la clé
+        # venue, la MÊME identité part chiffrée et c'est elle que le hub garde
+        self.server.keys = []
+        ledger = {}
+        with self.assertRaises(notify.ChannelError):
+            nx_notify.publish_decisions(self.sender, self.channel,
+                                        [_view(401, question="Privé")], ledger, NOW)
+        self.assertEqual(self.posts(), [])
+        self.assertEqual(ledger, {})
+        self.server.keys = [{"key_id": "wrap-1", "gen": 1, "alg": nx.KEY_ALG,
+                             "public_key": KEYS["keys"][0]["public_key"].hex(),
+                             "active": True}]
+        self.sender.channel_state.clear()   # cache des clés expiré
+        self.assertEqual(nx_notify.publish_decisions(
+            self.sender, self.channel, [_view(401, question="Privé")], ledger,
+            NOW + 60), 1)
+        (stored,) = self.server.stored.values()
+        self.assertNotIn("content_free", stored)
+        self.assertEqual(_decrypt(stored)["view"]["question"], "Privé")
 
     @requires_cryptography
     def test_echec_rien_marque(self):
@@ -293,17 +408,6 @@ class PublishTest(unittest.TestCase):
         self.assertEqual(nx_notify.publish_decisions(
             self.sender, ncfg.channels["nx"], [_view(501)], {}, NOW), 0)
         self.assertEqual(self.server.requests, [])
-
-    def test_sans_cle_content_free(self):
-        self.server.keys = []
-        nx_notify.publish_decisions(self.sender, self.channel,
-                                    [_view(401, question="Privé")], {}, NOW)
-        (post,) = self.posts()
-        body = json.loads(post["body"])
-        self.assertTrue(body["content_free"])
-        self.assertNotIn("ciphertext", body)
-        self.assertNotIn(b"Priv", post["body"])
-
 
 class NotifierHookTest(unittest.TestCase):
     """La passe du notificateur publie les décisions de chaque owner."""

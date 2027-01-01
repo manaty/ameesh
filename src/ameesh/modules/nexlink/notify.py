@@ -324,7 +324,7 @@ def activation_problem(channel, env, ncfg):
 
 def decisions_enabled(channel) -> bool:
     """#11665: the decision feed is opt-in per channel (`decisions: true`),
-    turned on where the hub serves `POST /mesh/decisions` (staging first;
+    turned on where the hub knows `kind=decision` (staging first;
     production is an owner go, §10)."""
     value = channel.options.get("decisions")
     if isinstance(value, str):
@@ -333,15 +333,17 @@ def decisions_enabled(channel) -> bool:
 
 
 def publish_decisions(sender, channel, views, ledger, now, timeout=None):
-    """#11665: push the owner's decisions (one envelope per decision state).
+    """#11665: push the owner's decisions (one envelope per decision state)
+    on `POST /mesh/alerts` with `kind=decision` (contract #11668).
 
     `views` are decision views (`decisions.view_of`) of the channel's human;
-    :func:`decision_feed.events` keeps each one's current state;
-    `ledger` maps ``<channel>|<envelope_id>`` to the send instant, so a state
-    already accepted is not sent again; the hub deduplicates by
-    ``X-Mesh-Idempotency-Key`` (the envelope id) after a lost ledger. Returns
-    the number of envelopes accepted in this call; the first failure stops
-    the channel for this pass (raised, nothing marked)."""
+    :func:`decision_feed.events` keeps each one's current state. `ledger`
+    maps ``<channel>|<alert_id>`` to the send instant, so a state already
+    accepted is not sent again; the hub keeps the first envelope per
+    ``alert_id`` after a lost ledger. Without an active key nothing is sent
+    nor marked (a content-free envelope would win the hub's deduplication for
+    ever): `ChannelError` says the decisions wait. Returns the number of
+    envelopes accepted; the first failure stops the channel for this pass."""
     from . import decision_feed as feed
     if not decisions_enabled(channel):
         return 0
@@ -352,7 +354,7 @@ def publish_decisions(sender, channel, views, ledger, now, timeout=None):
     for view, state in feed.events(views, now):
         if sent >= feed.MAX_PER_PASS:
             break
-        ident = feed.envelope_id(view["id"], state)
+        ident = feed.alert_id(view["id"], state)
         mark = "%s|%s" % (channel.name, ident)
         if mark in ledger:
             continue
@@ -365,16 +367,9 @@ def publish_decisions(sender, channel, views, ledger, now, timeout=None):
         except (ValueError, TypeError) as exc:
             raise core.ChannelError("nexlink encryption: %s" % core._clean(exc, 120),
                                     permanent=True) from None
-        url = str(channel.options["url"]).rstrip("/") + feed.FEED_PATH
-        body = json.dumps(envelope, ensure_ascii=False, sort_keys=True,
-                          separators=(",", ":")).encode("utf-8")
-        secret = _secret(sender, channel)
-        headers = alerts.mesh_headers(secret, body, key_id=_key_id(sender))
-        headers.update({"Accept": "application/json",
-                        "Content-Type": "application/json; charset=utf-8",
-                        "X-Mesh-Idempotency-Key": ident})
-        _, raw = core._request(url, body, headers, timeout, method="POST",
-                               show_url=True, secrets=(secret,))
+        if envelope is None:
+            raise core.ChannelError("no active key-wrap key: decisions wait for one")
+        raw = _post(sender, channel, envelope, ident, timeout)
         accepted = _json_object(raw, "mesh decision accepted")
         if accepted.get("accepted") is False:
             raise core.ChannelError("mesh decision not accepted", permanent=True)

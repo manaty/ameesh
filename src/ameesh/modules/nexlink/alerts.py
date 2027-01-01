@@ -263,6 +263,16 @@ def content_aad(alert_id: str, occurred_at: str, version: int = ENVELOPE_V) -> b
     return ("%d|%s|%s" % (int(version), alert_id, occurred_at)).encode("utf-8")
 
 
+def decision_content_aad(alert_id: str, occurred_at: str, subject_id: str,
+                         state: str, version: int = ENVELOPE_V) -> bytes:
+    """#11665/#11668 : l'AAD d'une enveloppe ``kind=decision``,
+    ``v|alert_id|occurred_at|decision|subject_id|state`` ; l'AAD courte des
+    autres alertes (`content_aad`) est inchangée. Elle lie le chiffré à la
+    décision et à son état : un contenu ne se rejoue pas sous un autre."""
+    return ("%d|%s|%s|decision|%s|%s" % (int(version), alert_id, occurred_at,
+                                          subject_id, state)).encode("utf-8")
+
+
 def content_plaintext(title: str, body: str, *, kind: str | None = None,
                       event: str | None = None, context: dict | None = None) -> bytes:
     """Le JSON UTF-8 que l'app déchiffre (jamais vu par le hub).
