@@ -4136,16 +4136,21 @@ class WorkItems(Domain):
     def unassign_unstarted(self, item_id: int, *, current: str, note: str,
                            actor: str, now: float,
                            threshold_s: float) -> dict | None:
-        """#11709 : rend à la file un lot d'intake dormant, sous le verrou de
-        sa ligne : l'état, l'assigné `current`, le type, la branche, la date
-        planifiée, le réveil et l'âge de la preuve de travail sont relus dans
-        la transaction qui écrit ; aucun début, aucune note de l'assigné et
-        aucun tour de sa session ne doit être plus récent que `threshold_s`.
-        None si l'une des conditions ne tient plus (lot réattribué, sorti
-        d'`intake`, branche posée, preuve récente) : rien n'est écrit.
-        L'assignation est retirée, la délégation en cours annulée et `note`
-        (préfixée de `RETURNED_NOTE`, avec `(before: …)` par l'appelant) part
-        dans la même transaction — comme `unassign` borné à `intake`."""
+        """#11709 : rend à la file un lot d'intake dormant, sous les verrous de
+        l'agent puis de la ligne du lot (ordre invariant agent -> lots) :
+        l'état de l'agent (au repos, sans tour ouvert, sans prompt en attente
+        ni marqueur comptable), les holds actifs, les attentes déclarées
+        (dépendances, date, réveil, engagements), l'état du lot,
+        l'assigné `current`, le type, la branche, la date planifiée, le réveil
+        et l'âge de la preuve de travail sont relus dans la transaction qui
+        écrit ; aucun début, aucune note de l'assigné et aucun tour de sa
+        session ne doit être plus récent que `threshold_s`. None si l'une des
+        conditions ne tient plus (agent actif, hold ou dépendance apparu, lot
+        réattribué, sorti d'`intake`, branche posée, preuve récente) : rien
+        n'est écrit. L'assignation est retirée, la délégation en cours annulée
+        et `note` (préfixée de `RETURNED_NOTE`, avec `(before: …)` par
+        l'appelant) part dans la même transaction — comme `unassign` borné à
+        `intake`."""
         raise NotImplementedError
 
     @abc.abstractmethod

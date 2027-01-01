@@ -382,6 +382,85 @@ class UnstartedStorageTest(PgTestCase):
         notes = [e["note"] for e in work.events(self.db, ident)]
         self.assertIn(note, notes)
 
+    def test_unassign_unstarted_revalidates_agent_holds_and_waits_in_transaction(self):
+        # Agent started a turn, got a pending prompt or a turn marker between
+        # the sweep read and the write: nothing is written.
+        for name, status, pending, marker in (
+                ("r1", "running", False, False),
+                ("r2", "idle", True, False),
+                ("r3", "idle", False, True)):
+            with self.subTest(name=name):
+                self.agent(name, status=status, pending=pending)
+                ident = self.lot("course-" + name, assignee=name)
+                if marker:
+                    self.db.execute(
+                        "INSERT INTO spend_pending (agent, start_index, turn)"
+                        " VALUES (%s, 1, 'tour')", (name,))
+                self.assertIsNone(self.store.unassign_unstarted(
+                    ident, current=name, note="x", actor="ameesh",
+                    now=self.now, threshold_s=7200))
+                self.assertEqual(work.get(self.db, ident)["assignee"], name)
+
+        # An active hold or a blocking dependency present in the DB at write
+        # time cancels the return, even though the caller read the lot before.
+        self.agent("r4")
+        held = self.lot("course-hold", assignee="r4")
+        work.note(self.db, held, "hold: attente", actor="human:proprio")
+        self.assertIsNone(self.store.unassign_unstarted(
+            held, current="r4", note="x", actor="ameesh", now=self.now,
+            threshold_s=7200))
+        self.assertEqual(work.get(self.db, held)["assignee"], "r4")
+
+        self.agent("r5")
+        blocked = self.lot("course-dep", assignee="r5")
+        blocker = self.lot("bloqueur-dep", assignee="human:proprio",
+                           assign_note=False)
+        storage.of(self.db).work_dependencies.add(
+            blocked, blocker, actor="test")
+        self.assertIsNone(self.store.unassign_unstarted(
+            blocked, current="r5", note="x", actor="ameesh", now=self.now,
+            threshold_s=7200))
+        self.assertEqual(work.get(self.db, blocked)["assignee"], "r5")
+
+    def test_sweep_revalidates_agent_hold_and_dependency_after_its_read(self):
+        original_get = work.get
+
+        def race(name, prepare, inject):
+            self.agent(name)
+            ident = self.lot("course-" + name, assignee=name)
+            prepared = prepare() if prepare else None
+            injected = []
+
+            def patched_get(db, item_id):
+                item = original_get(db, item_id)
+                if int(item_id) == ident and not injected:
+                    injected.append(True)
+                    inject(ident, prepared)
+                return item
+
+            with mock.patch.object(work, "get", side_effect=patched_get):
+                out = unstarted.sweep(self.cfg, self.db, now=self.now)
+            self.assertEqual(out, [])
+            self.assertTrue(injected)
+            self.assertEqual(
+                original_get(self.db, ident)["assignee"], name)
+
+        race(
+            "r6", None,
+            lambda ident, _: self.db.execute(
+                "UPDATE agent_registry SET status = 'running'"
+                " WHERE name = %s", ("r6",)))
+        race(
+            "r7", None,
+            lambda ident, _: work.note(
+                self.db, ident, "hold: attente", actor="human:proprio"))
+        race(
+            "r8",
+            lambda: self.lot("bloqueur-race", assignee="human:proprio",
+                             assign_note=False),
+            lambda ident, blocker: storage.of(self.db).work_dependencies.add(
+                ident, blocker, actor="test"))
+
     def test_deadline_and_refusal_thresholds_are_distinct(self):
         self.assertEqual(take_refusals.TAKE_DEADLINE_S, 600.0)
         self.assertEqual(take_refusals.REFUSAL_MIN_AGE_S, 3600.0)

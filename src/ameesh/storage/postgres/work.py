@@ -1323,18 +1323,49 @@ class WorkItems(interface.WorkItems):
 
     def unassign_unstarted(self, item_id, *, current, note, actor, now,
                            threshold_s) -> dict | None:
-        """#11709 : rend un lot d'intake dormant, sous le verrou de sa ligne
-        (voir l'interface). Les conditions du prédicat sont relues sous le
-        verrou, preuve de travail recomptée dans le journal et le grand livre ;
-        None si le lot a bougé ou si une preuve est plus récente."""
+        """#11709 : rend un lot d'intake dormant, sous les verrous de l'agent
+        puis du lot (voir l'interface ; ordre invariant agent -> lots, #753).
+        L'agent est relu sous `FOR SHARE` (un tour qui commence, un prompt en
+        attente ou un marqueur comptable le rendent actif) ; le lot est relu
+        sous son verrou et sa preuve de travail recomptée dans le journal et
+        le grand livre ; les holds et attentes déclarées (dépendances, date,
+        réveil, engagements, paquet) sont relus dans la même transaction.
+        None si l'une des conditions ne tient plus ou si une preuve est plus
+        récente."""
         ident = int(item_id)
+        holder = str(current or "").strip()
+        if not holder:
+            return None
         assign_starts = " OR ".join(
             "starts_with(e.note, %s)" for _ in interface.ASSIGN_NOTE_PREFIXES)
         external = ("w.external_executor" if has_current_item_columns(self.db)
                     else "to_jsonb(w)->>'external_executor'")
         with self.db.transaction() as tx:
+            # #11709 (B impl-11) : l'état de l'agent est relu et verrouillé
+            # AVANT la ligne du lot (ordre stable agent -> lots, #753/#1425) :
+            # un tour ouvert entre la lecture du balayage et le retour fait
+            # échouer la restitution.
+            agent_rows = tx.query(
+                "SELECT status, (pending_prompt IS NOT NULL) AS has_pending_prompt"
+                "  FROM agent_registry WHERE name = %s FOR SHARE", (holder,))
+            if not agent_rows:
+                return None
+            agent_row = agent_rows[0]
+            status = agent_row.get("status")
+            if status is None:
+                return None
+            if str(status).strip().lower() in ("running", "working"):
+                return None
+            if agent_row.get("has_pending_prompt"):
+                return None
+            pending = tx.query(
+                "SELECT extract(epoch from created_at)::float8 AS turn_started_ts"
+                "  FROM spend_pending WHERE agent = %s", (holder,))
+            if pending and pending[0].get("turn_started_ts") is not None:
+                return None
             rows = tx.query(
                 "SELECT w.id, w.state, w.assignee, w.type, w.branch,"
+                "       w.priority, w.package_id,"
                 "       to_char(w.planned_start, 'YYYY-MM-DD') AS planned_start,"
                 "       extract(epoch from w.wake_at)::float8 AS wake_ts,"
                 "       coalesce(" + external + ", '') AS external_executor,"
@@ -1348,7 +1379,7 @@ class WorkItems(interface.WorkItems):
             if (str(row.get("state") or "") != lifecycle.REQUESTED
                     or not assignee
                     or assignee.startswith("human:")
-                    or assignee != str(current or "").strip()
+                    or assignee != holder
                     or lifecycle.is_follow_up(row)
                     or str(row.get("external_executor") or "").strip()
                     or str(row.get("branch") or "").strip()):
@@ -1405,6 +1436,21 @@ class WorkItems(interface.WorkItems):
                 except (TypeError, ValueError):
                     return None
             if float(now) - max(stamps) < float(threshold_s):
+                return None
+            # #11709 (B impl-11) : holds et attentes déclarées relus dans la
+            # même transaction, sous le verrou du lot : un hold ou une
+            # dépendance apparu depuis la lecture du balayage l'emporte.
+            from ... import planned_waits, storage as storage_mod
+            st = storage_mod.of(tx)
+            events = st.progress.lot_hold_events(
+                [ident], planned_waits.HOLD_NOTE_PATTERNS)
+            cfg = getattr(tx, "cfg", None) or getattr(self.db, "cfg", None)
+            if planned_waits.active_holds(
+                    tx, events, cfg=cfg, strict=True).get(ident):
+                return None
+            waits = planned_waits.read(
+                tx, [row], now=now, holds={}, decisions=(), packets=False)
+            if waits.get(ident):
                 return None
             return WorkItems(tx)._unassign_locked(
                 ident, row.get("assignee"), note, actor,
