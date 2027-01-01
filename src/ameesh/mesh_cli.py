@@ -5301,7 +5301,8 @@ def build_parser(vocabulary=None, only: str | None = None) -> argparse.ArgumentP
                         help=("#11708 (canon §4): create above the project's open lots "
                               "cap with a typed, verified proof attached to the %s: "
                               "panne:alert:<app>/<type>/<key>, panne:incident:<lot>, "
-                              "nexlink:<lot> (blocked Nexlink lot) or owner:<decision> "
+                              "blocked:<lot> (blocked lot of another project) or "
+                              "owner:<decision> "
                               "(signed owner decision); without it, a creation at the "
                               "cap goes to the overflow basket") % v.noun)
     pw_add.add_argument("--see-also", type=int, default=None, metavar="LOT",

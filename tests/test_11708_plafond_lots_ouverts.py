@@ -55,14 +55,14 @@ class ParseTest(unittest.TestCase):
                          open_lots_cap.CapException("panne", "incident:#12"))
         self.assertEqual(open_lots_cap.parse("panne:alert:ameesh/ci/run-1"),
                          open_lots_cap.CapException("panne", "alert:ameesh/ci/run-1"))
-        self.assertEqual(open_lots_cap.parse("nexlink:#42"),
-                         open_lots_cap.CapException("nexlink", "42"))
+        self.assertEqual(open_lots_cap.parse("blocked:#42"),
+                         open_lots_cap.CapException("blocked", "42"))
         self.assertEqual(open_lots_cap.parse("owner:7"),
                          open_lots_cap.CapException("owner", "7"))
         self.assertIsNone(open_lots_cap.parse(""))
 
     def test_malformed_or_mechanical_proofs_are_refused(self):
-        for text in ("panne", "panne:source:x", "panne:incident:abc", "nexlink:x",
+        for text in ("panne", "panne:source:x", "panne:incident:abc", "blocked:x",
                      "owner:", "capacite:1", "owner:decision"):
             with self.subTest(text=text), self.assertRaises(open_lots_cap.CapError):
                 open_lots_cap.parse(text)
@@ -97,7 +97,7 @@ class CapTest(PgTestCase):
         text = str(caught.exception)
         self.assertIn("creation refused: project ameesh has %d open lot(s), cap %d"
                       % (CAP, CAP), text)
-        for kind in ("panne:alert:", "panne:incident:", "nexlink:<lot>",
+        for kind in ("panne:alert:", "panne:incident:", "blocked:<lot>",
                      "owner:<decision>"):
             self.assertIn(kind, text)
         if entry:
@@ -244,12 +244,13 @@ class CapTest(PgTestCase):
     def test_blocked_nexlink_lot_proof(self):
         lots = self.fill()
         nexlink = self.lot("lot nexlink bloqué", app="nexlink")
-        item = self.lot("déblocage", cap_exception="nexlink:%d" % int(nexlink["id"]))
-        self.assertTrue(any("blocked Nexlink lot #%d" % int(nexlink["id"]) in note
+        item = self.lot("déblocage", cap_exception="blocked:%d" % int(nexlink["id"]))
+        self.assertTrue(any("blocked lot #%d of project nexlink" % int(nexlink["id"])
+                            in note
                             for note in self.notes(item["id"])))
         with self.assertRaises(work.WorkError) as caught:
-            self.lot("faux nexlink", cap_exception="nexlink:%d" % int(lots[0]["id"]))
-        self.assertIn("not an open Nexlink lot", str(caught.exception))
+            self.lot("même projet", cap_exception="blocked:%d" % int(lots[0]["id"]))
+        self.assertIn("not an open lot of another project", str(caught.exception))
 
     def test_signed_owner_decision_proof(self):
         self.fill()

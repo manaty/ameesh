@@ -27,8 +27,9 @@ preuve est relue, puis attachée au journal du lot créé :
   un créateur mécanique de panne (incident CI, empreinte §16, relevé nocturne,
   dérive de déploiement) prouve par sa propre source (`panne_source`), qui
   doit être exactement celle du lot créé ;
-* `nexlink` : un lot Nexlink bloqué, cité (`nexlink:<lot>`, lot de
-  l'application `nexlink` encore ouvert) ;
+* `blocked` : le lot bloqué d'un autre projet, cité (`blocked:<lot>`, lot
+  encore ouvert d'un projet autre que celui du plafond — le lot Nexlink
+  bloqué du canon §4, sans nom de projet écrit ici, §7) ;
 * `owner` : une décision de l'owner signée (`owner:<décision>`, réponse
   signée, preuve revérifiée, non remplacée). ameesh n'a pas de courrier signé
   distinct : la décision signée (`ameesh decide`) est ce message.
@@ -45,13 +46,13 @@ from dataclasses import dataclass
 from . import creation_gate
 
 #: les exceptions admises au plafond, avec la forme de leur preuve
-KINDS = ("panne", "nexlink", "owner")
+KINDS = ("panne", "blocked", "owner")
 #: les états d'un lot qui ne compte plus (livré, fusionné, fermé)
 CLOSED_STATES = ("delivered", "merged", "promoted", "closed")
 
 EXCEPTIONS_HELP = (
     "--cap-exception panne:alert:<app>/<type>/<key> | panne:incident:<lot>"
-    " (outage) ; nexlink:<lot> (blocked Nexlink lot) ; owner:<decision>"
+    " (outage) ; blocked:<lot> (blocked lot of another project) ; owner:<decision>"
     " (signed owner decision)")
 
 _LOT = re.compile(r"^#?([0-9]+)$")
@@ -131,7 +132,7 @@ def count_open(db, project: str) -> int:
 
 
 def parse(text) -> CapException | None:
-    """`--cap-exception` : `panne:alert:…`, `panne:incident:N`, `nexlink:N`,
+    """`--cap-exception` : `panne:alert:…`, `panne:incident:N`, `blocked:N`,
     `owner:N`. Vide : None. La preuve `source:` est réservée aux créateurs
     mécaniques (`panne_source`), jamais donnée à la main."""
     text = str(text or "").strip()
@@ -166,7 +167,7 @@ def _lot(db, ident: int) -> dict | None:
     return dict(rows[0]) if rows else None
 
 
-def verify(db, exception: CapException, *, source: str = "") -> str:
+def verify(db, exception: CapException, *, source: str = "", project: str = "") -> str:
     """Relit la preuve ; rend la ligne de journal du lot, sinon `CapError`."""
     kind, ref = exception.kind, exception.ref
     if kind == "panne":
@@ -195,14 +196,16 @@ def verify(db, exception: CapException, *, source: str = "") -> str:
                 raise CapError("cap exception panne: alert %s not found" % value)
             return "outage, linked alert %s" % value
         raise CapError("cap exception panne: unknown proof %r" % ref)
-    if kind == "nexlink":
+    if kind == "blocked":
         lot = _lot(db, int(ref))
         if lot is None:
-            raise CapError("cap exception nexlink: lot #%s not found" % ref)
-        if str(lot.get("app") or "") != "nexlink" or lot["state"] in CLOSED_STATES:
-            raise CapError("cap exception nexlink: lot #%s is not an open Nexlink lot"
-                           % ref)
-        return "blocked Nexlink lot #%d" % int(lot["id"])
+            raise CapError("cap exception blocked: lot #%s not found" % ref)
+        app = str(lot.get("app") or "").strip()
+        if (not app or app == str(project or "").strip()
+                or lot["state"] in CLOSED_STATES):
+            raise CapError("cap exception blocked: lot #%s is not an open lot of"
+                           " another project" % ref)
+        return "blocked lot #%d of project %s" % (int(lot["id"]), app)
     if kind == "owner":
         from . import decisions
         view = decisions.get(db, int(ref))
@@ -241,7 +244,8 @@ def resolve(cfg, db, *, project: str, exception=None, branch="", title="",
         return None
     if isinstance(exception, str):
         exception = parse(exception)
-    proof = verify(db, exception, source=source) if exception is not None else None
+    proof = (verify(db, exception, source=source, project=project)
+             if exception is not None else None)
     return {"project": str(project).strip(), "cap": int(cap),
             "exception": exception.label() if exception is not None else None,
             "proof": proof}

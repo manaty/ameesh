@@ -2443,7 +2443,7 @@ def add_parsers(work_sub, func) -> None:
     p_add.add_argument("--cap-exception", default=None, dest="cap_exception",
                        metavar="KIND:PROOF",
                        help="#11708: create a lot above the project's open lots cap with "
-                            "a typed proof (panne:…, nexlink:<lot>, owner:<decision>), "
+                            "a typed proof (panne:…, blocked:<lot>, owner:<decision>), "
                             "as `work add`")
     p_add.add_argument("--actor", default="")
     p_add.add_argument("--app", default=None,
