@@ -30,8 +30,9 @@ Fichiers lus sous le HOME (`--home`, le HOME du processus par défaut) :
   de chaque DSN concerné et de chaque ligne du hub ; fichier ordinaire en
   0600, sinon libpq l'ignore. Seuls les quatre premiers champs sont lus : le
   contrôle compte les entrées par hôte, il ne garde ni n'affiche aucun mot de
-  passe (chaque ligne est oubliée dès ses quatre champs extraits ; seul
-  `--apply` relit le fichier pour recopier une ligne). Un `.pgpass` absent, ou
+  passe (lecture octet par octet jusqu'au quatrième « : », le reste de la
+  ligne passé sans être décodé ; seul `--apply` lit les lignes entières pour
+  en recopier une). Un `.pgpass` absent, ou
   sans ligne du hub quand aucun DSN ne vise la grappe, est non conforme : les
   entrées par hôte sont requises.
 
@@ -48,7 +49,6 @@ from __future__ import annotations
 import argparse
 import getpass
 import glob
-import io
 import json
 import os
 import stat
@@ -119,10 +119,71 @@ def _with_host(raw: str, host: str) -> str:
     return _escape(host) + raw[i:]
 
 
+def _open_pgpass(path: str):
+    """Le fichier sans tampon : un octet lu est un octet demandé."""
+    return open(path, "rb", buffering=0)
+
+
+def _skip_line(fh, buf: bytearray) -> bool:
+    """Passe le reste de la ligne (le mot de passe) : les octets vont dans
+    `buf`, réécrit à chaque lecture, où l'on ne cherche que le saut de ligne ;
+    ni décodés ni copiés dans un objet. False en fin de fichier."""
+    while True:
+        n = fh.readinto(buf)
+        if not n:
+            return False
+        i = buf.find(b"\n", 0, n)
+        if i >= 0:
+            fh.seek(i + 1 - n, os.SEEK_CUR)
+            return True
+
+
+def _pgpass_entries(fh):
+    """[(quatre champs, numéro de ligne)] lus du flux octet par octet :
+    l'extraction s'arrête au quatrième « : » non échappé, et le reste de la
+    ligne est passé par `_skip_line`. Numéros comptés en « \\n », comme
+    `apply` découpe le fichier. Commentaire, ligne vide ou incomplète : rien."""
+    entries, number, buf = [], 0, bytearray(256)
+    try:
+        while True:
+            fields, current, at_end, first = [], bytearray(), None, True
+            while len(fields) < 4:
+                c = fh.read(1)
+                if not c:
+                    at_end = "eof"
+                    break
+                if c == b"\n":
+                    at_end = "nl"
+                    break
+                if (first and c == b"#") or c == b"\r":
+                    break                      # commentaire ou ligne coupée
+                first = False
+                if c == b"\\":
+                    c = fh.read(1)
+                    if not c or c == b"\n":
+                        at_end = "nl" if c else "eof"
+                        break
+                elif c == b":":
+                    fields.append(current.decode("utf-8", "surrogateescape"))
+                    current = bytearray()
+                    continue
+                current += c
+            if len(fields) == 4:
+                entries.append((fields, number))
+            if at_end is None:
+                at_end = "nl" if _skip_line(fh, buf) else "eof"
+            if at_end == "eof":
+                return entries
+            number += 1
+    finally:
+        buf[:] = bytes(len(buf))
+
+
 def _read_pgpass(path: str) -> tuple[dict, list[tuple[list[str], int]]]:
-    """(état du fichier, [(quatre champs, numéro de ligne)]). Chaque ligne est
-    lue puis oubliée aussitôt ses quatre champs extraits : rien du cinquième
-    champ n'est gardé ; `apply` relit le fichier pour recopier une ligne."""
+    """(état du fichier, [(quatre champs, numéro de ligne)]). Le contrôle ne
+    lit que les quatre premiers champs (`_pgpass_entries`) : le mot de passe
+    n'est ni décodé ni gardé ; seul `apply` relit le fichier pour recopier une
+    ligne."""
     info = {"file": path, "state": "absent", "mode": None, "entries": {},
             "missing": [], "problems": [], "fixable": True}
     try:
@@ -134,14 +195,9 @@ def _read_pgpass(path: str) -> tuple[dict, list[tuple[list[str], int]]]:
         info["problems"].append("not a regular file")
         return info, []
     info["mode"] = "%04o" % stat.S_IMODE(st.st_mode)
-    parsed = []
     try:
-        with open(path, encoding="utf-8", errors="surrogateescape", newline="") as fh:
-            for number, raw in enumerate(fh):
-                fields = pgpass_fields(raw)
-                if fields is not None:
-                    parsed.append((fields, number))
-                del raw
+        with _open_pgpass(path) as fh:
+            parsed = _pgpass_entries(fh)
     except OSError as exc:
         info.update(state="unreadable", fixable=False)
         info["problems"].append("unreadable (%s)" % exc.strerror)
@@ -401,9 +457,9 @@ def apply(report: dict, state: dict, cluster: list[str], lot: str,
         path = state["pgpass"]
         with open(path, "rb") as fh:
             data = fh.read()
-        # même découpage que `_read_pgpass` (newline="") : mêmes numéros de ligne
-        lines = [raw.rstrip("\r\n") for raw in
-                 io.StringIO(data.decode("utf-8", "surrogateescape"), newline="")]
+        # découpage en « \n », comme `_pgpass_entries` : mêmes numéros de ligne
+        lines = [raw.decode("utf-8", "surrogateescape").rstrip("\r")
+                 for raw in data.split(b"\n")]
         copies = []
         for number, fields, host in state["additions"]:
             if number >= len(lines) or pgpass_fields(lines[number]) != fields:

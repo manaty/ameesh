@@ -217,6 +217,40 @@ class ClientDsnTest(unittest.TestCase):
         self.assertEqual(self._read(self.critiques), self.critiques_text)
         self.assertEqual(sorted(os.listdir(self.profiles)), ["critiques.json"])
 
+    def test_check_never_materializes_the_password(self):
+        # la lecture elle-même : tout octet rendu comme objet (read) est noté ;
+        # le reste de la ligne ne passe que par readinto dans un tampon réécrit
+        self._write(self.pgpass, self.pgpass_text
+                    + "# commentaire:a:b:c:%s\n\n10.78.0.11:5432:ameesh:ameesh:%s" % (SECRET, SECRET))
+        seen = bytearray()
+        real = client_dsn._open_pgpass
+
+        class Spy:
+            def __init__(self, fh):
+                self.fh = fh
+            def __enter__(self):
+                return self
+            def __exit__(self, *exc):
+                self.fh.close()
+            def read(self, n):
+                data = self.fh.read(n)
+                seen.extend(data)
+                return data
+            def readinto(self, buf):
+                return self.fh.readinto(buf)
+            def seek(self, offset, whence):
+                return self.fh.seek(offset, whence)
+
+        client_dsn._open_pgpass = lambda path: Spy(real(path))
+        self.addCleanup(setattr, client_dsn, "_open_pgpass", real)
+        info, parsed = client_dsn._read_pgpass(self.pgpass)
+        self.assertEqual(parsed, [(["127.0.0.1", "55432", "agent_mesh", "agent_mesh"], 0),
+                                  (["10.78.0.10", "5432", "ameesh", "ameesh"], 1),
+                                  (["10.78.0.11", "5432", "ameesh", "ameesh"], 4)])
+        self.assertNotIn(b"s3cr", bytes(seen))
+        self.assertNotIn(b"autre", bytes(seen))
+        self.assertEqual(info["state"], "present")
+
     def test_check_keeps_no_raw_line(self):
         # le contrôle ne garde que les quatre champs et un numéro de ligne
         info, parsed = client_dsn._read_pgpass(self.pgpass)
