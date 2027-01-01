@@ -423,7 +423,8 @@ def _require_recorded_gate_declaration(db, item, question, options):
     from . import review_exception, review_provenance_exit
     for event in work.events(db, item["id"], limit=None):
         note = str(event.get("note") or "")
-        if (note.startswith("qa → validated") or "review gate open (validated quorum kept)" in note
+        if (note.startswith("freeze succeeded (#11724)")
+                or note.startswith("qa → validated") or "review gate open (validated quorum kept)" in note
                 or note.startswith("validated → qa — frozen")):
             return
         prefix = "validation pending (#6257): "

@@ -14,6 +14,7 @@ de comportement : mêmes messages, mêmes refus, mêmes traces.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -887,7 +888,26 @@ def _carried_verdict_pairs(plan: dict | None) -> tuple[tuple[str, str], ...]:
     return tuple(pairs)
 
 
-def milestone(
+def milestone(db, item_id, kind, **kwargs):
+    """Record actionable freeze refusals after their transaction rolls back."""
+    from .work import WorkError
+    try:
+        return _milestone(db, item_id, kind, **kwargs)
+    except WorkError as exc:
+        why = str(exc)
+        if kind == "frozen" and re.search(
+                r"`(?:provenance-exit/1|review-exception/1) lot=\d+ sha=[0-9a-f]{40} [^`\n]+`", why):
+            detail = {"freeze": None, "gate": "refused", "why": why,
+                      "sha": kwargs.get("sha", "")}
+            store = storage.of(db).work
+            store.note(item_id, (store.get(item_id) or {}).get("state"),
+                       "validation pending (#6257): " + json.dumps(
+                           detail, ensure_ascii=False, sort_keys=True),
+                       kwargs.get("actor", ""))
+        raise
+
+
+def _milestone(
     db: Db,
     item_id: int,
     kind: str,
