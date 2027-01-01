@@ -98,6 +98,20 @@ class DeviceAnswerTest(_Device):
         # preuve d'appareil : jamais une autorité « live » (dépense, exception)
         self.assertFalse(decisions.verify_proof(self.db, answered, live=True)[0])
 
+    def test_answer_mail_says_device_not_owner_key(self):
+        """Revue mty-amh-docs-01 #275580 : le courrier au demandeur."""
+        view = self.pending()
+        result, _ = self.device_answer(view, "a", "a")
+        text = decisions.answer_text(result["decision"])
+        fp = "sha256:" + dd.fingerprint(self.device.public_key())
+        self.assertIn("SIGNED on the device of %s, key %s (%s)"
+                      % (ALICE, fp, self.device.credential_id), text)
+        self.assertNotIn("owner key", text)
+        self.assertNotIn("approval #", text)
+        mail = storage.of(self.db).decisions.reply_for(view["id"])
+        self.assertIsNotNone(mail)
+        self.assertIn("SIGNED on the device", mail.get("body") or "")
+
     def test_free_answer_is_signed_with_a_null_option(self):
         view = self.pending()
         result, _ = self.device_answer(view, "ni l'un ni l'autre : lundi", None)

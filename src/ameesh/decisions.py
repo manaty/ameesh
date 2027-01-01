@@ -2966,7 +2966,15 @@ def answer_text(view: dict) -> str:
         view.get("lot_title") or "", what),
         "Exact text: \"%s\"" % (answer.get("text") or ""),
         "Your question: \"%s\"" % fil.excerpt(view.get("question") or "", 300)]
-    if channel == "signed":
+    if channel == "signed" and (answer.get("proof") or {}).get("signed_by") == SIGNED_BY_DEVICE:
+        # #11667 (revue mty-amh-docs-01) : signée sur le téléphone, jamais
+        # présentée comme une signature de la clé owner
+        proof = answer["proof"]
+        lines.append("Answer SIGNED on the device of %s, key %s (%s), verified and "
+                     "consumed: `ameesh decide show %d`."
+                     % (answer.get("by"), proof.get("fingerprint") or "?",
+                        proof.get("credential_id") or "?", view["id"]))
+    elif channel == "signed":
         proof = answer.get("proof") or {}
         lines.append("Answer SIGNED with the owner key (approval #%s, key %s…), "
                      "verified and consumed: `ameesh decide show %d`."
