@@ -46,7 +46,7 @@ class RoleTimerTest(unittest.TestCase):
         self.assertEqual(specs["estimates"]["unit"], "ameesh-estimates")
         self.assertEqual(specs["estimates"]["interval_s"], 24 * 3600)
         # la passe courte reste là : les deux vivent sous le même bail
-        self.assertIn("auditeur-court", specs)
+        self.assertIn("auditeur-hebdo", specs)
 
     def test_a_non_candidate_installs_nothing(self):
         report = role_timers.plan(host="poste", role="auditeur",

@@ -57,6 +57,11 @@ def team(idle, working, project="ameesh"):
             + [busy("%s-busy-%d" % (project, i), project) for i in range(working)])
 
 
+#: #11707 (canon §4) : l'alerte ne se lève que si un travail attend ; un lot
+#: démarrable du projet la fait lever dans les témoins du déclencheur.
+STARTABLE = [{"id": 12, "app": "ameesh"}]
+
+
 def split_lot(ident=90, project="ameesh", state="intake", **extra):
     """Le lot de découpage du projet : seule une note posée sur lui vaut
     (#6215, comme `file_decoupage._open_split`)."""
@@ -90,12 +95,18 @@ def mechanics_doc(*, families=("claude", "codex", "deepseek"), excluded=()):
 
 
 class TriggerTest(unittest.TestCase):
-    def test_twenty_percent_idle_without_decoupage_names_the_project(self):
-        cap = measure(team(2, 8))
+    def test_twenty_percent_idle_with_a_startable_lot_names_the_project(self):
+        cap = measure(team(2, 8), startable=STARTABLE)
         self.assertEqual([a["project"] for a in cap["alerts"]], ["ameesh"])
         self.assertEqual(cap["alerts"][0]["idle"], 2)
         self.assertEqual(cap["projects"][0]["idle_share"], 0.2)
-        self.assertIn("découpage", cap["alerts"][0]["gesture"])
+        self.assertIn("confier les lots démarrables", cap["alerts"][0]["gesture"])
+
+    def test_twenty_percent_idle_without_waiting_work_is_quiet(self):
+        # #11707 (canon §4) : un agent libre dort ; ni découpage ni repli
+        cap = measure(team(2, 8))
+        self.assertEqual(cap["alerts"], [])
+        self.assertEqual(cap["projects"][0]["idle_share"], 0.2)
 
     def test_under_twenty_percent_is_quiet(self):
         self.assertEqual(measure(team(1, 9))["alerts"], [])
@@ -108,7 +119,8 @@ class TriggerTest(unittest.TestCase):
     def test_a_mail_turn_does_not_end_the_rest(self):
         agents = team(2, 8)
         turns = [turn("ameesh-idle-0", T - 5 * 60, T - 4 * 60, lot=None)]
-        self.assertEqual(len(measure(agents, turns=turns)["alerts"]), 1)
+        self.assertEqual(len(measure(agents, turns=turns,
+                                     startable=STARTABLE)["alerts"]), 1)
 
     def test_a_fresh_decoupage_lot_holds_the_check(self):
         lots = [{"id": 90, "source": SPLIT, "title": "Découper la feuille de route de ameesh : des lots "
@@ -118,13 +130,13 @@ class TriggerTest(unittest.TestCase):
         self.assertEqual(cap["alerts"], [])
         self.assertEqual(cap["projects"][0]["decoupage"]["lot"], 90)
 
-    def test_a_decoupage_lot_older_than_an_hour_calls_the_auditor(self):
+    def test_a_decoupage_lot_older_than_an_hour_no_longer_calls_the_auditor(self):
+        # #11707 : le repli de l'auditeur est retiré
         lots = [{"id": 90, "source": SPLIT, "title": "Découper la feuille de route de ameesh",
                  "app": "ameesh", "state": "build", "created_ts": T - 2 * H}]
         cap = measure(team(2, 8), open_lots=lots)
-        self.assertEqual(len(cap["alerts"]), 1)
-        self.assertIn("#90", cap["alerts"][0]["gesture"])
-        self.assertIn("l'auditeur crée les lots", cap["alerts"][0]["gesture"])
+        self.assertEqual(cap["alerts"], [])
+        self.assertEqual(cap["projects"][0]["decoupage"]["lot"], 90)
 
     def test_a_split_lot_moved_within_the_hour_holds_the_check(self):
         # #7848 : #7711 avait 48 h, mais son pilote y notait un point chaque
@@ -136,21 +148,22 @@ class TriggerTest(unittest.TestCase):
         self.assertEqual(entry["age_s"], 48 * H)
         self.assertEqual(entry["quiet_s"], 20 * 60)
 
-    def test_a_split_lot_quiet_for_an_hour_calls_the_auditor(self):
+    def test_a_split_lot_quiet_for_an_hour_is_measured_without_alert(self):
+        # #11707 : plus de repli (#8388) ; la mesure du lot reste lue
         lots = [split_lot(created_ts=T - 48 * H, moved_ts=T - 2 * H)]
         cap = measure(team(2, 8), open_lots=lots)
-        self.assertEqual(len(cap["alerts"]), 1)
-        self.assertEqual(cap["alerts"][0]["decoupage"]["quiet_s"], 2 * H)
-        self.assertIn("sans mouvement", cap["alerts"][0]["gesture"])
-        # #8388 : l'alerte porte le déclencheur du courrier de repli.
-        self.assertTrue(cap["alerts"][0]["fallback"])
+        self.assertEqual(cap["alerts"], [])
+        self.assertEqual(cap["projects"][0]["decoupage"]["quiet_s"], 2 * H)
 
-    def test_pilot_hold_suppresses_fallback_and_explains_it(self):
+    def test_pilot_hold_is_explained_in_the_gesture(self):
         hold = {"by": "pilote", "note": "hold: attente motivée"}
-        cap = measure(team(2, 8), open_lots=[split_lot()],
+        lots = [split_lot(), {"id": 12, "app": "ameesh", "state": "intake",
+                              "title": "lot", "created_ts": T - H}]
+        cap = measure(team(2, 8), open_lots=lots,
+                      footprint={12: [{"id": 9, "state": "build"}]},
                       project_holds={"ameesh": hold})
         alert = cap["alerts"][0]
-        self.assertFalse(alert["fallback"])
+        self.assertNotIn("fallback", alert)
         self.assertIn("tenu par le pilote", alert["gesture"])
         self.assertNotIn("crée les lots", alert["gesture"])
         self.assertIn("attente motivée", " ".join(debit._capacity_text(cap)))
@@ -162,7 +175,7 @@ class TriggerTest(unittest.TestCase):
         cap = measure(team(2, 8), open_lots=lots,
                       startable=[{"id": 12, "app": "ameesh"}])
         self.assertEqual(len(cap["alerts"]), 1)
-        self.assertFalse(cap["alerts"][0]["fallback"])
+        self.assertNotIn("fallback", cap["alerts"][0])
 
     def test_footprint_lots_do_not_hold_the_fallback(self):
         # #8388, témoin #8035 : des lots retenus par l'empreinte ne sont pas
@@ -175,8 +188,9 @@ class TriggerTest(unittest.TestCase):
                       footprint={12: [{"id": 9, "state": "build"}]})
         alert = cap["alerts"][0]
         self.assertEqual(alert["footprint_lots"][0]["lot"], 12)
-        self.assertTrue(alert["fallback"])
-        self.assertIn("repli", alert["gesture"])
+        # #11707 : plus de repli dû ; seul le geste de l'empreinte reste
+        self.assertNotIn("fallback", alert)
+        self.assertNotIn("repli", alert["gesture"])
         self.assertIn("empreinte", alert["gesture"])
 
     def test_short_packet_wait_is_listed_separately_until_two_hours(self):
@@ -276,7 +290,7 @@ class TriggerTest(unittest.TestCase):
                                      "what": "window"}])
         alert = cap["alerts"][0]
         self.assertEqual(alert["footprint_lots"][0]["lot"], 12)
-        self.assertFalse(alert["fallback"])
+        self.assertNotIn("fallback", alert)
         self.assertNotIn("repli", alert["gesture"])
 
     def test_an_exhausted_roadmap_is_not_a_fallback(self):
@@ -290,7 +304,7 @@ class TriggerTest(unittest.TestCase):
         cap = measure(team(2, 8), open_lots=lots, roadmap_notes=notes,
                       footprint={12: [{"id": 9, "state": "build"}]})
         alert = cap["alerts"][0]
-        self.assertFalse(alert["fallback"])
+        self.assertNotIn("fallback", alert)
         self.assertNotIn("repli", alert["gesture"])
 
     def test_a_move_before_creation_never_rejuvenates_the_lot(self):
@@ -421,7 +435,8 @@ class TriggerTest(unittest.TestCase):
         # `ameesh alerts` (#4623)
         notes = [{"work_item_id": 90, "source": SPLIT, "note": "roadmap: épuisée ameesh", "at_ts": T - 2 * H},
                  {"work_item_id": 90, "source": SPLIT, "note": "roadmap: rouverte ameesh", "at_ts": T - H}]
-        cap = measure(team(2, 8), roadmap_notes=notes, open_lots=[split_lot()])
+        cap = measure(team(2, 8), roadmap_notes=notes, open_lots=[split_lot()],
+                      startable=STARTABLE)
         self.assertIsNone(cap["projects"][0]["roadmap_exhausted"])
         self.assertEqual(len(cap["alerts"]), 1)
         self.assertGreater(cap["projects"][0]["idle_agent_hours"], 0)
@@ -485,7 +500,7 @@ class TriggerTest(unittest.TestCase):
                           "note": "roadmap: épuisée ameesh", "at_ts": T - H}]
                 closed = split_lot(91, state="closed")
                 cap = measure(team(2, 8), roadmap_notes=notes,
-                              open_lots=[split_lot(), closed])
+                              open_lots=[split_lot(), closed], startable=STARTABLE)
                 self.assertIsNone(cap["projects"][0]["roadmap_exhausted"])
                 self.assertEqual(len(cap["alerts"]), 1)
 
@@ -519,8 +534,8 @@ class TriggerTest(unittest.TestCase):
         self.assertEqual(cap["mesh"]["idle"], 5)
 
     def test_projects_are_judged_apart(self):
-        agents = team(2, 8, "ameesh") + team(0, 5, "nexlink")
-        cap = measure(agents)
+        agents = team(2, 8, "ameesh") + team(1, 4, "nexlink")
+        cap = measure(agents, startable=STARTABLE)
         self.assertEqual([a["project"] for a in cap["alerts"]], ["ameesh"])
         self.assertEqual(cap["mesh"]["wakeable"], 15)
 
@@ -542,7 +557,7 @@ class WakeableTest(unittest.TestCase):
         # `idle` ou un agent sans exécuteur vivant ne dilue pas la part
         agents = team(2, 8) + [agent("retired", retired_ts=T - H),
                                agent("norunner", lease_live=False)]
-        cap = measure(agents)
+        cap = measure(agents, startable=STARTABLE)
         self.assertEqual(cap["projects"][0]["wakeable"], 10)
         self.assertEqual(len(cap["alerts"]), 1)
 
@@ -767,7 +782,7 @@ class CheckTest(unittest.TestCase):
             return debit.main(["--check"])
 
     def test_check_exits_two_on_a_capacity_alert(self):
-        self.assertEqual(self._main(measure(team(2, 8))), 2)
+        self.assertEqual(self._main(measure(team(2, 8), startable=STARTABLE)), 2)
 
     def test_check_exits_zero_without_one(self):
         self.assertEqual(self._main(measure(team(1, 9))), 0)

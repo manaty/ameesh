@@ -43,14 +43,16 @@
   ameesh attach-relay serve | host …   distant attach relay: mesh-only service,
         outgoing host connection, X25519/AES-GCM frames, PTY, quotas, content-free
         logs (#7120) ;
+  ameesh auditor hebdo [--dry-run] [--json]
+        the three weekly figures to the owner, once per ISO week (#11707);
   ameesh auditor report --recipient NAME --state-file JSON --body-file TEXT
         --status TEXT [--activity] [--needs-action] [--summary daily|weekly]
         skip unchanged outgoing short-pass reports; new information is passive
         unless an action is due (#7894);
   ameesh auditor tick [--dry-run] [--json]
-        the hourly short-pass gate: mails the auditor only when something moved
-        (mail, debit --check 2, deadline in the hour, head/gate change), journals
-        the skip without a mail (#6643);
+        the short-pass gate, hand-run only since #11707: mails the auditor only
+        when something moved (mail, debit --check 2, deadline in the hour,
+        head/gate change), journals the skip without a mail (#6643);
   ameesh authenticator list   registered authenticators (spec §8);
   ameesh budget [--json] | set --per-hour X [--per-day Y] [--agent A]
         | unset [--per-hour] [--per-day] [--agent A]
@@ -590,6 +592,11 @@ def _dispatch(argv: list[str] | None) -> int:
     if command == "auditor" and rest[:1] == ["report"]:
         from . import auditor_report
         return auditor_report.main(rest[1:])
+    if command == "auditor" and rest[:1] == ["hebdo"]:
+        # #11707 (canon §4) : les trois chiffres du lundi à l'owner, lancés par
+        # la minuterie hebdomadaire de l'auditeur ; aucun tour, aucun lot.
+        from . import auditor_weekly
+        return auditor_weekly.main(rest[1:])
     if command == "auditor" and rest[:1] == ["tick"]:
         # #6643 : la minuterie horaire de l'auditeur décide s'il y a une passe
         # à jouer ; le saut est journalisé, sans courrier.

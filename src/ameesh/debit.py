@@ -138,7 +138,6 @@ from typing import Any, Iterable, Mapping
 
 from . import packet_deferral
 from . import work_lifecycle
-from .roles import AUDITOR_ROLES
 
 SCHEMA = "ameesh-debit/1"
 
@@ -4076,7 +4075,7 @@ def _split_hold_window(hold: Mapping[str, Any],
                        events: Iterable[Mapping[str, Any]]
                        ) -> tuple[dict | None, float | None]:
     """#11640 : `(fenêtre, échéance)` posée d'office sur ce hold de découpage
-    par `file_decoupage.date_hold` (dernière marque `split hold window:` de
+    par `date_hold` (retiré en #11707 ; dernière marque `split hold window:` de
     la clé du hold, échéance de son réveil), sinon `(None, None)`. Un réveil
     livré ou annulé depuis ne retire pas la marque : l'échéance passée rend le
     hold à l'attente ordinaire, comme une fenêtre du pilote."""
@@ -4410,10 +4409,12 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
 
     Une alerte par projet quand `idle_share ≥ repos_part`, qu'aucun lot de
     découpage n'a moins de `file_decoupage.FALLBACK_S` (ni de fenêtre
-    d'observation non échue, #8199) et que le projet n'est pas silencieux :
-    une route épuisée n'est pas une alerte, sauf si un lot démarrable ou
-    retenu par la garde d'empreinte y attend encore (#6215, #4561). C'est
-    cette alerte qui fait sortir `--check` 2."""
+    d'observation non échue, #8199) et qu'un travail y attend : lot
+    démarrable, retenu par la garde d'empreinte (#6215, #4561), panier
+    (#10379) ou lot en attente de prérequis (#10413). #11707 (canon §4) : un
+    agent libre dort ; la capacité au repos sans travail qui attend n'est pas
+    une alerte et n'appelle ni découpage ni repli de l'auditeur. C'est cette
+    alerte qui fait sortir `--check` 2."""
     from . import file_decoupage
     from . import projects as projects_mod
     from . import sous_utilisation
@@ -4741,28 +4742,13 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
         # #8199 : une fenêtre non échue tait le repli (quiet_s ne le voyait
         # pas), mais jamais la prise d'un lot qui attend.
         fallback_held = window is not None and not pending
-        # #8388 : le repli est dû quand le lot de découpage est sans
-        # mouvement depuis plus d'une heure (`quiet_s`) et qu'aucun lot
-        # démarrable n'attend. Ce champ est le déclencheur de
-        # `file_decoupage.fallbacks_from_capacity` : compter l'alerte ne
-        # faisait partir aucun courrier.
-        quiet = (entry["decoupage"] or {}).get("quiet_s")
-        fallback = bool(entry["decoupage"] is not None
-                        and not entry["startable_lots"]
-                        # #10413 : le découpage n'est dû qu'en l'absence
-                        # d'un lot qui attend son prérequis
-                        and not entry["prerequisite_lots"]
-                        and entry.get("roadmap_exhausted") is None
-                        and window is None
-                        and hold is None
-                        and quiet is not None
-                        and float(quiet) >= file_decoupage.FALLBACK_S)
+        # #11707 (canon §4) : sans travail qui attend, la capacité au repos
+        # dort ; ni découpage à ouvrir ni repli de l'auditeur (#8388 retiré).
+        waiting = bool(pending or entry["basket_lots"]
+                       or entry["prerequisite_lots"])
         if (gating_ok and repos_part is not None and entry["wakeable"]
                 and entry["idle_share"] >= float(repos_part)
-                and (entry["roadmap_exhausted"] is None or pending)
-                and (pending or fallback
-                     or not (entry["footprint_packet_wait_lots"]
-                             or entry["footprint_human_wait_lots"]))
+                and waiting
                 and not fresh and not fallback_held):
             alerts.append({
                 "project": project, "idle": entry["idle"],
@@ -4772,10 +4758,8 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
                 "footprint_lots": active_footprint[:20],
                 "prerequisite_lots": entry["prerequisite_lots"][:20],
                 "decoupage": entry["decoupage"],
-                "fallback": fallback,
                 "gesture": _capacity_gesture(
-                    project, {**entry, "footprint_lots": active_footprint},
-                    fallback=fallback)})
+                    project, {**entry, "footprint_lots": active_footprint})})
     mesh = summary(awake, None)
     mesh["startable_lots"] = sum(len(v) for v in startable_by.values())
     mesh["basket_lots"] = sum(len(v) for v in basket_by.values())
@@ -4808,20 +4792,16 @@ def capacity(*, agents: Iterable[Mapping[str, Any]],
     }
 
 
-def _capacity_gesture(project: str, entry: Mapping[str, Any], *,
-                      fallback: bool = False) -> str:
+def _capacity_gesture(project: str, entry: Mapping[str, Any]) -> str:
     """Le geste d'une alerte de capacité, dans l'ordre de docs/AUDITEUR.md :
     confier d'abord les lots démarrables, puis nommer les lots en attente
-    d'empreinte et le lot qui les retient (#4561), puis le repli du découpage,
-    puis l'ouverture du lot de découpage au pilote.
+    d'empreinte et le lot qui les retient (#4561), puis le prérequis attendu.
+    #11707 (canon §4) : aucun geste n'ouvre de lot pour la capacité au repos
+    (ni découpage, ni repli de l'auditeur).
 
     #10379 : un panier démarrable (`basket_lots`) est un lot démarrable que
     la prise spontanée ne prend pas : le geste nomme « assigner les paniers »,
-    et le découpage n'est désigné qu'une fois les paniers pris.
-
-    #8388 : quand le repli est dû, le geste le dit même si des lots attendent
-    l'empreinte — ces lots ne sont pas du découpage produit, et le courrier
-    de repli part par `file_decoupage.fallbacks_from_capacity`."""
+    et le découpage n'est désigné qu'une fois les paniers pris."""
     head = "lots démarrables pour %d agent(s) de %s : " % (entry["idle"], project)
     baskets = [int(i) for i in entry.get("basket_lots") or ()]
     baskets_text = "assigner les paniers : %s (le pilote, ameesh work assign)" % (
@@ -4837,10 +4817,6 @@ def _capacity_gesture(project: str, entry: Mapping[str, Any], *,
         gesture = head + _footprint_gesture(entry["footprint_lots"])
         if hold_text:
             gesture += " ; découpage " + hold_text
-        if fallback and entry.get("decoupage"):
-            gesture += (" ; le lot de découpage #%d est sans mouvement depuis plus "
-                        "d'une heure : le repli de l'%s (niveau 1) est dû"
-                        % (entry["decoupage"]["lot"], AUDITOR_ROLES[0]))
         return gesture
     if entry.get("prerequisite_lots"):
         # #10413 : le geste est celui du prérequis ; le découpage n'est
@@ -4848,11 +4824,8 @@ def _capacity_gesture(project: str, entry: Mapping[str, Any], *,
         return head + _prerequisite_gesture(entry["prerequisite_lots"])
     if hold_text:
         return head + "le lot de découpage #%d est %s" % (entry["decoupage"]["lot"], hold_text)
-    if entry.get("decoupage"):
-        return head + ("le lot de découpage #%d est sans mouvement depuis plus d'une "
-                       "heure, sans lot démarrable — l'%s crée les lots (niveau 1, "
-                       "spec §2.2)" % (entry["decoupage"]["lot"], AUDITOR_ROLES[0]))
-    return head + "aucun lot de découpage ouvert — l'ouvrir au pilote (spec #3256 §2.2)"
+    return head + ("aucun lot démarrable : les agents au repos dorment, aucun lot "
+                   "n'est ouvert pour la capacité (canon §4, #11707)")
 
 
 def _prerequisite_gesture(rows: Iterable[Mapping[str, Any]]) -> str:

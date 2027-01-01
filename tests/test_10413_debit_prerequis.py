@@ -39,15 +39,14 @@ class PrerequisiteTest(unittest.TestCase):
         cap = measure(team(2, 8), open_lots=lots() + [split_lot()],
                       prerequisites={V4: [V3]})
         alert = cap["alerts"][0]
-        self.assertFalse(alert["fallback"])
+        self.assertNotIn("fallback", alert)
         self.assertNotIn("l'auditeur crée les lots", alert["gesture"])
         self.assertIn("en attente de prérequis #301", alert["gesture"])
 
-    def test_sans_prerequis_le_decoupage_reste_designe(self):
+    def test_sans_prerequis_ni_lot_demarrable_aucune_alerte(self):
+        # #11707 (canon §4) : rien n'attend, la capacité au repos dort
         cap = measure(team(2, 8), open_lots=lots() + [split_lot()])
-        alert = cap["alerts"][0]
-        self.assertTrue(alert["fallback"])
-        self.assertIn("l'auditeur crée les lots", alert["gesture"])
+        self.assertEqual(cap["alerts"], [])
 
     def test_un_lot_sous_empreinte_n_est_pas_compte_deux_fois(self):
         cap = measure(team(2, 8), open_lots=lots(), prerequisites={V4: [V3]},

@@ -453,7 +453,7 @@ class TimerTest(unittest.TestCase):
         self.assertEqual(specs["repair-sweep"]["unit"],
                          "ameesh-repair-sweep")
         self.assertEqual(specs["repair-sweep"]["interval_s"], 24 * 3600)
-        self.assertIn("auditeur-court", specs)
+        self.assertIn("auditeur-hebdo", specs)
         self.assertIn("estimates", specs)
 
     def test_the_timer_is_daily_and_under_the_role_lease(self):

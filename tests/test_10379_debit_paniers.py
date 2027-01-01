@@ -44,7 +44,7 @@ class CapacityTest(unittest.TestCase):
         alert = cap["alerts"][0]
         self.assertEqual(alert["startable_lots"], [10171, 10322])
         self.assertEqual(alert["basket_lots"], [10171, 10322])
-        self.assertFalse(alert["fallback"])
+        self.assertNotIn("fallback", alert)
         self.assertIn("assigner les paniers : #10171, #10322", alert["gesture"])
         self.assertNotIn("l'auditeur crée", alert["gesture"])
         self.assertEqual(cap["mesh"]["basket_lots"], 2)
@@ -69,17 +69,15 @@ class CapacityTest(unittest.TestCase):
         self.assertEqual(alert["startable_lots"], [])
         self.assertEqual(alert["basket_lots"], [])
         self.assertEqual(alert["footprint_lots"][0]["lot"], 13)
-        self.assertTrue(alert["fallback"])
+        self.assertNotIn("repli", alert["gesture"])
         self.assertNotIn("paniers", alert["gesture"])
         self.assertIn("empreinte", alert["gesture"])
 
-    def test_aucun_panier_le_decoupage_comme_avant(self):
+    def test_aucun_travail_qui_attend_aucune_alerte(self):
+        # #11707 (canon §4) : un agent libre dort ; ni repli ni découpage dû
         cap = measure(team(2, 8),
                       open_lots=[split_lot(created_ts=T - 48 * H, moved_ts=T - 2 * H)])
-        alert = cap["alerts"][0]
-        self.assertTrue(alert["fallback"])
-        self.assertEqual(alert["basket_lots"], [])
-        self.assertIn("l'auditeur crée", alert["gesture"])
+        self.assertEqual(cap["alerts"], [])
         self.assertNotIn("panier", " ".join(debit._capacity_text(cap)))
 
 

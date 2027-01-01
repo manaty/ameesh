@@ -25,7 +25,7 @@ from unittest import mock
 
 from ameesh import file_decoupage as fd, mechanics, notify, registry, work
 
-from .support import PgTestCase
+from .support import PgTestCase, legacy_split
 
 SETTINGS = mechanics.QueueFill(repos_part=0.20, repos_s=1800)
 
@@ -94,12 +94,9 @@ class StaleNotePassTest(PgTestCase):
                       canons=[], settings=SETTINGS)
 
     def make_split(self):
+        # #11707 : le module n'ouvre plus de découpage ; lot d'avant la règle
         self.assertEqual(self.run_pass(0), [])
-        out = self.run_pass(1800)
-        self.assertEqual([g["kind"] for g in out], ["split"])
-        rows = self.db.query("SELECT id FROM work_items WHERE source = %s",
-                             ("file-decoupage:ameesh",))
-        return int(rows[0]["id"])
+        return legacy_split(self.db)
 
     def new_condition_lot(self, title="condition"):
         """Un lot ouvert du projet, non démarrable (assigné), créé avant la note."""

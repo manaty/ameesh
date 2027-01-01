@@ -139,12 +139,12 @@ class RoleTimersTest(unittest.TestCase):
         self.assertIn(role_timers.PAQUET_PASS, names)
         self.assertIn(role_timers.CARTE_PASS, names)
 
-    def test_the_auditor_role_carries_its_short_pass_and_the_table(self):
+    def test_the_auditor_role_carries_its_weekly_figures_and_the_table(self):
         report = self.plan(row("veille", ["auditeur"]))
         self.assertTrue(report["auditor"])
         self.assertFalse(report["observation"])
         self.assertEqual([item["name"] for item in report["timers"]],
-                         ["auditeur-court", "estimates", "repair-sweep"])
+                         ["auditeur-hebdo", "estimates", "repair-sweep"])
 
     def test_a_bare_profile_installs_nothing_special(self):
         report = self.plan(row("dev", []))
@@ -153,7 +153,7 @@ class RoleTimersTest(unittest.TestCase):
         self.assertFalse(report["auditor"])
         self.assertNotIn(role_timers.PAQUET_PASS, names)
         self.assertNotIn(role_timers.CARTE_PASS, names)
-        self.assertNotIn("auditeur-court", names)
+        self.assertNotIn("auditeur-hebdo", names)
 
     def test_resolution_reads_the_card_and_refuses_ambiguity(self):
         rows = [row("veille", ["conception"]), row("dev", [])]

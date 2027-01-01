@@ -16,7 +16,7 @@ from unittest import mock
 from ameesh import file_decoupage as fd
 from ameesh import registry, storage, work
 
-from .support import PgTestCase
+from .support import PgTestCase, legacy_split
 from .test_4623_sleep_roadmap_reopen import SETTINGS, agent, team
 
 
@@ -59,10 +59,7 @@ class SleepWakeStartableTest(PgTestCase):
         self.footprint(covered)
 
         self.assertEqual(self.run_pass(0), [])
-        self.assertEqual([g["kind"] for g in self.run_pass(1800)], ["split"])
-        split = int(self.db.query(
-            "SELECT id FROM work_items WHERE source = %s",
-            ("file-decoupage:ameesh",))[0]["id"])
+        split = legacy_split(self.db)  # #11707 : lot d'avant la règle
         work.note(self.db, split, "roadmap: épuisée ameesh", actor="pilote")
         # Le lot recouvert n'est pas démarrable : le projet s'endort.
         self.assertEqual([g["kind"] for g in self.run_pass(1900)], ["sleep"])

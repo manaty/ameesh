@@ -1834,3 +1834,20 @@ def release_orphans() -> None:
         for row in rows:
             if row["zombie"] and row["pid"] not in owned:
                 platform.reap(row["pid"])
+
+
+def legacy_split(db, project: str = "ameesh", *, pilot: str | None = "pilote",
+                 idle: int = 2, wakeable: int = 3) -> int:
+    """#11707 : un lot de découpage ouvert d'avant la règle (le module n'en
+    crée plus), tel que `file_decoupage._create` le posait ; assigné au pilote."""
+    from ameesh import file_decoupage as fd, storage, work
+    created = storage.of(db).work.add(
+        type="evolution", source=fd.source_of(project), app=project,
+        title=fd.title_of(project, idle), body="Lot de découpage (hérité).",
+        issue_ref=None, workstream=None, assignee=None, budget_usd=None,
+        note="created (#3256 A: %d/%d agents idle, no startable lot)" % (idle, wakeable),
+        actor=fd.DECOUPAGE_ACTOR, priority=1)
+    lot = int(created["id"])
+    if pilot and db.query("SELECT 1 FROM agent_registry WHERE name = %s", (pilot,)):
+        work.assign(db, lot, pilot, actor=fd.DECOUPAGE_ACTOR)
+    return lot

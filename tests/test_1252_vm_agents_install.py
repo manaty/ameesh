@@ -182,6 +182,10 @@ elif 'start' in args:
     (state / ('stopped-' + name)).unlink(missing_ok=True)
     (state / ('restart-' + name)).touch()
     reload_epoch()
+elif 'enable' in args and '--now' in args:
+    # #11707 : comme systemd, `enable --now` démarre aussi l'unité arrêtée
+    # (minuterie retirée par N, reposée par le CLI N-1 au retour arrière).
+    (state / ('stopped-' + name)).unlink(missing_ok=True)
 elif 'restart' in args:
     # Ancien chemin gardé visible pour les assertions qui l'interdisent.
     (state / ('restart-' + name)).touch()
