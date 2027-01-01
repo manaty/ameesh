@@ -4,14 +4,18 @@
 #11699 range en fenêtre datée un hold qui nomme un hôte aux prises fermées,
 avec pour échéance « le retour de l'hôte ». Au retour (prises rouvertes), le
 balayage de libération arme le réveil échu des lots dont un hold actif nomme
-exactement l'hôte et a été posé pendant la fermeture, une fois par vague.
-Non concernés : alias, hold posé hôte ouvert ou après le retour, hôte encore
-fermé, hold levé, lot sans assigné, retour ancien.
+exactement l'hôte et a été posé pendant la fermeture, une fois par vague :
+un courrier `event` à l'assigné, le réveil programmé du lot restant intact.
+La réouverture est datée par `host.claims_reopened`, écrit par le stockage,
+jamais par `updated_ts`. Non concernés : alias, hold posé hôte ouvert ou
+après le retour, hôte encore fermé, hold levé, lot sans assigné, retour
+ancien.
 """
 from __future__ import annotations
 
 import time
 import unittest
+import uuid
 from unittest import mock
 
 from ameesh import host_release, host_return_wake as hrw, registry, storage, work
@@ -29,6 +33,10 @@ def control(**extra):
     return row
 
 
+def reopened(ts=NOW - 120, generation=7):
+    return [{"ts": ts, "data": {"generation": generation}}]
+
+
 class PureTest(unittest.TestCase):
     def test_names_host_exact_only(self):
         self.assertTrue(hrw.names_host("hold: ameesh-agents-1 idle-drained",
@@ -39,15 +47,28 @@ class PureTest(unittest.TestCase):
             self.assertFalse(hrw.names_host(text, "ameesh-agents-1"), text)
 
     def test_returned_only_when_claims_reopened_recently(self):
-        self.assertIsNotNone(hrw.returned(control(), now=NOW))
-        self.assertIsNotNone(hrw.returned(control(mode="available"), now=NOW))
+        episode = hrw.returned(control(), reopened(), now=NOW)
+        self.assertEqual(episode["reopened_ts"], NOW - 120)
+        self.assertIsNotNone(hrw.returned(control(mode="available"),
+                                          reopened(), now=NOW))
         for row in (control(claims_open=False), control(mode="draining"),
-                    control(mode="lost"), control(requested_ts=None),
-                    control(updated_ts=NOW - hrw.RETURN_WAKE_WINDOW_S - 1), None):
-            self.assertIsNone(hrw.returned(row, now=NOW), row)
+                    control(mode="lost"), control(requested_ts=None), None):
+            self.assertIsNone(hrw.returned(row, reopened(), now=NOW), row)
+        # Sans événement de la génération courante, ou trop ancien : rien.
+        for events in ([], reopened(generation=6),
+                       reopened(ts=NOW - 6 * 3600),
+                       reopened(ts=NOW - hrw.RETURN_WAKE_WINDOW_S - 1)):
+            self.assertIsNone(hrw.returned(control(), events, now=NOW), events)
+
+    def test_reopening_is_dated_by_the_event_not_updated_ts(self):
+        # Une écriture ultérieure du cycle de vie déplace `updated_ts` : la
+        # réouverture reste la première de la génération.
+        events = reopened(ts=NOW - 300) + reopened(ts=NOW - 100)
+        episode = hrw.returned(control(updated_ts=NOW), events, now=NOW)
+        self.assertEqual(episode["reopened_ts"], NOW - 300)
 
     def test_concerned_holds(self):
-        episode = hrw.returned(control(), now=NOW)
+        episode = hrw.returned(control(), reopened(ts=NOW - 60), now=NOW)
 
         def hold(note, since, by="pilote"):
             return {by: {"by": by, "note": note, "since": since}}
@@ -78,6 +99,9 @@ class WakeForHostPgTest(PgTestCase):
                         " work_items, agent_registry CASCADE")
         registry.upsert(self.db, "dev5", harness="deepseek", host="h-other-11700")
         self.api = storage.of(self.db).host_lifecycle
+        # `ameesh_events` est en ajout seul : un hôte neuf par test, sans
+        # réouverture héritée d'un autre test.
+        self.host = "h-ret-11700-%s" % uuid.uuid4().hex[:8]
 
     def lot(self, title="ménage propre à l'hôte", assignee="dev5"):
         ident = work.add(self.db, title=title, app="ameesh", assignee=assignee,
@@ -86,9 +110,9 @@ class WakeForHostPgTest(PgTestCase):
         return ident
 
     def drain(self):
-        self.api.drain(HOST, actor="human:proprio", duration=3600, close_claims=True)
+        self.api.drain(self.host, actor="human:proprio", duration=3600, close_claims=True)
         self.db.execute("UPDATE host_lifecycle SET requested_at=requested_at"
-                        " - interval '2 hours' WHERE host=%s", (HOST,))
+                        " - interval '2 hours' WHERE host=%s", (self.host,))
 
     def hold(self, lot, text, actor="pilote"):
         work.note(self.db, lot, text, actor=actor)
@@ -98,63 +122,110 @@ class WakeForHostPgTest(PgTestCase):
 
     def wakes(self, lot):
         return [e["note"] for e in work.events(self.db, lot, 50)
-                if str(e.get("note") or "").startswith("wake:")]
+                if str(e.get("note") or "").startswith("host return:")]
+
+    def mails(self, lot):
+        return self.db.query(
+            "SELECT recipient, body, kind FROM agent_mailbox WHERE work_item_id=%s"
+            " AND payload ? 'host_return_wake' ORDER BY id", (str(lot),))
+
+    def reopen_events(self):
+        return self.db.query(
+            "SELECT data FROM ameesh_events WHERE type='host.claims_reopened'"
+            " AND object=%s ORDER BY id", ("host:" + self.host,))
 
     def test_return_wakes_the_holding_lot_once(self):
         lot, alias = self.lot(), self.lot("alias")
         self.drain()
-        self.hold(lot, "hold: %s idle-drained, ménage propre à l'hôte" % HOST)
+        self.hold(lot, "hold: %s idle-drained, ménage propre à l'hôte" % self.host)
         self.hold(alias, "hold: AG1 idle-drained")
         # Encore fermé : rien.
-        self.assertEqual(hrw.wake_for_host(self.db, HOST), [])
-        self.assertIsNone(self.wake_ts(lot))
-        self.api.undrain(HOST, actor="human:proprio")
-        woken = hrw.wake_for_host(self.db, HOST, actor="runner-test")
+        self.assertEqual(hrw.wake_for_host(self.db, self.host), [])
+        self.api.undrain(self.host, actor="human:proprio")
+        generation = self.api.get(self.host)["generation"]
+        self.assertEqual([row["data"]["via"] for row in self.reopen_events()],
+                         ["undrain"])
+        woken = hrw.wake_for_host(self.db, self.host, actor="runner-test")
         self.assertEqual([row["lot"] for row in woken], [lot])
-        self.assertLessEqual(float(self.wake_ts(lot)), time.time())
-        self.assertIsNone(self.wake_ts(alias))
+        mail, = self.mails(lot)
+        self.assertEqual((mail["recipient"], mail["kind"]), ("dev5", "event"))
+        self.assertIn(self.host, mail["body"])
+        self.assertEqual(self.mails(alias), [])
         note, = self.wakes(lot)
-        generation = self.api.get(HOST)["generation"]
-        self.assertIn(hrw.MARK % (HOST, generation), note)
+        self.assertIn(hrw.MARK % (self.host, generation), note)
         self.assertIn("pilote", note)
+        # Le réveil programmé n'est pas touché.
+        self.assertIsNone(self.wake_ts(lot))
         # Idempotent pour la même vague.
-        self.assertEqual(hrw.wake_for_host(self.db, HOST), [])
-        self.assertEqual(len(self.wakes(lot)), 1)
+        self.assertEqual(hrw.wake_for_host(self.db, self.host), [])
+        self.assertEqual((len(self.wakes(lot)), len(self.mails(lot))), (1, 1))
+
+    def test_a_future_scheduled_wake_is_kept(self):
+        lot = self.lot()
+        self.drain()
+        self.hold(lot, "hold: %s idle-drained" % self.host)
+        due = time.time() + 6 * 3600
+        work.schedule_wake(self.db, lot, due, text="rendez-vous", actor="pilote")
+        self.api.undrain(self.host, actor="human:proprio")
+        self.assertEqual(len(hrw.wake_for_host(self.db, self.host)), 1)
+        self.assertAlmostEqual(float(self.wake_ts(lot)), due, places=2)
+        self.assertEqual(len(self.mails(lot)), 1)
+
+    def test_hold_posed_after_the_reopening_is_not_woken(self):
+        lot = self.lot()
+        self.drain()
+        self.api.undrain(self.host, actor="human:proprio")
+        self.hold(lot, "hold: attendre %s" % self.host)
+        # Une écriture ultérieure du cycle de vie (ici `updated_at`) ne
+        # repousse pas la réouverture.
+        self.db.execute("UPDATE host_lifecycle SET updated_at=clock_timestamp()"
+                        " WHERE host=%s", (self.host,))
+        self.assertEqual(hrw.wake_for_host(self.db, self.host), [])
+
+    def test_a_closed_return_emits_no_reopening(self):
+        self.drain()
+        self.api.undrain(self.host, actor="human:proprio", claims_open=False)
+        self.assertEqual(self.reopen_events(), [])
+        row = self.api.get(self.host)
+        self.assertTrue(self.api.open_claims(self.host, row["generation"],
+                                             require_busy=False))
+        self.assertEqual([r["data"]["via"] for r in self.reopen_events()],
+                         ["open_claims"])
 
     def test_hold_posed_before_the_drain_or_lifted_is_not_woken(self):
         before, lifted = self.lot("avant"), self.lot("levé")
-        self.hold(before, "hold: attendre %s" % HOST)
+        self.hold(before, "hold: attendre %s" % self.host)
         self.db.execute("UPDATE work_item_events SET created_at=created_at"
                         " - interval '3 hours' WHERE work_item_id=%s", (before,))
         self.drain()
-        self.hold(lifted, "hold: attendre %s" % HOST, actor="human:proprio")
+        self.hold(lifted, "hold: attendre %s" % self.host, actor="human:proprio")
         self.hold(lifted, "unhold: repris", actor="human:proprio")
-        self.api.undrain(HOST, actor="human:proprio")
-        self.assertEqual(hrw.wake_for_host(self.db, HOST), [])
+        self.api.undrain(self.host, actor="human:proprio")
+        self.assertEqual(hrw.wake_for_host(self.db, self.host), [])
 
     def test_scanner_pass_arms_the_wake(self):
         lot = self.lot()
         self.drain()
-        self.hold(lot, "hold: %s idle-drained" % HOST)
-        self.api.undrain(HOST, actor="human:proprio")
+        self.hold(lot, "hold: %s idle-drained" % self.host)
+        self.api.undrain(self.host, actor="human:proprio")
         with mock.patch.object(host_release, "_advance"), \
                 mock.patch.object(host_release, "_canon_read",
                                   return_value=((), False)):
             host_release.once(self.cfg, self.db, local_host=None,
                               actor="runner-test")
-        self.assertIsNotNone(self.wake_ts(lot))
+        self.assertEqual(len(self.mails(lot)), 1)
         self.assertEqual(len(self.wakes(lot)), 1)
 
     def test_a_failing_wake_never_stops_the_scanner(self):
         self.drain()
-        self.api.undrain(HOST, actor="human:proprio")
+        self.api.undrain(self.host, actor="human:proprio")
         with mock.patch.object(host_release, "_advance"), \
                 mock.patch.object(host_release, "_canon_read",
                                   return_value=((), False)), \
                 mock.patch.object(hrw, "wake_for_host", side_effect=RuntimeError):
             result = host_release.once(self.cfg, self.db, local_host=None,
                                        actor="runner-test")
-        self.assertEqual(result["hosts"], [HOST])
+        self.assertEqual(result["hosts"], [self.host])
 
 
 if __name__ == "__main__":

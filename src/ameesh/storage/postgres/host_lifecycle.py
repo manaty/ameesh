@@ -43,6 +43,18 @@ _ROW = ("host, mode, generation, actor, "
         "extract(epoch from standby_exit_failed_at)::float8 AS standby_exit_failed_ts, "
         "extract(epoch from updated_at)::float8 AS updated_ts")
 
+def _claims_reopened(tx, host, generation, release_epoch, via):
+    """#11700: the exact moment a closed gate reopens its claims, in the same
+    transaction. `updated_at` moves on later lifecycle writes and cannot date
+    the reopening; the host-return wake reads this event instead."""
+    tx.execute(
+        "INSERT INTO ameesh_events(type,object,project,data) "
+        "VALUES ('host.claims_reopened',%s,NULL,%s::jsonb)",
+        ("host:" + host, json.dumps({
+            "generation": generation, "release_epoch": release_epoch,
+            "via": via}, sort_keys=True)))
+
+
 # #7913: a `busy` finishing on row `c` resyncs a `draining` acknowledged by an
 # earlier generation: the withdrawal goes on, no return was requested.
 _RESYNC = (
@@ -866,6 +878,9 @@ class HostLifecycle(interface.HostLifecycle):
                            "return_requested_host_at=greatest(clock_timestamp(),"
                            "return_requested_host_at+interval '1 microsecond'),"
                            "updated_at=clock_timestamp() WHERE singleton AND host=%s", (host,))
+                if rows[0]["claims_open"]:
+                    _claims_reopened(tx, host, rows[0]["generation"],
+                                     rows[0]["release_epoch"], "undrain")
             return rows[0] if rows else HostLifecycle(tx).get(host)
 
     def agents(self, host, generation):
@@ -942,6 +957,11 @@ class HostLifecycle(interface.HostLifecycle):
                 # too; name it like an explicit one, once per wave (the update
                 # moves the row out of `draining`).
                 for changed_row in updated:
+                    if changed_row["claims_open"]:
+                        _claims_reopened(tx, changed_row["host"],
+                                         changed_row["generation"],
+                                         changed_row["release_epoch"],
+                                         "scheduled return")
                     tx.execute(
                         "INSERT INTO ameesh_events(type,object,project,data) "
                         "VALUES ('host.return_requested',%s,NULL,%s::jsonb)",
@@ -1276,9 +1296,13 @@ class HostLifecycle(interface.HostLifecycle):
                 "AND (%s::float8 IS NULL OR hook_attempt_at IS NULL "
                 "     OR hook_attempt_at <= clock_timestamp()-make_interval(secs=>%s)) "
                 "AND NOT claims_open AND ci_resume_epoch IS NULL AND NOT EXISTS (SELECT 1 FROM ci_vm_transition_lease l "
-                "WHERE l.singleton AND l.host=host_lifecycle.host) RETURNING host",
+                "WHERE l.singleton AND l.host=host_lifecycle.host) "
+                "RETURNING host, release_epoch",
                 (host, generation, bool(require_busy), release_epoch, release_epoch,
                  attempt_stale_after, attempt_stale_after))
+            if rows:
+                _claims_reopened(tx, host, generation, rows[0]["release_epoch"],
+                                 "open_claims")
             return bool(rows)
 
     def close_claims(self, host, generation, release_epoch):
@@ -1546,6 +1570,9 @@ class HostLifecycle(interface.HostLifecycle):
                 "RETURNING " + _ROW,
                 (actor, host, generation, release_epoch, attempt_stale_after,
                  attempt_stale_after))
+            if rows:
+                _claims_reopened(tx, host, rows[0]["generation"],
+                                 rows[0]["release_epoch"], "reopen_return")
             return rows[0] if rows else None
 
     def transition_journal(self, host):
@@ -1884,6 +1911,7 @@ class HostLifecycle(interface.HostLifecycle):
                 " AND h.state NOT IN ('verified','cancelled')))) RETURNING c.host", (host,))
             if not completed:
                 raise ValueError("lost host return proof changed during reconciliation")
+            _claims_reopened(tx, host, control["generation"], None, "reconcile")
             # #3035: the first reading of the stable suffix is the start of
             # the measured recovery (fresh reading -> first lease taken).
             evidence = {

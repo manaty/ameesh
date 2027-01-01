@@ -4,14 +4,22 @@
 #11699 range en fenêtre datée (`hold_host_drained`) un hold qui nomme
 exactement un hôte du registre aux prises fermées ; l'échéance est le réveil
 armé du lot, sinon « le retour de l'hôte ». Ce module tient cette échéance :
-quand l'hôte rouvre ses prises, le lot reçoit un réveil programmé échu
-(`work.schedule_wake`), que l'exécuteur de l'assigné délivre comme tout
-rendez-vous (#2466 : bail, report sur geste humain #8285).
+quand l'hôte rouvre ses prises, l'assigné du lot reçoit un courrier `event`
+lié au lot, qui ouvre un tour selon sa politique de réveil (#7632).
+
+Le réveil programmé du lot (`wake_at`, #2466) n'est jamais touché : un
+rendez-vous futur armé par le pilote ou l'assigné reste dû à son échéance, le
+retour de l'hôte ajoute son propre réveil (revue B de #11700). Le courrier
+porte une clé d'idempotence par (hôte, génération, lot) : deux passes
+concurrentes ne déposent qu'un message.
 
 Un lot est réveillé pour un retour seulement si :
 
 * l'hôte a rouvert ses prises (`returning` prises ouvertes, ou `available`)
-  depuis moins de `RETURN_WAKE_WINDOW_S` (`updated_ts` de la ligne) ;
+  et l'événement `host.claims_reopened` de sa génération, écrit dans la
+  transaction même de la réouverture, date de moins de
+  `RETURN_WAKE_WINDOW_S`. `updated_ts` n'en est pas une preuve : d'autres
+  écritures du cycle de vie le déplacent après la réouverture ;
 * l'un de ses holds actifs (#3219) nomme l'hôte par son nom exact du registre
   (pas d'alias : `AG1` ne vaut pas `ameesh-agents-1`, même lecture que
   #11699) ;
@@ -19,8 +27,8 @@ Un lot est réveillé pour un retour seulement si :
   vague (`requested_ts`) et avant la réouverture. Un hold posé hôte ouvert,
   ou après le retour, ne concerne pas ce retour ;
 * le lot a un assigné et n'est pas livré (#10410) ;
-* aucun réveil n'a déjà été posé pour ce retour : la ligne `wake:` porte
-  `host <hôte> returned (generation <g>)`, marqueur relu à chaque passe.
+* la note `host return: host <hôte> returned (generation <g>)` n'est pas
+  déjà au journal du lot (marqueur relu à chaque passe).
 
 La passe s'exécute dans `host_release.once`, sous le verrou par hôte du
 balayage : un hôte `returning` est balayé par tous les exécuteurs, un hôte
@@ -38,7 +46,9 @@ from . import work_lifecycle as lifecycle
 
 #: au-delà, un retour n'est plus relu (le marqueur garde l'idempotence dedans)
 RETURN_WAKE_WINDOW_S = 3600.0
-#: texte du réveil, aussi marqueur d'idempotence (une fois par vague)
+#: événement écrit par le stockage à chaque réouverture des prises
+REOPENED_EVENT = "host.claims_reopened"
+#: marqueur d'idempotence au journal du lot (une fois par vague)
 MARK = "host %s returned (generation %s)"
 
 
@@ -52,26 +62,34 @@ def names_host(text: Any, host: str) -> bool:
                      str(text or "")) is not None
 
 
-def returned(control: Mapping[str, Any] | None, *, now: float) -> dict | None:
+def returned(control: Mapping[str, Any] | None,
+             reopened: Iterable[Mapping[str, Any]], *, now: float) -> dict | None:
     """La vague close d'un hôte revenu récemment, ou None.
 
-    Rend `{host, generation, closed_ts, reopened_ts}` : la fermeture court de
-    `requested_ts` (posé à chaque drain) à la réouverture (`updated_ts`, la
-    dernière écriture du cycle de vie, qui suit l'ouverture des prises)."""
+    `reopened` : les événements `host.claims_reopened` de l'hôte. Rend
+    `{host, generation, closed_ts, reopened_ts}` : la fermeture court de
+    `requested_ts` (posé à chaque drain) à la première réouverture de la
+    génération courante."""
     if not control:
         return None
     mode = str(control.get("mode") or "")
     if not (mode == "available"
             or (mode == "returning" and control.get("claims_open"))):
         return None
-    closed_ts, reopened_ts = control.get("requested_ts"), control.get("updated_ts")
-    if closed_ts is None or reopened_ts is None:
+    closed_ts, generation = control.get("requested_ts"), control.get("generation")
+    if closed_ts is None or generation is None:
         return None
-    if now - float(reopened_ts) > RETURN_WAKE_WINDOW_S:
+    stamps = [float(event["ts"]) for event in reopened or ()
+              if event.get("ts") is not None
+              and (event.get("data") or {}).get("generation") == generation
+              and float(event["ts"]) >= float(closed_ts)]
+    if not stamps:
         return None
-    return {"host": str(control.get("host") or ""),
-            "generation": control.get("generation"),
-            "closed_ts": float(closed_ts), "reopened_ts": float(reopened_ts)}
+    reopened_ts = min(stamps)
+    if now - reopened_ts > RETURN_WAKE_WINDOW_S:
+        return None
+    return {"host": str(control.get("host") or ""), "generation": generation,
+            "closed_ts": float(closed_ts), "reopened_ts": reopened_ts}
 
 
 def concerned(episode: Mapping[str, Any], lots: Iterable[Mapping[str, Any]],
@@ -97,6 +115,7 @@ def concerned(episode: Mapping[str, Any], lots: Iterable[Mapping[str, Any]],
         if matching:
             first = min(matching, key=lambda hold: float(hold["since"]))
             out.append({"lot": ident, "assignee": lot["assignee"],
+                        "title": lot.get("title") or "",
                         "hold_by": first.get("by"), "note": first.get("note")})
     return out
 
@@ -108,16 +127,21 @@ def _already_woken(db, lot: int, marker: str) -> bool:
 
 def wake_for_host(db, host: str, *, now: float | None = None,
                   actor: str = "ameesh", cfg=None) -> list[dict]:
-    """Arme le réveil échu des lots qui attendaient le retour de `host`.
+    """Réveille les assignés des lots qui attendaient le retour de `host`.
 
-    Rend les réveils posés (`{lot, assignee, hold_by, note}`). L'appelant
-    tient le verrou de balayage de l'hôte ; le marqueur couvre une passe
-    concurrente hors verrou (au pire une ligne en double, jamais un réveil
-    perdu)."""
-    from . import planned_waits, work as work_mod
+    Rend les réveils envoyés (`{lot, assignee, hold_by, note, message_id}`).
+    L'appelant tient le verrou de balayage de l'hôte ; hors verrou, la clé
+    d'idempotence du courrier garde un seul message par lot et par vague."""
+    from . import mail, planned_waits, work as work_mod
     now = time.time() if now is None else float(now)
     store = storage.of(db)
-    episode = returned(store.host_lifecycle.get(host), now=now)
+    control = store.host_lifecycle.get(host)
+    if not control or control.get("requested_ts") is None:
+        return []
+    episode = returned(
+        control, store.events.recent_type(REOPENED_EVENT, 2, 20,
+                                          object="host:" + host),
+        now=now)
     if episode is None:
         return []
     lots = [row for row in store.operations.open_lots_activity(None) or ()
@@ -132,12 +156,26 @@ def wake_for_host(db, host: str, *, now: float | None = None,
     for row in concerned(episode, lots, holds):
         if _already_woken(db, row["lot"], marker):
             continue
+        by = row["hold_by"] or "unknown author"
+        body = ("Lot #%d \"%s\": %s has reopened its claims; the hold of %s "
+                "was waiting for it. Resume the lot or lift the hold. Any "
+                "scheduled wake of the lot is kept."
+                % (row["lot"], row["title"], episode["host"], by))
         try:
-            work_mod.schedule_wake(
-                db, row["lot"], now, actor=actor,
-                text="%s; hold of %s was waiting for it" % (
-                    marker, row["hold_by"] or "unknown author"))
-        except work_mod.WorkError:
+            row["message_id"] = mail.send(
+                db, work_mod.SYSTEM_SENDER, row["assignee"], body, kind="event",
+                work_item_id=str(row["lot"]),
+                idempotency_key="host-return-wake:%s:%s:%d" % (
+                    episode["host"], episode["generation"], row["lot"]),
+                payload={"host_return_wake": {
+                    "lot": row["lot"], "host": episode["host"],
+                    "generation": episode["generation"], "hold_by": by,
+                    "reopened_ts": episode["reopened_ts"]}})
+            work_mod.note(db, row["lot"],
+                          "host return: %s; hold of %s was waiting for it, "
+                          "%s woken" % (marker, by, row["assignee"]),
+                          actor=actor)
+        except (work_mod.WorkError, ValueError):
             continue  # lot fermé ou changé entre-temps : rien à réveiller
         woken.append(row)
     return woken
