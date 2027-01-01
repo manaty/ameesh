@@ -67,6 +67,11 @@ migration 0515; ``decide validation-history`` requires the owner's key.
         enrollment code the Nexlink app reads; answers signed on the phone are
         sealed to it, fetched by the nexlink channel (`answers: true`), verified
         and applied (`signed_by: device`, key fingerprint in `decide show`);
+  ameesh decide delegations [--human human:NAME] [--since 7d] [--json]
+        #11711: the signed mandate of the delegated avatar (state, families,
+        end, seq; none = the canon alone) and the delegated signatures of the
+        period (decision, option, date, motif, signer), the list also
+        published sealed to the owner on the nexlink channel (`mandates: true`);
   ameesh decide withdraw <id> [--why "…"] [--json]     the requester withdraws their request;
   ameesh decide mark-delegable <id> [--note "…"] [--json]
         #11513: the project's pilot, under its live lease, marks a free decision
@@ -4090,6 +4095,7 @@ USAGE = ("usage: ameesh decide ask (--lot <id|ref> | --new-lot \"title\") --ques
          "        ameesh decide device revoke <sha256 fingerprint>\n"
          "        ameesh decide device answer-key (init|show) --key-file PATH "
          "--human human:NAME\n"
+         "        ameesh decide delegations [--human human:NAME] [--since 7d] [--json]\n"
          "        ameesh decide withdraw <id> [--why \"…\"] [--json]\n"
          "        ameesh decide mark-delegable <id> [--note \"…\"] [--json]\n"
          "        ameesh decide repair-forward <id> [--json]\n"
@@ -4527,6 +4533,58 @@ def cmd_export(cfg: Config, argv: list[str]) -> int:
     return 0
 
 
+def cmd_delegations(cfg: Config, argv: list[str]) -> int:
+    """#11711 : le mandat de l'avatar délégué et les signatures déléguées."""
+    from . import mandates, stagnation
+    parser = _parser("ameesh decide delegations")
+    parser.add_argument("--human", default=None,
+                        help="the approver (default: the delegated signer's human)")
+    parser.add_argument("--since", default="7d")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        since = time.time() - stagnation.parse_duration(args.since)
+    except stagnation.StaleError as exc:
+        raise DecisionError("--since: %s" % exc) from exc
+    human = args.human
+    if human is None:
+        role, _decision = delegated_signer_policy(cfg)
+        human = avatar_human(cfg, role)
+    elif not human.startswith("human:"):
+        human = "human:" + human
+    db = _open(cfg)
+    try:
+        try:
+            state = mandates.effective(cfg, db, human) if human else None
+            unreadable = None
+        except mandates.MandateError as exc:
+            state, unreadable = None, str(exc)
+        listed = mandates.delegated_signatures(db, since_ts=since)
+    finally:
+        db.close()
+    if args.json:
+        _dump({"approver": human, "mandate": state, "mandate_error": unreadable,
+               "delegations": listed})
+        return 0
+    if state is None:
+        print("mandate of %s: %s (delegation refused)" % (human or "?", unreadable
+                                                          or "no approver"))
+    else:
+        end = ("until %s" % time.strftime("%Y-%m-%d %H:%M", time.localtime(
+            float(state["not_after"]))) if state["not_after"] is not None else "no end")
+        print("mandate of %s: %s, families %s, %s, seq %d%s" % (
+            human, state["state"], ", ".join(state["families"]) or "none", end,
+            state["seq"], " (canon alone)" if state["seq"] == 0 else ""))
+    if not listed:
+        print("no delegated signature since %s" % args.since)
+    for entry in listed:
+        print("  #%s %s  option %s  %s  by %s — %s" % (
+            entry["decision"], time.strftime("%Y-%m-%d %H:%M", time.localtime(
+                float(entry["date"] or 0))), entry["option"] or "-", entry["family"],
+            entry["signer"] or "?", entry["motif"]))
+    return 0
+
+
 def cmd_show(cfg: Config, argv: list[str]) -> int:
     parser = _parser("ameesh decide show")
     parser.add_argument("id")
@@ -4609,6 +4667,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_export(cfg, rest)
         if command == "show":
             return cmd_show(cfg, rest)
+        if command == "delegations":
+            return cmd_delegations(cfg, rest)
         if command == "batch":
             return cmd_batch(cfg, rest)
         if command == "reclassify":

@@ -177,3 +177,180 @@ class DelegatedAnswerMandateTest(_Mandate):
                                  channel="cli", signer=signer, key_path="k")
         self.assertIn("suspended", str(ctx.exception))
         self.assertEqual(decisions.get(self.db, view["id"])["state"], "pending")
+
+
+class RelayTest(_Mandate):
+    def setUp(self):
+        super().setUp()
+        import tempfile
+        from ameesh.modules.nexlink import decision_answers as da
+        tmp = tempfile.mkdtemp(dir=os.environ.get("TMPDIR"))
+        self.key_path = os.path.join(tmp, "answer.key")
+        self.public = da.init_key(self.key_path)
+        self.private = da.load_key(self.key_path)
+
+    def sealed(self, request, mandate_id=None):
+        from ameesh.modules.nexlink import mandate_relay as relay
+        return relay.seal(self.public, mandate_id=mandate_id or str(uuid.uuid4()),
+                          receipt=self.device.receipt(request))
+
+    def test_fetch_apply_and_ack(self):
+        import json
+        from types import SimpleNamespace
+        from ameesh.modules.nexlink import notify as channel_mod
+        suspend = self.sealed(mandate_request(2, "suspendu"))
+        late = self.sealed(mandate_request(1, "actif"))
+        calls = []
+
+        def call(_sender, _channel, method, path, payload, _timeout):
+            calls.append((method, path, payload))
+            body = ({"mandates": [suspend, late, {"v": 1}]} if method == "GET"
+                    else {"ok": True})
+            return json.dumps(body).encode("utf-8")
+
+        channel = SimpleNamespace(name="nexlink", options={
+            "mandates": True, "answer_key_file": self.key_path, "timeout": 5})
+        self.assertTrue(channel_mod.mandates_enabled(channel))
+        self.assertFalse(channel_mod.mandates_enabled(
+            SimpleNamespace(options={"mandates": True})))
+        with mock.patch.object(channel_mod, "signed_call", side_effect=call):
+            outcomes = channel_mod.fetch_mandates(SimpleNamespace(timeout=5), channel,
+                                                  self.cfg, self.db, time.time())
+        self.assertEqual([(o["result"], o["code"]) for o in outcomes],
+                         [("applied", "applied"), ("refused", "stale_seq"),
+                          ("refused", "format")])
+        self.assertEqual(calls, [
+            ("GET", "/mesh/alerts/mandates", None),
+            ("POST", "/mesh/alerts/mandates/%s/result" % suspend["mandate_id"],
+             {"result": "applied", "code": "applied", "seq": 2}),
+            ("POST", "/mesh/alerts/mandates/%s/result" % late["mandate_id"],
+             {"result": "refused", "code": "stale_seq", "seq": None})])
+        self.assertIn("suspended", self.refusal())
+
+    def test_same_mandate_id_idempotent_and_tamper_refused(self):
+        from ameesh.modules.nexlink import mandate_relay as relay
+        envelope = self.sealed(mandate_request(1))
+        first = relay.apply(self.cfg, self.db, self.private, envelope)
+        again = relay.apply(self.cfg, self.db, self.private, envelope)
+        self.assertEqual((first["code"], again["code"]), ("applied", "applied"))
+        self.assertEqual(again["reason"], "already applied")
+        forged = dict(self.sealed(mandate_request(2)), approver="human:mallory")
+        self.assertEqual(relay.apply(self.cfg, self.db, self.private, forged)["code"],
+                         "format")
+        outside = self.sealed(mandate_request(3, families=["prod"]))
+        self.assertEqual(relay.apply(self.cfg, self.db, self.private, outside)["code"],
+                         "family")
+
+
+class DelegationsListTest(_Mandate):
+    def delegated_answer(self):
+        from ameesh import authority, signing
+        private, public, _ = signing.write_keypair(os.path.join(self.tmp, "keys"), "alice")
+        authority.register_human_key(self.db, ALICE, signing.read_public(public), role="owner")
+        view = self.ask(category="courante", needs_signature=True)
+        signer = {"by": "delegated", "agent": "bureau", "delegation": "§10",
+                  "decision": 272525}
+        who = decisions.Answerer(ALICE, "cli")
+        with mock.patch.object(decisions, "delegated_answerer", return_value=(who, signer)), \
+                mock.patch.object(decisions, "check_delegation", return_value=None):
+            decisions.answer(self.cfg, self.db, view["id"],
+                             "a — saisi par le bureau, délégation §10, #272525",
+                             human=ALICE, channel="cli", signer=signer, key_path=private)
+        return view
+
+    def test_list_and_sealed_envelope(self):
+        import json
+        from ameesh.modules.nexlink import alerts, mandate_relay as relay
+        from ameesh import notify as core
+        view = self.delegated_answer()
+        listed = mandates.delegated_signatures(self.db, since_ts=0)
+        self.assertEqual(len(listed), 1)
+        entry = listed[0]
+        self.assertEqual((entry["decision"], entry["signer"], entry["approver"],
+                          entry["family"]), (view["id"], "bureau", ALICE,
+                                             mandates.FAMILY_STAGING))
+        self.assertTrue(entry["motif"])
+        owner_private = os.urandom(32)
+        from ameesh.modules.nexlink import decision_answers as da
+        account = str(uuid.uuid4())
+        keys = {"account_id": account, "keys": [
+            {"key_id": "k1", "gen": 1, "public_key": da.public_of(owner_private)}]}
+        envelope = relay.delegation_envelope(entry, keys, iso_utc=core.iso_utc)
+        self.assertEqual((envelope["kind"], envelope["state"]), ("delegation", "signed"))
+        self.assertIsNone(relay.delegation_envelope(entry, {"keys": []},
+                                                    iso_utc=core.iso_utc))
+        cek = alerts.unwrap_from_x25519(owner_private, alerts.WrapContext(account, 1),
+                                        alerts.b64d(envelope["wraps"][0]["wrap"]))
+        plain = json.loads(alerts.open_content(
+            cek, alerts.b64d(envelope["nonce"]), alerts.b64d(envelope["ciphertext"]),
+            relay.delegation_aad(envelope["alert_id"], envelope["occurred_at"],
+                                 envelope["subject_id"])))
+        self.assertEqual((plain["decision"], plain["signer"], plain["option"]),
+                         (view["id"], "bureau", entry["option"]))
+
+    def test_decide_delegations_command(self):
+        import contextlib
+        import io
+        import json
+        self.delegated_answer()
+        self.apply(mandate_request(1, families=[mandates.FAMILY_COURANTE]))
+        out = io.StringIO()
+        with mock.patch.object(decisions.config_mod, "load", return_value=self.cfg), \
+                mock.patch.object(decisions, "_open", return_value=self.db), \
+                mock.patch.object(self.db, "close"), contextlib.redirect_stdout(out):
+            code = decisions.main(["delegations", "--human", "alice", "--json"])
+        self.assertEqual(code, 0)
+        shown = json.loads(out.getvalue())
+        self.assertEqual(shown["mandate"]["families"], [mandates.FAMILY_COURANTE])
+        self.assertEqual(len(shown["delegations"]), 1)
+
+
+class NotifierHookTest(__import__("unittest").TestCase):
+    """La passe du notificateur relève les mandats puis publie les signatures
+    déléguées de chaque approbateur, une fois."""
+
+    def test_fetch_then_publish_per_approver(self):
+        import types
+        from ameesh import notify
+        calls = []
+        fake = types.SimpleNamespace(
+            mandates_enabled=lambda channel: True,
+            fetch_mandates=lambda sender, channel, cfg, db, now:
+            calls.append(("fetch", channel.name)) or [],
+            publish_delegations=lambda sender, channel, entries, ledger, now:
+            calls.append(("publish", channel.name, [e["decision"] for e in entries]))
+            or len(entries))
+        ncfg = notify.parse_config({
+            "routes": {"human:owner": ["d"], "human:autre": ["d2"]},
+            "channels": {"d": {"type": "desktop"}, "d2": {"type": "desktop"}}})
+        notifier = types.SimpleNamespace(
+            ncfg=ncfg, cfg=None, dry_run=False, state={}, sender=notify.Sender(env={}),
+            delivery_dirty=False, log=lambda text: None,
+            _hold_tripped=lambda: False, _effects_open=lambda: True)
+        listed = [{"decision": 1, "approver": "human:owner"},
+                  {"decision": 2, "approver": "human:autre"}]
+        with mock.patch.object(notify, "channel_provider", return_value=fake), \
+                mock.patch.object(mandates, "delegated_signatures", return_value=listed):
+            notify.Notifier._avatar_mandates(notifier, object(), 1_800_000_000.0)
+        self.assertEqual(sorted(calls), [("fetch", "d"), ("fetch", "d2"),
+                                         ("publish", "d", [1]), ("publish", "d2", [2])])
+        self.assertTrue(notifier.delivery_dirty)
+        self.assertIn("delegation_feed", notifier.state)
+
+    def test_no_channel_enabled_reads_nothing(self):
+        import types
+        from ameesh import notify
+        fake = types.SimpleNamespace(mandates_enabled=lambda channel: False,
+                                     fetch_mandates=lambda *a: self.fail("fetched"),
+                                     publish_delegations=lambda *a: self.fail("published"))
+        ncfg = notify.parse_config({"routes": {"human:owner": ["d"]},
+                                    "channels": {"d": {"type": "desktop"}}})
+        notifier = types.SimpleNamespace(
+            ncfg=ncfg, cfg=None, dry_run=False, state={}, sender=notify.Sender(env={}),
+            delivery_dirty=False, log=lambda text: None,
+            _hold_tripped=lambda: False, _effects_open=lambda: True)
+        with mock.patch.object(notify, "channel_provider", return_value=fake), \
+                mock.patch.object(mandates, "delegated_signatures",
+                                  side_effect=AssertionError("read")):
+            notify.Notifier._avatar_mandates(notifier, object(), 1_800_000_000.0)
+        self.assertEqual(notifier.state, {})

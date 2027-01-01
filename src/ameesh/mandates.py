@@ -170,3 +170,44 @@ def delegation_refusal(cfg, db, approver: str | None, family: str,
         return "delegation refused: family %s not delegated by %s (seq %d)" % (
             family, approver, state["seq"])
     return None
+
+
+def _human(name) -> str | None:
+    name = str(name or "").strip()
+    return None if not name else name if name.startswith("human:") else "human:" + name
+
+
+#: longueur du motif publié (première ligne de la question)
+MOTIF_MAX = 200
+
+
+def delegated_signatures(db, *, since_ts: float, until_ts: float | None = None) -> list[dict]:
+    """#11711 (point 5) : les signatures déléguées (§10) de [since, until[,
+    de la plus ancienne à la plus récente : ``{decision, option, date, motif,
+    signer, approver, family, lot}``. Lues au journal des gestes réservés
+    (approbation consommée signée `delegated`) et à la décision répondue."""
+    from . import decisions, reserved_gestures
+    until = time.time() + 1 if until_ts is None else float(until_ts)
+    journal = reserved_gestures.journal(db, since_ts=float(since_ts), until_ts=until)
+    out = []
+    for gesture in journal["gestures"]:
+        if (gesture.get("kind") != "decision"
+                or gesture.get("signed_by") != decisions.SIGNED_BY_DELEGATED
+                or not gesture.get("decision")):
+            continue
+        view = decisions.get(db, int(gesture["decision"])) or {}
+        answer = view.get("answer") or {}
+        question = str(view.get("question") or "").strip().splitlines()
+        mark = decisions.delegable_mark(db, view) if view.get("id") else None
+        out.append({
+            "decision": int(gesture["decision"]),
+            "option": answer.get("option"),
+            "date": gesture.get("ts"),
+            "motif": (question[0] if question else "")[:MOTIF_MAX],
+            "signer": gesture.get("agent"),
+            "approver": _human(gesture.get("approver")),
+            "family": FAMILY_COURANTE if mark is not None else FAMILY_STAGING,
+            "lot": view.get("lot"),
+        })
+    out.sort(key=lambda e: (float(e["date"] or 0), e["decision"]))
+    return out

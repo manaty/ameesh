@@ -2414,7 +2414,10 @@ def empty_state() -> dict:
             "stale_note_alerts": {},
             #: #11665 : enveloppes `decision` déjà acceptées par un canal
             #: (`<canal>|<envelope_id>` → instant), une par état de décision
-            "decision_feed": {}}
+            "decision_feed": {},
+            #: #11711 : enveloppes `delegation` déjà acceptées par un canal
+            #: (`<canal>|<alert_id>` → instant), une par signature déléguée
+            "delegation_feed": {}}
 
 
 #: #3576 : le document d'envoi et son bail d'exécution sont partagés en base
@@ -2432,6 +2435,8 @@ STATE_SCOPE = "alerts"
 #: #11665 : durée de vie d'une marque du registre `decision_feed` (le hub
 #: déduplique par identifiant d'enveloppe au-delà)
 DECISION_FEED_LEDGER_S = 30 * 86400.0
+#: #11711 : fenêtre des signatures déléguées publiées à l'owner
+DELEGATION_FEED_WINDOW_S = 7 * 86400.0
 STATE_LEASE_S = 90.0
 
 #: #7634 : délai laissé à l'avatar d'un humain pour lire son courrier avant
@@ -3967,6 +3972,7 @@ class Notifier:
         # savent les porter (Nexlink) ; jamais leur texte en clair. #11667 :
         # d'abord les réponses signées sur le téléphone, relevées chez eux.
         self._decision_answers(db, now)
+        self._avatar_mandates(db, now)
         self._decision_feed(db, now)
         self._avatar_signals(db, now)
         self._journal_capacity(db, current, now)
@@ -5860,6 +5866,78 @@ class Notifier:
                 if sent:
                     self.delivery_dirty = True
                     self.log("decision feed: %d envelope(s) on %s" % (sent, channel.name))
+
+    def _avatar_mandates(self, db, now: float) -> None:
+        """#11711: fetch the signed avatar mandate settings (a channel kind
+        opts in with ``fetch_mandates``), then publish each delegated
+        signature once to its approver's capable channels
+        (``publish_delegations``). A failure is logged and retried."""
+        if self._hold_tripped():
+            return
+        if db is None or self.dry_run or not self._effects_open():
+            return
+        if not hasattr(self.sender, "channel_state"):
+            return
+        capable = {}
+        for channel in (getattr(self.ncfg, "channels", None) or {}).values():
+            provider = channel_provider(channel.kind)
+            enabled = getattr(provider, "mandates_enabled", None)
+            if callable(enabled) and not enabled(channel):
+                continue
+            fetch = getattr(provider, "fetch_mandates", None)
+            publish = getattr(provider, "publish_delegations", None)
+            if callable(publish):
+                capable[channel.name] = publish
+            if not callable(fetch) or not self._effects_open():
+                continue
+            try:
+                outcomes = fetch(self.sender, channel, self.cfg, db, now)
+            except ChannelError as exc:
+                self.log("avatar mandates on %s not fetched (%s)"
+                         % (channel.name, _clean(exc, 160)))
+                continue
+            for outcome in outcomes:
+                self.log("avatar mandate %s on %s: %s (%s, seq %s)" % (
+                    outcome.get("mandate_id") or "?", channel.name, outcome.get("result"),
+                    outcome.get("code"), outcome.get("seq")))
+        if not capable:
+            return
+        from . import mandates
+        try:
+            listed = mandates.delegated_signatures(
+                db, since_ts=now - DELEGATION_FEED_WINDOW_S, until_ts=now + 1)
+        except Exception as exc:  # noqa: BLE001 — une table illisible ne bloque pas
+            self.log("delegation feed unreadable (%s)" % type(exc).__name__)
+            return
+        by_human: dict = {}
+        for entry in listed:
+            human = normalize_human(entry.get("approver"))
+            if human:
+                by_human.setdefault(human, []).append(entry)
+        ledger = self.state.get("delegation_feed")
+        if not isinstance(ledger, dict):
+            ledger = self.state["delegation_feed"] = {}
+        for mark, ts in list(ledger.items()):
+            try:
+                stale = now - float(ts) > DECISION_FEED_LEDGER_S
+            except (TypeError, ValueError):
+                stale = True
+            if stale:
+                del ledger[mark]
+        for human, entries in sorted(by_human.items()):
+            for channel in self.ncfg.channels_for(human):
+                publish = capable.get(channel.name)
+                if publish is None or not self._effects_open():
+                    continue
+                try:
+                    sent = publish(self.sender, channel, entries, ledger, now)
+                except ChannelError as exc:
+                    self.log("delegation feed on %s not delivered (%s)"
+                             % (channel.name, _clean(exc, 160)))
+                    continue
+                if sent:
+                    self.delivery_dirty = True
+                    self.log("delegation feed: %d envelope(s) on %s" % (sent, channel.name))
 
     def _notices(self, db, router: Router, now: float) -> None:
         """Collect the pending one-shot notices and hand them to the deliverer.
