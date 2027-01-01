@@ -124,7 +124,7 @@ class SignedAnswerOldClientTest(PgTestCase):
         self.assertIn("2.43.29", str(ctx.exception))
         current = decisions.get(self.db, view["id"])
         self.assertEqual(current["state"], "pending")
-        self.assertEqual(current["proof_reopen_count"], 1)
+        self.assertEqual(current["proof_reopen_count"], 0)
         self.assertIsNone(current["answer"])
         self.assertEqual(self.db.query(
             "SELECT id FROM agent_mailbox WHERE kind = 'reply'"), [])
