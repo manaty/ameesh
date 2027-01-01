@@ -7039,6 +7039,12 @@ class HostResources(Domain):
     def latest(self, host: str) -> dict | None:
         """Le dernier relevé de l'hôte, ou None s'il n'y en a jamais eu."""
 
+    def key_consumers(self, since_s: float) -> list[dict]:
+        """#11660 : la dernière lecture des porteurs de clé de chaque hôte
+        (`resources.key_consumers`) des `since_s` dernières secondes : host,
+        sampled_ts, scanned_ts, providers, unreadable. Jamais de valeur."""
+        raise NotImplementedError("key holders per host are unavailable")
+
     @abc.abstractmethod
     def history(self, host: str, limit: int) -> list[dict]:
         """Les `limit` derniers relevés de l'hôte, du plus ancien au plus récent."""

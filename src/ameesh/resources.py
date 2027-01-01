@@ -26,6 +26,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -1390,6 +1391,305 @@ def processes(root: int | None = None, table: list[dict] | None = None) -> dict:
             "runner_zombies": sum(1 for p in own if p.get("zombie"))}
 
 
+# --------------------------------------------------------------------------
+# #11660 (#11530) : les porteurs d'une clé de fournisseur hors grand livre
+# --------------------------------------------------------------------------
+
+#: #11660 : les variables dont la présence désigne un consommateur possible
+#: de la clé d'un fournisseur payé au token ; `DEEPSEEK_API_KEY_A`… (comptes
+#: nommés, accounts.py) compris. Seul le NOM est relevé, jamais la valeur.
+KEY_ENVS = {"deepseek": "DEEPSEEK_API_KEY"}
+
+#: #11660 : une lecture de /proc et des unités toutes les 10 min suffit à
+#: l'alerte quotidienne ; les relevés entre deux lectures n'en portent pas.
+KEY_SCAN_INTERVAL_S = 600.0
+
+#: #11660 : au plus tant de porteurs par relevé (le reste est compté)
+KEY_CONSUMERS_MAX = 40
+
+_SECRET_WORD = re.compile(r"(?i)(key|token|secret|passw|pwd|auth|bearer|credential)")
+#: un jeton nu : préfixe connu, ou 20 caractères d'alphabet de jeton mêlant
+#: lettres et chiffres (un chemin, une option longue restent lisibles)
+_SECRET_LIKE = re.compile(
+    r"^(sk-|ghp_|gho_|github_pat_|xox)|^(?=[^/.]*\d)(?=[^/.]*[A-Za-z])[A-Za-z0-9_+=-]{20,}$")
+_URL_CREDENTIALS = re.compile(r"(?i)(//)[^/@\s]+@")
+
+
+def _key_var(name: str, prefix: str) -> bool:
+    return name == prefix or name.startswith(prefix + "_")
+
+
+def _env_vars(data: bytes, prefix: str) -> tuple[list[str], list[bytes]]:
+    """Les noms des variables `prefix[_*]` non vides de `data` (environ), et
+    leurs valeurs — rendues pour les masquer de l'argv, jamais publiées."""
+    names, values = [], []
+    for item in data.split(b"\0"):
+        name, sep, value = item.partition(b"=")
+        if sep and value and _key_var(name.decode("ascii", "replace"), prefix):
+            names.append(name.decode("ascii", "replace"))
+            values.append(value)
+    return sorted(set(names)), values
+
+
+def mask_command(argv: list[str], secrets=(), *, limit: int = 160) -> str:
+    """#11660 : une ligne de commande publiable. L'argv peut porter un secret
+    (`--api-key sk-…`, `TOKEN=…`, une URL `user:pass@`) : la valeur connue de
+    la clé, tout argument qui ressemble à un jeton, la valeur d'une option ou
+    d'une affectation au nom de secret et les identifiants d'URL deviennent
+    `***`. Tronquée à `limit` caractères."""
+    out, hide_next = [], False
+    for arg in argv:
+        for secret in secrets:
+            if secret:
+                arg = arg.replace(secret, "***")
+        if hide_next:
+            out.append("***")
+            hide_next = False
+            continue
+        name, sep, _value = arg.partition("=")
+        if sep and _SECRET_WORD.search(name):
+            arg = name + "=***"
+        elif arg.startswith("-") and _SECRET_WORD.search(arg):
+            hide_next = True
+        elif _SECRET_LIKE.search(arg):
+            arg = "***"
+        out.append(_URL_CREDENTIALS.sub(r"\1***@", arg))
+    line = " ".join(out)
+    return line if len(line) <= limit else line[:limit - 1] + "…"
+
+
+def _proc_unit(proc_root: str, pid: str) -> str | None:
+    """La dernière composante du cgroup v2 du processus (son unité, `….scope`
+    ou `….service`), None illisible."""
+    try:
+        with open(os.path.join(proc_root, pid, "cgroup"), encoding="utf-8",
+                  errors="replace") as fh:
+            for line in fh:
+                if line.startswith("0::"):
+                    return line.strip()[3:].rstrip("/").rsplit("/", 1)[-1] or None
+    except OSError:
+        return None
+    return None
+
+
+def _proc_start(proc_root: str, pid: str, boot: float | None) -> tuple[int | None, float | None]:
+    """(ppid, instant de démarrage epoch) de `/proc/<pid>/stat`."""
+    try:
+        with open(os.path.join(proc_root, pid, "stat"), encoding="utf-8",
+                  errors="replace") as fh:
+            fields = fh.read().rsplit(")", 1)[1].split()
+        ppid, ticks = int(fields[1]), int(fields[19])
+    except (OSError, IndexError, ValueError):
+        return None, None
+    if boot is None:
+        return ppid, None
+    try:
+        hz = os.sysconf("SC_CLK_TCK")
+    except (AttributeError, ValueError, OSError):
+        hz = 100
+    return ppid, round(boot + ticks / float(hz or 100), 3)
+
+
+def _runner_unit(unit: str | None) -> bool:
+    return bool(unit) and unit.endswith(RUNNER_UNIT_SUFFIX) and any(
+        unit.startswith(prefix) for prefix in RUNNER_UNIT_PREFIXES)
+
+
+def key_processes(prefix: str, *, proc_root: str = "/proc",
+                  boot: float | None = None) -> tuple[list[dict], int]:
+    """#11660 : les processus lisibles dont l'environnement porte `prefix`
+    (non vide) : pid, ppid, comm, commande masquée, unité, démarrage,
+    `runner` (dans l'unité d'un exécuteur : ses tours entrent au grand livre,
+    pas forcément leurs outils) et les noms des variables. Rend aussi le
+    nombre de processus dont l'environnement est illisible (un autre
+    utilisateur) : ils ne sont pas inventoriés, pas ignorés en silence."""
+    if boot is None:
+        boot = boot_time(os.path.join(proc_root, "stat"))
+    try:
+        pids = [name for name in os.listdir(proc_root) if name.isdigit()]
+    except OSError:
+        return [], 0
+    out, unreadable = [], 0
+    for pid in sorted(pids, key=int):
+        try:
+            with open(os.path.join(proc_root, pid, "environ"), "rb") as fh:
+                names, values = _env_vars(fh.read(), prefix)
+        except FileNotFoundError:
+            continue  # sorti entre la liste et la lecture
+        except OSError:
+            unreadable += 1
+            continue
+        if not names:
+            continue
+        try:
+            with open(os.path.join(proc_root, pid, "cmdline"), "rb") as fh:
+                argv = [a.decode("utf-8", "replace")
+                        for a in fh.read().split(b"\0") if a]
+        except OSError:
+            argv = []
+        try:
+            with open(os.path.join(proc_root, pid, "comm"), encoding="utf-8",
+                      errors="replace") as fh:
+                comm = fh.read().strip()
+        except OSError:
+            comm = None
+        ppid, started = _proc_start(proc_root, pid, boot)
+        unit = _proc_unit(proc_root, pid)
+        secrets = [v.decode("utf-8", "replace") for v in values]
+        out.append({"pid": int(pid), "ppid": ppid, "comm": comm,
+                    "command": mask_command(argv, secrets), "unit": unit,
+                    "started_ts": started, "runner": _runner_unit(unit),
+                    "vars": names})
+    return out, unreadable
+
+
+def user_unit_dirs() -> list[str]:
+    """Les dossiers d'unités du gestionnaire systemd de l'utilisateur."""
+    home = os.path.expanduser("~")
+    config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    data = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+    return [os.path.join(config, "systemd", "user"), os.path.join(data, "systemd", "user")]
+
+
+def _unit_lines(path: str) -> list[tuple[str, str]]:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return []
+    out = []
+    for line in text.replace("\\\n", " ").splitlines():
+        key, sep, value = line.strip().partition("=")
+        if sep and not key.startswith(("#", ";")):
+            out.append((key.strip(), value.strip()))
+    return out
+
+
+def _file_carries(path: str, prefix: str) -> bool | None:
+    """Le fichier d'environnement affecte-t-il `prefix[_*]` (non vide) ?
+    None illisible ; la valeur n'est ni gardée ni rendue."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if line.startswith("export "):
+                    line = line[7:].lstrip()
+                name, sep, value = line.partition("=")
+                if sep and value.strip().strip("'\"") and _key_var(name.strip(), prefix):
+                    return True
+    except OSError:
+        return None
+    return False
+
+
+def key_units(prefix: str, dirs: list[str] | None = None) -> list[dict]:
+    """#11660 : les unités systemd utilisateur dont la configuration porte
+    `prefix` : `Environment=` qui l'affecte, ou `EnvironmentFile=` qui le
+    contient (fragments `*.d/*.conf` compris). Chaque entrée : unit, path
+    (fichier qui le porte), via (`Environment`, `EnvironmentFile:<chemin>`),
+    timers (minuteries qui la déclenchent), runner. Jamais la valeur."""
+    dirs = user_unit_dirs() if dirs is None else dirs
+    files: dict[str, list[str]] = {}
+    for base in dirs:
+        try:
+            entries = sorted(os.listdir(base))
+        except OSError:
+            continue
+        for entry in entries:
+            path = os.path.join(base, entry)
+            if entry.endswith((".service", ".timer")) and os.path.isfile(path):
+                files.setdefault(entry, []).append(path)
+            elif entry.endswith((".service.d", ".timer.d")) and os.path.isdir(path):
+                try:
+                    confs = sorted(os.listdir(path))
+                except OSError:
+                    continue
+                files.setdefault(entry[:-2], []).extend(
+                    os.path.join(path, c) for c in confs if c.endswith(".conf"))
+    timers: dict[str, list[str]] = {}
+    for unit, paths in files.items():
+        if unit.endswith(".timer"):
+            target = unit[:-len(".timer")] + ".service"
+            for path in paths:
+                for key, value in _unit_lines(path):
+                    if key == "Unit" and value:
+                        target = value
+            timers.setdefault(target, []).append(unit)
+    out = []
+    for unit in sorted(files):
+        if not unit.endswith(".service"):
+            continue
+        for path in files[unit]:
+            for key, value in _unit_lines(path):
+                via = None
+                if key == "Environment":
+                    for word in _split(value):
+                        name, sep, val = word.partition("=")
+                        if sep and val and _key_var(name, prefix):
+                            via = "Environment"
+                elif key == "EnvironmentFile" and value:
+                    target = os.path.expanduser(value.lstrip("-"))
+                    if _file_carries(target, prefix):
+                        via = "EnvironmentFile:" + target
+                if via:
+                    out.append({"unit": unit, "path": path, "via": via,
+                                "timers": sorted(timers.get(unit, ())),
+                                "runner": _runner_unit(unit.replace("@.", "@x."))})
+    return out
+
+
+def _split(value: str) -> list[str]:
+    try:
+        return shlex.split(value)
+    except ValueError:
+        return value.split()
+
+
+def key_consumers(*, now: float | None = None, proc_root: str = "/proc",
+                  unit_dirs: list[str] | None = None, boot: float | None = None,
+                  envs: dict | None = None) -> dict:
+    """#11660 (#11530) : le relevé, par fournisseur, des porteurs de sa clé
+    sur cet hôte, sous l'utilisateur de l'exécuteur : processus (`key_processes`)
+    et unités systemd utilisateur (`key_units`). Ni la valeur, ni un hachage,
+    ni un argv ou une configuration bruts : des noms, des pid, des unités, une
+    commande masquée. `{"scanned_ts", "providers": {provider: {"var",
+    "processes", "units", "truncated"}}, "unreadable"}`."""
+    out: dict = {"scanned_ts": time.time() if now is None else float(now),
+                 "providers": {}, "unreadable": 0}
+    for provider, prefix in sorted((KEY_ENVS if envs is None else envs).items()):
+        procs, unreadable = key_processes(prefix, proc_root=proc_root, boot=boot)
+        units = key_units(prefix, unit_dirs)
+        out["unreadable"] = max(out["unreadable"], unreadable)
+        shown = procs[:KEY_CONSUMERS_MAX]
+        out["providers"][provider] = {
+            "var": prefix, "processes": shown, "units": units[:KEY_CONSUMERS_MAX],
+            "truncated": max(0, len(procs) - len(shown))
+                         + max(0, len(units) - KEY_CONSUMERS_MAX)}
+    return out
+
+
+class KeyScanner:
+    """#11660 : `key_consumers` au plus toutes les `KEY_SCAN_INTERVAL_S` ;
+    None entre deux lectures (le relevé n'en porte pas) et sur erreur."""
+
+    def __init__(self, interval: float = KEY_SCAN_INTERVAL_S):
+        self.interval = interval
+        self.last: float | None = None
+
+    def read(self, now: float | None = None, **kwargs) -> dict | None:
+        now = time.time() if now is None else float(now)
+        if self.last is not None and now - self.last < self.interval:
+            return None
+        self.last = now
+        try:
+            return key_consumers(now=now, **kwargs)
+        except Exception:  # noqa: BLE001 - un relevé ne tombe jamais
+            return None
+
+
+_KEY_SCANNER = KeyScanner()
+
+
 def lendable(reading: dict, basis: dict | None = None) -> dict:
     """Capacity the host could lend (study L159 §1.4), before the offer.
 
@@ -1811,6 +2111,9 @@ def collect(cfg, db: Db, *, now: float | None = None, policy=None,
     if not math.isfinite(interval):
         interval = 60.0
     reading["presence_ttl_s"] = max(180.0, 3.0 * interval)
+    if not pod:
+        # #11660 : les porteurs de la clé d'un fournisseur, pour budget_drift
+        reading["key_consumers"] = _KEY_SCANNER.read(now)
     storage.of(db).hosts.record(reading)
     return reading
 

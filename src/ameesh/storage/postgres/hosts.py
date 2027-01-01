@@ -231,10 +231,11 @@ class Hosts(interface.HostResources):
                 (host, mem_available_bytes, swap_used_bytes, load1, cpu_count,
                  disk_free_bytes, disk_path, turns_in_progress,
                  tmp_path, tmp_fstype, tmp_size_bytes, tmp_used_bytes,
-                 on_ac, battery_percent, volumes, guard_restart, cgroup, """
+                 on_ac, battery_percent, volumes, guard_restart, cgroup,
+                 key_consumers, """
             + ", ".join(MEASURE_COLUMNS) + """)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb,
-                    %s::jsonb, %s::jsonb, """
+                    %s::jsonb, %s::jsonb, %s::jsonb, """
             + ", ".join(["%s"] * len(MEASURE_COLUMNS)) + """)
             RETURNING """ + READING_COLUMNS,
             (reading.get("host") or "", reading.get("mem_available_bytes"),
@@ -248,6 +249,9 @@ class Hosts(interface.HostResources):
              None if reading.get("guard_restart") is None
              else json.dumps(reading["guard_restart"]),
              json.dumps(reading.get("cgroup") or {}, ensure_ascii=False),
+             # #11660 (0674): key holders, only on a scanning reading
+             None if reading.get("key_consumers") is None
+             else json.dumps(reading["key_consumers"], ensure_ascii=False),
              *(reading.get(column) for column in MEASURE_COLUMNS)),
         )
         # #3631 : la tranche est écrite dans la MÊME transaction que le relevé
@@ -409,6 +413,27 @@ class Hosts(interface.HostResources):
             "SELECT " + READING_COLUMNS + " FROM host_resources WHERE host = %s"
             " ORDER BY sampled_at DESC, id DESC LIMIT 1", (host,))
         return _reading(rows[0]) if rows else None
+
+    def key_consumers(self, since_s) -> list[dict]:
+        # #11660 (0674): the last scan of each host, not older than `since_s`
+        rows = self.db.query(
+            "SELECT DISTINCT ON (host) host, "
+            "extract(epoch from sampled_at)::float8 AS sampled_ts, "
+            "key_consumers::text AS key_consumers FROM host_resources"
+            " WHERE key_consumers IS NOT NULL"
+            " AND sampled_at >= now() - make_interval(secs => %s)"
+            " ORDER BY host, sampled_at DESC, id DESC", (float(since_s),))
+        out = []
+        for row in rows:
+            value = row.get("key_consumers")
+            try:
+                value = json.loads(value) if isinstance(value, str) else value
+            except ValueError:
+                value = None
+            if isinstance(value, dict):
+                out.append({"host": row["host"], "sampled_ts": row["sampled_ts"],
+                            **value})
+        return out
 
     def history(self, host, limit) -> list[dict]:
         rows = self.db.query(
