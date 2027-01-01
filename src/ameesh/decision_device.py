@@ -20,9 +20,10 @@ la clé du PC.
   dur (constat d'erreur au journal de synchronisation) : ni ajout ni
   modification, l'authentificateur reste tel qu'il était.
 * Révocation : `ameesh decide device revoke <empreinte>` révoque aussitôt au
-  registre (sans la clé d'appareil) ; une empreinte ainsi révoquée n'est
-  jamais réenrôlée par la synchronisation, même si le canon la porte encore
-  (retrait du canon à faire, rappelé par la commande). Une signature non
+  registre (sans la clé d'appareil), puis ouvre la PR du canon qui retire
+  l'entrée de la fiche Member (`device-revoke/<empreinte>`, fusion par le
+  circuit du canon). Une empreinte ainsi révoquée n'est jamais réenrôlée par
+  la synchronisation, même tant que le canon la porte encore. Une signature non
   encore consommée est refusée : la vérification relit la ligne ACTIVE.
 """
 from __future__ import annotations
@@ -30,8 +31,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 
 from . import storage
 
@@ -235,6 +240,121 @@ def revoke(db, fp: str, *, by: str) -> list[dict]:
 
 
 # --------------------------------------------------------------------------
+# retrait du canon (revue ameesh-cx2 : la révocation est durable)
+# --------------------------------------------------------------------------
+
+def card_without(text: str, credential_id: str) -> str | None:
+    """La fiche Member `text` sans l'entrée `credential_id` de sa liste
+    `authenticators` ; None si elle n'y est pas. La seule clé réécrite est
+    `authenticators` (liste JSON, valide en YAML) ; le reste du frontmatter
+    est relu et doit être identique, sinon DeviceError (rien n'est écrit)."""
+    from . import canon as canon_mod
+    try:
+        front = canon_mod.split_frontmatter(text)
+        data = canon_mod.load_yaml(front) if front is not None else None
+    except Exception as exc:  # noqa: BLE001 - YamlError et apparentés
+        raise DeviceError("member card unreadable: %s" % exc) from exc
+    entries = data.get("authenticators") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        raise DeviceError("member card without an authenticators list")
+    keep = [e for e in entries
+            if not (isinstance(e, dict) and e.get("credential_id") == credential_id)]
+    if len(keep) == len(entries):
+        return None
+    lines = text.split("\n")
+    end = next((i for i in range(1, len(lines))
+                if lines[i].rstrip("\r \t") in ("---", "...")), None)
+    keys = [i for i in range(1, end or 0) if lines[i].startswith("authenticators:")]
+    if end is None or len(keys) != 1:
+        raise DeviceError("member card: one top-level authenticators key expected")
+    start = keys[0]
+    stop = start + 1
+    while stop < end and (not lines[stop].strip() or lines[stop][0] in " \t-"):
+        stop += 1
+    while stop - 1 > start and not lines[stop - 1].strip():
+        stop -= 1
+    out = lines[:start] + ["authenticators: %s" % json.dumps(keep, ensure_ascii=False)] \
+        + lines[stop:]
+    result = "\n".join(out)
+    try:
+        again = canon_mod.load_yaml(canon_mod.split_frontmatter(result))
+    except Exception as exc:  # noqa: BLE001
+        raise DeviceError("member card rewrite unreadable: %s" % exc) from exc
+    if again != dict(data, authenticators=keep):
+        raise DeviceError("member card rewrite would change other keys: edit it by hand")
+    return result
+
+
+def _run(argv, *, cwd=None, stdin=None) -> str:
+    proc = subprocess.run(argv, cwd=cwd, input=stdin, capture_output=True, text=True,
+                          timeout=120)
+    if proc.returncode != 0:
+        raise DeviceError("%s failed: %s" % (" ".join(argv[:3]),
+                                              (proc.stderr or proc.stdout).strip()[:300]))
+    return proc.stdout.strip()
+
+
+def _card_of(cfg, approver: str, credential_id: str):
+    """(source, fiche) de la fiche Member qui déclare `credential_id`, ou None."""
+    from . import canon as canon_mod
+    title = approver.split(":", 1)[-1]
+    for canon in canon_mod.load_configured(cfg):
+        for member in canon.members:
+            if member.title != title or not isinstance(member.authenticators, list):
+                continue
+            if not any(isinstance(e, dict) and e.get("credential_id") == credential_id
+                       for e in member.authenticators):
+                continue
+            source = next((s for s in canon.sources if s.member == member.fiche.member
+                           and s.mode == "git"), None)
+            if source is not None:
+                return source, member.fiche
+    return None
+
+
+def propose_canon_removal(cfg, revoked: dict, fp: str, *, run=_run) -> dict:
+    """Ouvre la PR du canon qui retire l'entrée révoquée de la fiche Member
+    (branche `device-revoke/<empreinte>` depuis la révision canonique) ;
+    la fusion suit le circuit du canon, jamais cette commande."""
+    found = _card_of(cfg, revoked["approver"], revoked["credential_id"])
+    if found is None:
+        return {"status": "absent"}
+    source, fiche = found
+    remote, _, base = source.rev.partition("/")
+    if not base:
+        raise DeviceError("canonical revision %s is not a remote branch" % source.rev)
+    branch = "device-revoke/%s" % fp[:16]
+    run(["git", "-C", source.repo, "fetch", "--quiet", remote, base])
+    tree = tempfile.mkdtemp(prefix="device-revoke-", dir=os.environ.get("TMPDIR"))
+    try:
+        run(["git", "-C", source.repo, "worktree", "add", "--quiet", "--detach", tree,
+             "%s/%s" % (remote, base)])
+        path = os.path.join(tree, fiche.path)
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        new = card_without(text, revoked["credential_id"])
+        if new is None:
+            return {"status": "absent"}
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(new)
+        title = ("#11666 %s : retrait de la clé d'appareil de décision révoquée "
+                 "(sha256:%s)" % (fiche.path, fp[:16]))
+        run(["git", "-C", tree, "commit", "--quiet", "-m", title, "--", fiche.path])
+        run(["git", "-C", tree, "push", "--quiet", remote, "HEAD:refs/heads/" + branch])
+        body = ("Clé d'appareil de décision %s (%s, sha256:%s) révoquée au registre "
+                "par `ameesh decide device revoke` ; cette PR retire son entrée de la "
+                "fiche pour que canon_sync ne la voie plus.\n"
+                % (revoked["credential_id"], revoked["approver"], fp))
+        url = run(["gh", "pr", "create", "--head", branch, "--base", base,
+                   "--title", title, "--body-file", "-"], cwd=tree, stdin=body)
+        return {"status": "proposed", "branch": branch, "pr": url, "path": fiche.path}
+    finally:
+        subprocess.run(["git", "-C", source.repo, "worktree", "remove", "--force", tree],
+                       capture_output=True, timeout=60)
+        shutil.rmtree(tree, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------
 # commandes : ameesh decide device enroll|revoke
 # --------------------------------------------------------------------------
 
@@ -292,23 +412,40 @@ def cmd_revoke(cfg, argv: list[str]) -> int:
     parser.add_argument("fingerprint")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
+    fp = normalize_fingerprint(args.fingerprint)
     db = db_mod.open_db(cfg)
     try:
-        done = revoke(db, args.fingerprint, by=decisions.current_human())
+        done = revoke(db, fp, by=decisions.current_human())
     finally:
         db.close()
+    # le registre est révoqué d'abord (effet immédiat) ; le canon ensuite
+    failed = False
+    for row in done:
+        try:
+            row["canon"] = propose_canon_removal(cfg, row, fp)
+        except (DeviceError, OSError, subprocess.SubprocessError) as exc:
+            row["canon"] = {"status": "error", "error": str(exc)}
+            failed = True
     if args.json:
         print(json.dumps(done, ensure_ascii=False, indent=2))
-        return 0
+        return 1 if failed else 0
     if not done:
         print("no active device key with this fingerprint (already revoked or unknown)")
         return 0
     for row in done:
         print("revoked #%d %s %s: no further decision signature is accepted"
               % (row["id"], row["approver"], row["credential_id"]))
-    print("remove the entry from the member's card in the canon (it is never re-enrolled "
-          "meanwhile)")
-    return 0
+        canon = row["canon"]
+        if canon["status"] == "proposed":
+            print("canon: removal proposed in %s (%s): merged by the canon's review, "
+                  "then canon sync stops seeing it" % (canon["pr"], canon["path"]))
+        elif canon["status"] == "absent":
+            print("canon: the entry is no longer in the canon")
+        else:
+            print("canon: removal NOT proposed (%s): remove the entry from the member's "
+                  "card by hand; it is never re-enrolled meanwhile" % canon["error"],
+                  file=sys.stderr)
+    return 1 if failed else 0
 
 
 def main(cfg, argv: list[str]) -> int:

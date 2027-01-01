@@ -60,7 +60,8 @@ migration 0515; ``decide validation-history`` requires the owner's key.
         enrollment_decision: <id>) is applied by canon sync only with that proof;
   ameesh decide device revoke <fingerprint>
         #11666: revokes the device decision key in the registry at once (no device
-        key needed); never re-enrolled; remove it from the canon as well;
+        key needed), then opens the canon PR removing it from the member's card;
+        never re-enrolled meanwhile;
   ameesh decide withdraw <id> [--why "…"] [--json]     the requester withdraws their request;
   ameesh decide mark-delegable <id> [--note "…"] [--json]
         #11513: the project's pilot, under its live lease, marks a free decision

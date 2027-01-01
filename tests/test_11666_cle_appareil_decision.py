@@ -3,10 +3,14 @@
 décision de l'owner (device-es256, opération decision-sign)."""
 from __future__ import annotations
 
+import os
+import subprocess
+import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
-from ameesh import decision_device as dd, decisions, storage
+from ameesh import canon as canon_mod, decision_device as dd, decisions, storage
 
 from .support import PgTestCase, apply_authenticators
 from .webauthn_soft import SoftDevice
@@ -121,6 +125,96 @@ class RegistryTest(PgTestCase):
         self.assertTrue(any("was revoked" in e for e in result["errors"]), result["errors"])
         self.assertIsNotNone(self.row()["revoked_ts"])
         self.assertEqual(dd.revoke(self.db, fp, by="human:alice"), [])
+
+
+    def test_revoke_then_canon_sync_cycle(self):
+        """Revue ameesh-cx2 : révoquer, retirer du canon, resynchroniser."""
+        kept = SoftDevice()
+        self.sync(self.entry(), signed_view(self.device))
+        fp = dd.fingerprint(self.device.public_key())
+        dd.revoke(self.db, fp, by="human:alice")
+        card = "---\ntitle: alice\nauthenticators: %s\n---\n" % dd.json.dumps(
+            [self.entry(), kept.entry()])
+        new = dd.card_without(card, self.device.credential_id)
+        entries = canon_mod.load_yaml(canon_mod.split_frontmatter(new))["authenticators"]
+        self.assertEqual([e["credential_id"] for e in entries], [kept.credential_id])
+        with mock.patch.object(decisions, "get", return_value=None):
+            result = apply_authenticators(self.db, [member(*entries)])
+        self.assertEqual(result["errors"], [])
+        self.assertIsNotNone(self.row()["revoked_ts"])
+        with self.assertRaisesRegex(dd.DeviceError, "revoked"):
+            dd.check_signer(self.db, ALICE, self.device.credential_id, dd.OPERATION)
+
+
+CARD = """---
+type: Member
+title: alice
+# commentaire gardé
+authenticators:
+  - facade: device-es256
+    credential_id: device:one
+    public_key: AAAA
+  # une passkey
+  - {facade: webauthn, credential_id: pk, public_key: BBBB}
+
+github: alice
+---
+Corps.
+"""
+
+
+class CanonRemovalTest(unittest.TestCase):
+    def test_card_without_keeps_everything_else(self):
+        new = dd.card_without(CARD, "device:one")
+        data = canon_mod.load_yaml(canon_mod.split_frontmatter(new))
+        self.assertEqual([e["credential_id"] for e in data["authenticators"]], ["pk"])
+        self.assertEqual((data["github"], data["title"]), ("alice", "alice"))
+        self.assertIn("# commentaire gardé", new)
+        self.assertTrue(new.endswith("---\nCorps.\n"))
+        self.assertIsNone(dd.card_without(CARD, "device:absent"))
+        with self.assertRaises(dd.DeviceError):
+            dd.card_without("---\ntitle: x\n---\n", "device:one")
+
+    def test_removal_pull_request_from_the_canonical_revision(self):
+        def git(*argv, cwd=None):
+            subprocess.run(["git", *argv], cwd=cwd, check=True, capture_output=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            origin, clone = os.path.join(tmp, "origin.git"), os.path.join(tmp, "clone")
+            git("init", "--quiet", "--bare", "-b", "main", origin)
+            git("clone", "--quiet", origin, clone)
+            os.makedirs(os.path.join(clone, "membres"))
+            with open(os.path.join(clone, "membres", "alice.md"), "w") as handle:
+                handle.write(CARD)
+            git("add", ".", cwd=clone)
+            git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "--quiet", "-m",
+                "card", cwd=clone)
+            git("push", "--quiet", "origin", "HEAD:main", cwd=clone)
+            calls = []
+
+            def run(argv, *, cwd=None, stdin=None):
+                calls.append(argv)
+                if argv[0] == "gh":
+                    return "https://example.invalid/pr/1"
+                if argv[:3] == ["git", "-C", argv[2]] and "commit" in argv:
+                    argv = argv[:3] + ["-c", "user.name=t", "-c", "user.email=t@t"] + argv[3:]
+                return dd._run(argv, cwd=cwd, stdin=stdin)
+
+            found = (SimpleNamespace(repo=clone, rev="origin/main"),
+                     SimpleNamespace(path="membres/alice.md"))
+            with mock.patch.object(dd, "_card_of", return_value=found), \
+                    mock.patch.dict(os.environ, {"TMPDIR": tmp}):
+                out = dd.propose_canon_removal(
+                    None, {"approver": ALICE, "credential_id": "device:one"}, "ab" * 32,
+                    run=run)
+            self.assertEqual(out["status"], "proposed")
+            self.assertEqual(out["branch"], "device-revoke/" + "ab" * 8)
+            shown = subprocess.run(
+                ["git", "-C", origin, "show", out["branch"] + ":membres/alice.md"],
+                capture_output=True, text=True, check=True).stdout
+            self.assertNotIn("device:one", shown)
+            self.assertIn("pk", shown)
+            self.assertEqual(sorted(os.listdir(tmp)), ["clone", "origin.git"])
 
 
 class PureTest(unittest.TestCase):
