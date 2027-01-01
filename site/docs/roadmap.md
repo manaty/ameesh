@@ -974,6 +974,7 @@ a compatibility window on roadmap links (2.2). See
 - **v2.60.28** (2027-01-01): +1 internal lots.
 - **v2.60.29** (2027-01-01): +1 internal lots.
 - **v2.60.30** (2027-01-01): +2 internal lots.
+- **v2.61.0** (2027-01-01): Maintenance.
 <!-- generated releases: end -->
 
 ## In progress
