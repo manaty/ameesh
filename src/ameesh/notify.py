@@ -3960,7 +3960,9 @@ class Notifier:
         # livreur, mais jamais par `active` ni par une résolution.
         self._notices(db, router, now)
         # #11665 : les décisions de l'owner, chiffrées, vers les canaux qui
-        # savent les porter (Nexlink) ; jamais leur texte en clair.
+        # savent les porter (Nexlink) ; jamais leur texte en clair. #11667 :
+        # d'abord les réponses signées sur le téléphone, relevées chez eux.
+        self._decision_answers(db, now)
         self._decision_feed(db, now)
         self._avatar_signals(db, now)
         self._journal_capacity(db, current, now)
@@ -5731,6 +5733,36 @@ class Notifier:
                      % (notice_id, type(exc).__name__))
             return
         entry["notice_delivered"] = True
+
+    def _decision_answers(self, db, now: float) -> None:
+        """#11667: fetch the device-signed answers first (a channel kind opts
+        in with ``fetch_answers``), so the feed that follows publishes their
+        `answered` state in the same pass. A failure is logged and retried."""
+        if self._hold_tripped():
+            return
+        if db is None or self.dry_run or not self._effects_open():
+            return
+        if not hasattr(self.sender, "channel_state"):
+            return
+        for channel in (getattr(self.ncfg, "channels", None) or {}).values():
+            provider = channel_provider(channel.kind)
+            fetch = getattr(provider, "fetch_answers", None)
+            enabled = getattr(provider, "answers_enabled", None)
+            if not callable(fetch) or (callable(enabled) and not enabled(channel)):
+                continue
+            if not self._effects_open():
+                return
+            try:
+                outcomes = fetch(self.sender, channel, self.cfg, db, now)
+            except ChannelError as exc:
+                self.log("decision answers on %s not fetched (%s)"
+                         % (channel.name, _clean(exc, 160)))
+                continue
+            for outcome in outcomes:
+                self.log("decision answer %s on %s: #%s %s (%s)" % (
+                    outcome.get("answer_id") or "?", channel.name,
+                    outcome.get("decision") or "?", outcome.get("result"),
+                    outcome.get("code")))
 
     def _decision_feed(self, db, now: float) -> None:
         """#11665: publish each decision state once per capable channel.
