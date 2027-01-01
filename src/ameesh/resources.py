@@ -1789,7 +1789,7 @@ def _scrub(obj, secrets: set):
 #: deploy/systemd, vérifié par test ; rien de propre à un client) ; toute
 #: autre unité reçoit un pseudonyme stable (`KeyAliases`).
 KEY_KNOWN_UNITS = frozenset({
-    "ameesh-agents.slice", "ameesh-bureau-goal-catchup", "ameesh-carte",
+    "ameesh-agents.slice", "ameesh-carte",
     "ameesh-credentials", "ameesh-fleet-summary", "ameesh-github-watch",
     "ameesh-harness-adoption", "ameesh-host-publish", "ameesh-notify",
     "ameesh-paquet-horaire", "ameesh-pg-journal", "ameesh-psql-nocturne",
