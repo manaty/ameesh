@@ -761,8 +761,16 @@ class Queue:
               float(max_gap_s), float(max_gap_s)))[0]
 
     def started(self, host):
-        self.db.execute("UPDATE vm_adapter_observations SET "
-                        "poweron_at=coalesce(poweron_at,clock_timestamp()) WHERE host=%s", (host,))
+        """Open (or keep) the wake episode of a power-on intent.
+
+        #11676: a `poweron_at` older than the last observed stop belongs to an
+        abandoned episode (busy superseded, then the VM stopped without
+        `healthy`): this intent opens a new episode, or the wake would be
+        measured from the abandoned power-on (ci-1: 14 039 s for ~24 min)."""
+        self.db.execute("UPDATE vm_adapter_observations SET poweron_at=CASE "
+                        "WHEN poweron_at IS NULL OR (off_since IS NOT NULL "
+                        "AND off_since > poweron_at) THEN clock_timestamp() "
+                        "ELSE poweron_at END WHERE host=%s", (host,))
 
     def wake_measured(self, host):
         """#10475: the wake of this power-on ends now; `poweron_at` stays.
