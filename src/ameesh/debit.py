@@ -57,7 +57,12 @@ attente `hold_validated`, jamais humaine : au-delà du seuil compté depuis la
 validation (ou un hold reposé depuis), `--check` sort 2. #10167 : le hold de
 l'assigné posé avec son propre réveil (`hold: … --wake-at`, même auteur,
 échéance à moins de `planned_waits.SELF_WAKE_MAX_S`) est rangé de même dans
-`window_waits` (`hold_wake`) jusqu'au réveil. Un lot à plusieurs détenteurs de
+`window_waits` (`hold_wake`) jusqu'au réveil. #11699 : un hold qui nomme
+exactement un hôte du registre (pas d'alias) à l'arrêt normal, `idle-drained`
+ou `returning` prises fermées, est rangé dans `window_waits`
+(`hold_host_drained`) tant que ces prises restent fermées ; l'échéance est le
+réveil armé du lot, sinon le retour de l'hôte. Au retour, le hold redevient
+une attente ordinaire. Un lot à plusieurs détenteurs de
 hold n'a qu'une ligne d'attente ; les autres détenteurs sont dans
 `other_holds`. #10410 : un hold posé sur un lot dont la livraison est
 enregistrée (`merged`, `delivered` ou `promoted`) n'est jamais une attente
@@ -311,6 +316,12 @@ GESTURES = {
                         "depuis {age} ({reason}) — relancer le détenteur est "
                         "inopérant ; le pilote réaffecte le lot "
                         "(`ameesh work assign {lot} <agent>`)",
+    #: #11699 : le hold nomme un hôte du registre à l'arrêt normal (burst
+    #: `idle-drained`, ou retour pas encore acquitté) : le lot attend son
+    #: retour, pas un agent. Aucune relance tant que les prises sont fermées.
+    "hold_host_drained": "attendre le retour de l'hôte {host} ({mode}, prises "
+                         "fermées depuis {age}) : aucune relance avant {due} ; "
+                         "au retour, le hold redevient une attente ordinaire",
     #: #10392 : même lecture pour un réveil échu : l'assigné ne peut pas lire.
     "wake_unreachable": "réaffecter : l'hôte {host} de l'assigné a les claims "
                         "fermés depuis {age} ({reason}) — le réveil échu ne peut "
@@ -374,6 +385,17 @@ def _age(now: float, ts: float | None) -> float | None:
 def _age_label(seconds: float | None) -> str:
     """#10392 : un âge lisible, jamais une durée inventée sans mesure."""
     return "un temps inconnu" if seconds is None else _duration(seconds)
+
+
+def _with_release_state(closed: dict[str, dict],
+                        listing: Iterable[Mapping[str, Any]]) -> dict[str, dict]:
+    """#11699 : ajoute à chaque hôte fermé le `release_state` de sa ligne de
+    cycle de vie (`idle-drained` : arrêt normal du burst, retour attendu)."""
+    states = {str(row.get("host") or ""): row.get("release_state")
+              for row in listing or ()}
+    for host, info in closed.items():
+        info["release_state"] = str(states.get(host) or "") or None
+    return closed
 
 
 def _version(text: str) -> tuple[int, int, int] | None:
@@ -2126,6 +2148,33 @@ def build(*, items: Iterable[Mapping[str, Any]],
     #: l'âge reste alors inconnu, mais un tour ne peut pas plus s'y ouvrir.
     closed_any = {str(host) for host in closed_hosts or () if host}
 
+    def drained_host_named(cause) -> dict | None:
+        """#11699 : l'hôte du registre, à l'arrêt normal, que nomme ce hold.
+
+        Seul un nom exact du registre compte (pas d'alias deviné, `AG1` ne
+        vaut pas `ameesh-agents-1`) ; l'hôte doit avoir ses prises fermées
+        et être `idle-drained` (arrêt normal du burst) ou `returning` (retour
+        demandé, non acquitté). Un drain en cours ou un hôte perdu n'est pas
+        une attente datée : la règle #10392 reste."""
+        text = str(cause or "")
+        if not text:
+            return None
+        for host in sorted(closed_host_since, key=len, reverse=True):
+            info = closed_host_since[host]
+            mode = str(info.get("mode") or "")
+            if not (mode == "returning"
+                    or (mode == "draining"
+                        and info.get("release_state") == "idle-drained")):
+                continue
+            if re.search(r"(?<![\w.-])%s(?![\w-]|\.\w)" % re.escape(host),
+                         text):
+                return {"host": host,
+                        "mode": ("idle-drained" if mode == "draining"
+                                 else mode),
+                        "since_ts": info.get("since_ts"),
+                        "age": _age_label(info.get("age_s"))}
+        return None
+
     def unreachable_host(name) -> dict | None:
         """#10392 : l'hôte fermé de cet agent, ou None (humain, inconnu, ouvert)."""
         host = agent_hosts.get(_norm(str(name or "")))
@@ -3262,6 +3311,38 @@ def build(*, items: Iterable[Mapping[str, Any]],
                 **dependents_of(row["lot"]),
             })
             continue
+        drained = (None if row.get("device") or row.get("undeployed")
+                   else drained_host_named(row.get("cause")))
+        if drained is not None:
+            # #11699 : le lot attend le retour d'un hôte à l'arrêt normal (les
+            # lots de ménage propres à un hôte ne se traitent que de lui) :
+            # fenêtre datée, hors `slow_waits`, tant que ses prises sont
+            # fermées. L'échéance est le réveil armé du lot s'il est à venir,
+            # sinon le retour de l'hôte (pas de date inventée).
+            armed = wake_by_lot.get(int(row["lot"]))
+            due_ts = (float(armed["due_ts"])
+                      if armed is not None and not armed.get("overdue")
+                      else None)
+            due = (_iso(due_ts) if due_ts is not None
+                   else "le retour de %s" % drained["host"])
+            window_waits.append({
+                "lot": row["lot"], "title": row.get("title") or "",
+                "app": row.get("app") or None,
+                "assignee": row.get("assignee"),
+                "who": drained["host"], "kind": "hold_host_drained",
+                "state": state_by_lot.get(int(row["lot"])),
+                "since_ts": row.get("since_ts"), "since": row.get("since"),
+                "age_s": row.get("age_s"),
+                "gesture": GESTURES["hold_host_drained"].format(
+                    host=drained["host"], mode=drained["mode"],
+                    age=drained["age"], due=due),
+                "hold_by": row.get("by"), "cause": row.get("cause"),
+                "host_wait": drained,
+                "due_ts": due_ts, "due": due,
+                "due_in_s": None if due_ts is None else due_ts - now,
+                **dependents_of(row["lot"]),
+            })
+            continue
         # #9888 : un self-hold qui nomme une dépendance déclarée encore
         # ouverte ne porte pas d'attente d'agent propre — la dépendance a la
         # sienne (même règle que #3437 et #6214). Une attente sur appareil ou
@@ -3866,7 +3947,11 @@ def build(*, items: Iterable[Mapping[str, Any]],
             external_waits,
             key=lambda row: (-float(row.get("age_s") or 0.0), row["lot"])),
         "window_waits": sorted(
-            window_waits, key=lambda row: (float(row["due_ts"]), row["lot"])),
+            # #11699 : une attente de retour d'hôte sans réveil armé n'a pas
+            # de date ; elle se range après les échéances datées.
+            window_waits, key=lambda row: (row.get("due_ts") is None,
+                                           float(row.get("due_ts") or 0.0),
+                                           row["lot"])),
         #: #6215 : holds couverts par une note d'épuisement, hors --check
         "roadmap_waits": sorted(
             roadmap_waits,
@@ -5348,7 +5433,13 @@ def _read(db, *, cfg, now, hours, wait_s, ci_hours, ci_slow_s, canons,
     host_closed_since: dict[str, dict] = {}
     try:
         from . import work as work_mod
-        host_closed_since = work_mod.closed_hosts_since(db, now=now)
+        # #11699 : la même lecture, avec `release_state` de chaque hôte, pour
+        # distinguer l'arrêt normal d'un burst (`idle-drained`) d'un drain.
+        listing = [dict(row) for row in
+                   storage.of(db).host_lifecycle.listing() or ()]
+        host_closed_since = work_mod.closed_hosts_since(db, now=now,
+                                                        listing=listing)
+        _with_release_state(host_closed_since, listing)
     except Exception as exc:  # noqa: BLE001 - une lecture absente ne ferme rien
         unreadable.append("closed hosts unreadable: %s"
                           % " ".join(str(exc).split())[:160])
