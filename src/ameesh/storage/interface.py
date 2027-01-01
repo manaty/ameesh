@@ -4986,6 +4986,11 @@ class Canon(Domain):
         qui n'est plus admis), sans toucher aux autres candidats."""
 
     @abc.abstractmethod
+    def sync_external_responsible(self, name: str, responsible: str | None,
+                                  owner) -> None:
+        """Update only the responsible of an existing external session."""
+
+    @abc.abstractmethod
     def clear_responsible(self, name: str, host: str,
                           owner: tuple[str, bool] | None = None) -> None:
         """Vide le responsable d'un agent non éphémère de l'hôte ; `owner`
