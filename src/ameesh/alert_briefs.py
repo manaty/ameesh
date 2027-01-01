@@ -636,8 +636,19 @@ def _plan_underused(alert: dict) -> str:
 
 def _estimate_bias(alert: dict) -> str:
     """L157b : à l'estimateur et aux orchestrateurs."""
+    from . import estimates
+
     ratio = alert.get("value")
     sens = ("underestimates" if ratio is not None and float(ratio) > 1 else "overestimates")
+    if estimates.is_tool_estimator(alert.get("agent")):
+        # #11663 : l'estimation est posée d'office par l'outil (porteur de
+        # paquet horaire) : aucun agent n'a de jugement à corriger.
+        return ("Estimate bias: %s. The tool %s %s %s: these estimates are set "
+                "automatically, not by any agent. Expected action: update its constant "
+                "(CARRIER_ESTIMATE and CARRIER_ESTIMATE_SOURCE in scripts/paquet-horaire.py) "
+                "from the median actual duration of the packets in the reference table, "
+                "through a lot." % (alert.get("detail") or "?", alert.get("agent"), sens,
+                                    vocab.active().plural))
     return ("Estimate bias: %s. %s %s %s. Expected action: start from "
             "the reference estimate (shown by ameesh work add and ameesh work show, "
             "table published by the auditor) and deviate from it only with a justification "
