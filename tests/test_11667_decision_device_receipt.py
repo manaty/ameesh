@@ -1,0 +1,427 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""#11667 (cadrage #11664, A3) : ameesh accepte et vérifie la réponse à une
+décision signée sur le téléphone par la clé d'appareil (reçu kind decision),
+relevée chiffrée chez Nexlink."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import tempfile
+import time
+import unittest
+import uuid
+from unittest import mock
+
+from ameesh import (decision_device as dd, decisions, jcs, p256, receipts, storage)
+from ameesh.modules.nexlink import alerts, decision_answers as da, decision_feed
+
+from .support import apply_authenticators
+from .test_l124_decisions import ALICE, _Base
+from .webauthn_soft import SoftDevice, SoftEd25519, b64u, make_receipt, es256_sign
+
+FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures")
+VECTORS = os.path.join(FIXTURES, "decision-answer-vectors.json")
+RECEIPT_VECTORS = os.path.join(FIXTURES, "decision-receipt-vectors.json")
+
+
+def decision_request(view: dict, text: str, option, human: str = ALICE, *,
+                     iat: int | None = None, ttl: int = 840, nonce: str | None = None,
+                     digest_view: dict | None = None) -> dict:
+    """La requête que l'application construit depuis ce qu'elle affiche."""
+    now = int(time.time()) if iat is None else iat
+    digest = "sha256:" + decisions.answer_digest(digest_view or view, text, option, human)
+    return {"v": 1, "approver": human, "decision": "approve",
+            "decision_id": int(view["id"]), "digest": digest, "option": option,
+            "requested_by": decisions.requested_by(view), "summary_digest": digest,
+            "nonce": nonce or b64u(os.urandom(32)), "iat": now - 60, "exp": now - 60 + ttl}
+
+
+def _member(entry: dict) -> dict:
+    return {"title": "alice", "canon_ref": "members/alice.md@%s" % ("c" * 40),
+            "authenticators": [entry]}
+
+
+class _Device(_Base):
+    def setUp(self):
+        super().setUp()
+        self.db.execute("TRUNCATE authenticators RESTART IDENTITY CASCADE")
+        self.device = SoftDevice()
+        self.enroll(self.device)
+
+    def enroll(self, device, operations=(dd.OPERATION,)):
+        entry = device.entry()
+        if operations:
+            entry["operations"] = list(operations)
+            entry["enrollment_decision"] = 4242
+        with mock.patch.object(dd, "enrollment_refusal", return_value=None):
+            result = apply_authenticators(self.db, [_member(entry)])
+        self.assertEqual(result["errors"], [])
+
+    def pending(self, **kw):
+        kw.setdefault("needs_signature", True)
+        return self.ask(**kw)
+
+    def device_answer(self, view, text, option, **kw):
+        device = kw.pop("device", self.device)
+        receipt = device.receipt(decision_request(view, text, option, **kw))
+        return decisions.answer(self.cfg, self.db, view["id"], text, human=ALICE,
+                                channel="signed", receipt=receipt), receipt
+
+    def refused(self, code, view, text, option, **kw):
+        with self.assertRaises(decisions.DeviceAnswerRefused) as ctx:
+            self.device_answer(view, text, option, **kw)
+        self.assertEqual(ctx.exception.code, code, str(ctx.exception))
+        self.assertEqual(decisions.get(self.db, view["id"])["state"], "pending")
+        return ctx.exception
+
+
+class DeviceAnswerTest(_Device):
+    def test_valid_receipt_is_applied_and_journaled(self):
+        view = self.pending()
+        result, receipt = self.device_answer(view, "a", "a")
+        answered = result["decision"]
+        self.assertEqual(answered["state"], "answered")
+        answer = answered["answer"]
+        fp = "sha256:" + dd.fingerprint(self.device.public_key())
+        self.assertEqual(answer["signer"], {"by": "device", "fingerprint": fp,
+                                            "credential_id": self.device.credential_id})
+        self.assertEqual(answer["proof"]["signed_by"], "device")
+        self.assertEqual(answer["channel"], "signed")
+        ok, why = decisions.verify_proof(self.db, answered)
+        self.assertTrue(ok, why)
+        nonce = storage.of(self.db).nonces.state(ALICE, receipt["request"]["nonce"])
+        self.assertEqual(nonce["consumed_by"], "decision:%d" % view["id"])
+        lines = "\n".join(decisions.format_view(answered))
+        self.assertIn("signed_by: device, key %s" % fp, lines)
+        # preuve d'appareil : jamais une autorité « live » (dépense, exception)
+        self.assertFalse(decisions.verify_proof(self.db, answered, live=True)[0])
+
+    def test_free_answer_is_signed_with_a_null_option(self):
+        view = self.pending()
+        result, _ = self.device_answer(view, "ni l'un ni l'autre : lundi", None)
+        self.assertIsNone(result["decision"]["answer"]["option"])
+        self.assertTrue(decisions.verify_proof(self.db, result["decision"])[0])
+
+    def test_modified_view_text_or_option_is_refused(self):
+        view = self.pending()
+        changed = dict(view, question="Fusionner la branche APRÈS la démo ?")
+        self.refused(receipts.DIGEST_MISMATCH, view, "a", "a", digest_view=changed)
+        options = dict(view, options=[dict(o) for o in view["options"]][:1])
+        self.refused(receipts.DIGEST_MISMATCH, view, "a", "a", digest_view=options)
+        # option changée : le reçu dit b, le texte a
+        receipt = self.device.receipt(decision_request(view, "b", "b"))
+        with self.assertRaises(decisions.DeviceAnswerRefused) as ctx:
+            decisions.answer(self.cfg, self.db, view["id"], "a", human=ALICE,
+                             channel="signed", receipt=receipt)
+        self.assertIn(ctx.exception.code, (receipts.DIGEST_MISMATCH,
+                                           receipts.DECISION_MISMATCH))
+        # texte libre changé après signature
+        receipt = self.device.receipt(decision_request(view, "lundi", None))
+        with self.assertRaises(decisions.DeviceAnswerRefused):
+            decisions.answer(self.cfg, self.db, view["id"], "mardi", human=ALICE,
+                             channel="signed", receipt=receipt)
+
+    def test_view_modified_after_the_answer_invalidates_the_proof(self):
+        view = self.pending()
+        result, _ = self.device_answer(view, "a", "a")
+        forged = dict(result["decision"], question="Autre question")
+        self.assertFalse(decisions.verify_proof(self.db, forged)[0])
+
+    def test_replayed_nonce_is_refused(self):
+        first, second = self.pending(), self.pending()
+        _result, receipt = self.device_answer(first, "a", "a")
+        self.refused(receipts.REPLAY, second, "a", "a", nonce=receipt["request"]["nonce"])
+
+    def test_expired_or_too_long_receipt_is_refused(self):
+        view = self.pending()
+        self.refused(receipts.EXPIRED, view, "a", "a", iat=int(time.time()) - 2000)
+        with self.assertRaises(decisions.DeviceAnswerRefused) as ctx:
+            self.device_answer(view, "a", "a", ttl=901)
+        self.assertEqual(ctx.exception.code, receipts.FORMAT)
+
+    def test_revoked_or_unnamed_device_is_refused(self):
+        view = self.pending()
+        plain = SoftDevice()
+        self.enroll(plain, operations=())
+        self.refused(receipts.OPERATION, view, "a", "a", device=plain)
+        dd.revoke(self.db, dd.fingerprint(self.device.public_key()), by=ALICE)
+        self.refused(receipts.REVOKED, view, "a", "a")
+
+    def test_revocation_after_the_answer_invalidates_the_proof(self):
+        view = self.pending()
+        result, _ = self.device_answer(view, "a", "a")
+        dd.revoke(self.db, dd.fingerprint(self.device.public_key()), by=ALICE)
+        self.assertFalse(decisions.verify_proof(self.db, result["decision"])[0])
+
+    def test_already_answered_withdrawn_or_overdue_is_refused(self):
+        view = self.pending()
+        self.device_answer(view, "a", "a")
+        with self.assertRaises(decisions.DeviceAnswerRefused) as ctx:
+            self.device_answer(view, "a", "a")
+        self.assertEqual(ctx.exception.code, "closed")
+        self.assertIn("already answered", str(ctx.exception))
+        other = self.pending()
+        decisions.withdraw(self.cfg, self.db, other["id"], requester="orch")
+        with self.assertRaises(decisions.DeviceAnswerRefused) as ctx:
+            self.device_answer(other, "a", "a")
+        self.assertIn("withdrawn", str(ctx.exception))
+        late = self.pending()
+        self.db.execute(
+            "UPDATE agent_mailbox SET payload = jsonb_set(payload, '{decision,due_ts}', "
+            "to_jsonb(%s::float)) WHERE id = %s", (time.time() - 10, late["id"]))
+        self.refused("overdue", decisions.get(self.db, late["id"]), "a", "a")
+
+    def test_key_provenance_and_enrollment_decisions_stay_on_the_pc(self):
+        view = self.pending(key_provenance=True)
+        self.refused("operation", view, "a", "a")
+        fp = dd.fingerprint(SoftDevice().public_key())
+        enroll = self.pending(question=dd.question(ALICE, "device:x", fp),
+                              options=dd.OPTIONS)
+        self.refused("operation", enroll, dd.OPTION_ENROLL, dd.OPTION_ENROLL)
+
+    def test_other_human_or_owner_facade_is_refused(self):
+        view = self.pending()
+        receipt = self.device.receipt(decision_request(view, "a", "a", human="human:bob"))
+        with self.assertRaises(decisions.DecisionError):
+            decisions.answer(self.cfg, self.db, view["id"], "a", human="human:bob",
+                             channel="signed", receipt=receipt)
+        ed = SoftEd25519()
+        receipt = ed.receipt(decision_request(view, "a", "a"))
+        with self.assertRaises(decisions.DeviceAnswerRefused) as ctx:
+            decisions.answer(self.cfg, self.db, view["id"], "a", human=ALICE,
+                             channel="signed", receipt=receipt)
+        self.assertEqual(ctx.exception.code, receipts.FACADE)
+
+
+class TransportTest(_Device):
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.mkdtemp(dir=os.environ.get("TMPDIR"))
+        self.key_path = os.path.join(tmp, "answer.key")
+        self.public = da.init_key(self.key_path)
+        self.private = da.load_key(self.key_path)
+
+    def sealed(self, view, text, option, **kw):
+        receipt = self.device.receipt(decision_request(view, text, option))
+        return da.seal(self.public, answer_id=str(uuid.uuid4()), decision_id=view["id"],
+                       text=text, receipt=receipt, **kw)
+
+    def test_fetched_answer_is_applied_once(self):
+        view = self.pending()
+        envelope = self.sealed(view, "b", "b")
+        out = da.apply(self.cfg, self.db, self.private, envelope)
+        self.assertEqual((out["result"], out["code"]), (da.APPLIED, da.APPLIED), out)
+        self.assertEqual(decisions.get(self.db, view["id"])["answer"]["option"], "b")
+        again = da.apply(self.cfg, self.db, self.private, envelope)
+        self.assertEqual(again["result"], da.APPLIED)
+        self.assertEqual(again["reason"], "already applied")
+        self.assertEqual(da.result_body(out), {"result": "applied", "code": "applied"})
+
+    def test_tampered_or_misdirected_answer_is_refused(self):
+        view = self.pending()
+        envelope = self.sealed(view, "a", "a")
+        raw = bytearray(base64.b64decode(envelope["ciphertext"]))
+        raw[0] ^= 1
+        tampered = dict(envelope, ciphertext=base64.b64encode(bytes(raw)).decode())
+        self.assertEqual(da.apply(self.cfg, self.db, self.private, tampered)["code"],
+                         "undecryptable")
+        moved = dict(envelope, subject_id=decision_feed.subject_id(view["id"] + 1))
+        self.assertEqual(da.apply(self.cfg, self.db, self.private, moved)["code"],
+                         "undecryptable")
+        other = da.public_of(os.urandom(32))
+        foreign = da.seal(other, answer_id=str(uuid.uuid4()), decision_id=view["id"],
+                          text="a", receipt={"request": {"decision_id": view["id"]}})
+        self.assertEqual(da.apply(self.cfg, self.db, self.private, foreign)["code"], "key")
+        self.assertEqual(decisions.get(self.db, view["id"])["state"], "pending")
+
+    def test_refusal_code_goes_back_to_the_hub(self):
+        view = self.pending()
+        self.device_answer(view, "a", "a")
+        out = da.apply(self.cfg, self.db, self.private, self.sealed(view, "b", "b"))
+        self.assertEqual(da.result_body(out), {"result": "refused", "code": "closed"})
+
+    def test_channel_fetches_applies_and_reports(self):
+        from types import SimpleNamespace
+        from ameesh.modules.nexlink import notify as channel_mod
+        view = self.pending()
+        envelope = self.sealed(view, "a", "a")
+        calls = []
+
+        def call(_sender, _channel, method, path, payload, _timeout):
+            calls.append((method, path, payload))
+            body = {"answers": [envelope, {"v": 1}]} if method == "GET" else {"ok": True}
+            return json.dumps(body).encode("utf-8")
+
+        channel = SimpleNamespace(name="nexlink", options={
+            "answers": True, "answer_key_file": self.key_path, "timeout": 5})
+        self.assertTrue(channel_mod.answers_enabled(channel))
+        self.assertFalse(channel_mod.answers_enabled(SimpleNamespace(options={"answers": True})))
+        with mock.patch.object(channel_mod, "signed_call", side_effect=call):
+            outcomes = channel_mod.fetch_answers(SimpleNamespace(timeout=5), channel,
+                                                 self.cfg, self.db, time.time())
+        self.assertEqual([o["result"] for o in outcomes], [da.APPLIED, da.REFUSED])
+        self.assertEqual(calls, [
+            ("GET", "/mesh/alerts/answers", None),
+            ("POST", "/mesh/alerts/answers/%s/result" % envelope["answer_id"],
+             {"result": "applied", "code": "applied"})])
+        self.assertEqual(decisions.get(self.db, view["id"])["state"], "answered")
+
+    def test_key_is_never_overwritten_and_stays_private(self):
+        with self.assertRaises(FileExistsError):
+            da.init_key(self.key_path)
+        self.assertEqual(os.stat(self.key_path).st_mode & 0o777, 0o600)
+        os.chmod(self.key_path, 0o644)
+        with self.assertRaises(da.AnswerError):
+            da.load_key(self.key_path)
+
+
+class FormTest(unittest.TestCase):
+    VIEW = {"id": 7, "requester": "orch", "lot": 1, "question": "Q ?",
+            "options": [{"key": "a", "label": "oui"}], "created_ts": 1798758000.0}
+
+    def request(self, **over):
+        request = decision_request(self.VIEW, "a", "a")
+        request.update(over)
+        return request
+
+    def test_decision_kind_form(self):
+        self.assertEqual(receipts.check_request(self.request()), "decision")
+        bad = {
+            "deny": self.request(decision="deny"),
+            "summary": self.request(summary_digest="sha256:" + "0" * 64),
+            "ttl": self.request(exp=self.request()["iat"] + 901),
+            "option": self.request(option=["a"]),
+            "id": self.request(decision_id=0),
+            "extra": dict(self.request(), action_id="act_" + "0" * 26),
+            "short nonce": self.request(nonce=b64u(os.urandom(8))),
+        }
+        for name, request in bad.items():
+            with self.subTest(name), self.assertRaises(receipts.ReceiptError):
+                receipts.check_request(request)
+
+    def test_decision_receipt_never_consumed_unbound(self):
+        receipt = SoftDevice().receipt(self.request())
+        verdict = receipts.verify_receipt(None, receipt, kind="decision",
+                                          consume_by="decision:7")
+        self.assertEqual(verdict.code, receipts.UNBOUND)
+        verdict = receipts.verify_receipt(None, receipt, kind="decision",
+                                          expected_digest=self.request()["digest"])
+        self.assertEqual(verdict.code, receipts.KIND)
+
+    def test_requested_by_prefix(self):
+        self.assertEqual(decisions.requested_by({"requester": "orch"}), "agent:orch")
+        self.assertEqual(decisions.requested_by({"requester": "human:bob"}), "human:bob")
+
+
+class VectorsTest(unittest.TestCase):
+    """Vecteurs de A1 signés par une clé P-256 de test, et fixtures requête /
+    défi / reçu / réponse scellée pour l'application (N2)."""
+
+    def test_a1_vectors_signed_by_a_test_p256_key(self):
+        with open(VECTORS, encoding="utf-8") as handle:
+            vectors = json.load(handle)["vectors"]
+        device = SoftDevice()
+        key = receipts.parse_public_key("device-es256",
+                                        base64.urlsafe_b64decode(device.public_key() + "=="))
+        for vector in vectors:
+            with self.subTest(vector["name"]):
+                view, choice = vector["view"], vector["choice"]
+                request = decision_request(view, choice["text"], choice["option"],
+                                           choice["by"])
+                self.assertEqual(request["digest"], "sha256:" + vector["sha256"])
+                receipt = device.receipt(request)
+                parsed = receipts.parse_receipt(receipt)
+                self.assertEqual(parsed.kind, "decision")
+                self.assertTrue(key.verify(parsed.challenge,
+                                           parsed.proof_bytes["signature"]))
+
+    def test_app_fixture(self):
+        with open(RECEIPT_VECTORS, encoding="utf-8") as handle:
+            fixture = json.load(handle)
+        sec1 = base64.urlsafe_b64decode(fixture["device"]["public_key"] + "==")
+        self.assertEqual(fixture["device"]["credential_id"],
+                         "nexlink:" + hashlib.sha256(sec1).hexdigest())
+        private = int(fixture["device"]["private_scalar_hex"], 16)
+        self.assertEqual(p256.encode_point(*p256.scalar_mult(private, (p256.GX, p256.GY))),
+                         sec1)
+        key = receipts.parse_public_key("device-es256", sec1)
+        with open(VECTORS, encoding="utf-8") as handle:
+            source = {v["name"]: v for v in json.load(handle)["vectors"]}
+        for case in fixture["cases"]:
+            with self.subTest(case["vector"]):
+                vector = source[case["vector"]]
+                request = case["request"]
+                self.assertEqual(request["digest"], "sha256:" + vector["sha256"])
+                self.assertEqual(receipts.check_request(request), "decision")
+                self.assertEqual(jcs.canonicalize(request).decode("utf-8"), case["jcs"])
+                self.assertEqual(receipts.challenge(request).hex(), case["challenge_hex"])
+                receipt = receipts.parse_receipt(case["receipt"])
+                self.assertTrue(key.verify(receipt.challenge, receipt.proof_bytes["signature"]))
+        sealed = fixture["sealed_answer"]
+        answer_private = base64.b64decode(sealed["answer_key_private"])
+        public = da.public_of(answer_private)
+        self.assertEqual(fixture["enrollment_code"]["answer_key"], alerts.b64e(public))
+        self.assertEqual(fixture["enrollment_code"]["kid"], da.key_id(public))
+        case = fixture["cases"][0]
+        again = da.seal(public, answer_id=sealed["envelope"]["answer_id"],
+                        decision_id=case["request"]["decision_id"],
+                        text=source[case["vector"]]["choice"]["text"],
+                        receipt=case["receipt"],
+                        cek=base64.b64decode(sealed["cek"]),
+                        nonce=base64.b64decode(sealed["nonce"]),
+                        ephemeral_private=base64.b64decode(sealed["ephemeral_private"]),
+                        wrap_nonce=base64.b64decode(sealed["wrap_nonce"]))
+        self.assertEqual(again, sealed["envelope"])
+        opened = da.open_answer(answer_private, sealed["envelope"])
+        self.assertEqual(opened["receipt"], case["receipt"])
+
+
+def build_fixture() -> dict:   # pragma: no cover - régénération manuelle
+    """`python -c 'from tests.test_11667_decision_device_receipt import *;
+    print(json.dumps(build_fixture(), ensure_ascii=False, indent=1))'`"""
+    with open(VECTORS, encoding="utf-8") as handle:
+        vectors = json.load(handle)["vectors"]
+    private = int.from_bytes(hashlib.sha256(b"ameesh #11667 test device key").digest(),
+                             "big") % p256.N
+    sec1 = p256.encode_point(*p256.scalar_mult(private, (p256.GX, p256.GY)))
+    credential = "nexlink:" + hashlib.sha256(sec1).hexdigest()
+    cases = []
+    for index, vector in enumerate(vectors):
+        choice = vector["choice"]
+        request = decision_request(vector["view"], choice["text"], choice["option"],
+                                   choice["by"], iat=1798758060 + index,
+                                   nonce=b64u(hashlib.sha256(b"nonce %d" % index).digest()))
+        signature = es256_sign(private, receipts.challenge(request))
+        cases.append({"vector": vector["name"], "request": request,
+                      "jcs": jcs.canonicalize(request).decode("utf-8"),
+                      "challenge_hex": receipts.challenge(request).hex(),
+                      "receipt": make_receipt(request, "device-es256", credential,
+                                              {"signature": b64u(signature)})})
+    answer_private = hashlib.sha256(b"ameesh #11667 test answer key").digest()
+    public = da.public_of(answer_private)
+    fixed = {name: hashlib.sha256(name.encode()).digest()[:size]
+             for name, size in (("cek", 32), ("nonce", 12), ("ephemeral_private", 32),
+                                ("wrap_nonce", 12))}
+    first = cases[0]
+    envelope = da.seal(public, answer_id=str(uuid.uuid5(uuid.NAMESPACE_URL, "answer 1")),
+                       decision_id=first["request"]["decision_id"],
+                       text=vectors[0]["choice"]["text"], receipt=first["receipt"],
+                       **fixed)
+    return {"schema": "ameesh-decision-receipt-vectors/1",
+            "source": "#11667; TEST KEYS ONLY. request = decisions receipt kind decision "
+                      "over the A1 vectors; challenge = SHA-256('ameesh-approval/1\\0' || "
+                      "JCS(request)); ES256 DER signature on the challenge; sealed answer "
+                      "per ameesh.modules.nexlink.decision_answers",
+            "device": {"private_scalar_hex": "%064x" % private,
+                       "public_key": b64u(sec1), "credential_id": credential},
+            "cases": cases,
+            "enrollment_code": da.enrollment_code(ALICE, "", public),
+            "sealed_answer": {"answer_key_private": alerts.b64e(answer_private),
+                              **{k: alerts.b64e(v) for k, v in fixed.items()},
+                              "envelope": envelope}}
+
+
+if __name__ == "__main__":
+    unittest.main()

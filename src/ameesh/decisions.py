@@ -62,6 +62,11 @@ migration 0515; ``decide validation-history`` requires the owner's key.
         #11666: revokes the device decision key in the registry at once (no device
         key needed), then opens the canon PR removing it from the member's card;
         never re-enrolled meanwhile;
+  ameesh decide device answer-key (init|show) --key-file PATH --human human:NAME
+        #11667: ameesh's X25519 answer key (0600, never overwritten) and the
+        enrollment code the Nexlink app reads; answers signed on the phone are
+        sealed to it, fetched by the nexlink channel (`answers: true`), verified
+        and applied (`signed_by: device`, key fingerprint in `decide show`);
   ameesh decide withdraw <id> [--why "…"] [--json]     the requester withdraws their request;
   ameesh decide mark-delegable <id> [--note "…"] [--json]
         #11513: the project's pilot, under its live lease, marks a free decision
@@ -1676,6 +1681,9 @@ def validate_signed_deposit(view: dict, record: dict | None) -> None:
 SIGNED_BY_OWNER = "owner"
 SIGNED_BY_AVATAR = "avatar"
 SIGNED_BY_DELEGATED = "delegated"
+#: #11667 (A3 de #11664) : réponse signée sur le téléphone par la clé
+#: d'appareil de l'owner (reçu `ameesh-receipt/1` de nature `decision`)
+SIGNED_BY_DEVICE = "device"
 #: opérations du mode journal (#7631) : une décision qui porte sur la clé
 #: owner ou une attestation de provenance n'est jamais couverte par un grant
 OP_DECISION_SIGN = "decision-sign"
@@ -2297,6 +2305,111 @@ def _sign(db, view: dict, text: str, option: str | None, human: str, *,
             **({"standing": reservation} if reservation else {})}
 
 
+def requested_by(view: dict) -> str:
+    """#11667 : le demandeur tel que le reçu de décision le signe — le nom de
+    la vue préfixé `agent:` s'il est nu (contrat N2↔A3, mesh-design)."""
+    requester = str(view.get("requester") or "")
+    return requester if ":" in requester else "agent:" + requester
+
+
+def receipt_binding(view: dict, text: str, option: str | None, human: str) -> dict:
+    """#11667 : ce qu'un reçu de décision doit signer, recalculé depuis la vue
+    COURANTE (`receipts.DECISION_BINDING_FIELDS`) : le numéro, l'empreinte de
+    la réponse (numéro, demandeur, lot, texte exact de la question, toutes les
+    options, le choix, la réponse libre, l'humain), l'option et le demandeur."""
+    return {"decision_id": int(view["id"]),
+            "digest": "sha256:" + answer_digest(view, text, option, human),
+            "option": option, "requested_by": requested_by(view)}
+
+
+def device_refusal(view: dict) -> str | None:
+    """#11667 : raison pour laquelle cette décision ne se signe pas avec la clé
+    d'appareil (elle se signe sur le PC, `ameesh decide <id> … --key`), sinon
+    None."""
+    from . import decision_device, prod_go
+    if decision_operation(view) == OP_DECISION_SIGN_KEY:
+        return ("decision #%d concerns the owner key or a provenance attestation "
+                "(decision-sign-key): owner key of the PC only" % int(view["id"]))
+    try:
+        enrollment = decision_device.parse_declaration(view.get("question"))
+    except decision_device.DeviceError:
+        enrollment = True
+    if enrollment is not None:
+        return ("decision #%d enrolls a device key: signed with the owner key of the PC "
+                "only" % int(view["id"]))
+    if (prod_go.parse(view.get("question"), view.get("options") or ())
+            or prod_go.parse_op(view.get("question"))):
+        return ("decision #%d is a production go (prod-go/1, prod-op/1): signed with the "
+                "owner key of the PC" % int(view["id"]))
+    return None
+
+
+def _sign_receipt(db, view: dict, text: str, option: str | None, human: str,
+                  receipt, *, now: float) -> dict:
+    """#11667 : la preuve d'une réponse signée par la clé d'appareil — le reçu
+    vérifié contre la vue courante et CONSOMMÉ par la décision
+    (`decision:<id>`, nonce unique), dans la transaction de la clôture."""
+    from . import receipts
+    binding = receipt_binding(view, text, option, human)
+    policy = receipts.Policy(allow_facades=frozenset({receipts.DECISION_FACADE}),
+                             max_ttl=receipts.DECISION_MAX_TTL)
+    verdict = receipts.verify_receipt(
+        db, receipt, policy, kind="decision", expect_decision="approve",
+        expected_decision=binding, expected_operation=decision_operation(view),
+        consume_by="decision:%d" % int(view["id"]), now=now)
+    if not verdict.ok:
+        raise DeviceAnswerRefused(verdict.code, "device-signed answer refused (%s): %s"
+                                  % (verdict.code, verdict.reason))
+    if verdict.approver != human:
+        raise DeviceAnswerRefused(receipts.DECISION_MISMATCH,
+                                  "device-signed answer refused: signed by %s, not %s"
+                                  % (verdict.approver, human))
+    row, _code, reason = receipts.active_authenticator(
+        db, verdict.approver, verdict.facade, verdict.credential_id)
+    if row is None:
+        raise DeviceAnswerRefused(receipts.REVOKED, "device-signed answer refused: %s"
+                                  % reason)
+    return {"digest": binding["digest"].split(":", 1)[1], "signed_by": SIGNED_BY_DEVICE,
+            "receipt": receipts.parse_receipt(receipt).document,
+            "authenticator_id": int(verdict.authenticator_id),
+            "credential_id": verdict.credential_id,
+            "fingerprint": "sha256:" + str(row.get("key_fingerprint") or "")}
+
+
+def _verify_device_proof(db, view: dict, answer: dict, proof: dict, digest: str,
+                         live: bool) -> tuple[bool, str]:
+    """#11667 : revérifie une réponse signée par la clé d'appareil."""
+    from . import receipts
+    if live:
+        return False, ("a device-signed answer carries no live owner approval (owner key "
+                       "of the PC required here)")
+    by = answer.get("by") or ""
+    receipt = proof.get("receipt")
+    if not isinstance(receipt, dict) or (receipt.get("request") or {}).get("approver") != by:
+        return False, "the device receipt is not the answerer's"
+    binding = {"decision_id": int(view["id"]), "digest": "sha256:" + digest,
+               "option": answer.get("option"), "requested_by": requested_by(view)}
+    ok, why, row = receipts.recheck_decision_receipt(
+        db, receipt, expected_decision=binding, consumed_by="decision:%d" % int(view["id"]))
+    if not ok:
+        return False, "device signature: %s" % why
+    fingerprint = "sha256:" + str((row or {}).get("key_fingerprint") or "")
+    if proof.get("fingerprint") != fingerprint or int(
+            proof.get("authenticator_id") or 0) != int(row["id"]):
+        return False, "device key changed since the signature"
+    return True, "signed on the device of %s, key %s (%s)" % (
+        by, fingerprint[:23] + "…", receipt.get("credential_id"))
+
+
+class DeviceAnswerRefused(DecisionError):
+    """#11667 : une réponse signée par l'appareil est refusée ; `code` est le
+    code court rendu au transport (`receipts` ou `closed`, `superseded`…)."""
+
+    def __init__(self, code: str, reason: str):
+        super().__init__(reason)
+        self.code = code
+
+
 def verify_proof(db, view: dict, *, live: bool = False, public_only: bool = False) -> tuple[bool, str]:
     """Revérifie la preuve d'une réponse signée : approbation consommée par
     CETTE décision, empreinte recalculée, clé `owner` toujours valide,
@@ -2310,6 +2423,8 @@ def verify_proof(db, view: dict, *, live: bool = False, public_only: bool = Fals
                            answer.get("by") or "", answer.get("signer"))
     if digest != proof.get("digest"):
         return False, "the digest no longer matches the recorded answer"
+    if proof.get("signed_by") == SIGNED_BY_DEVICE:
+        return _verify_device_proof(db, view, answer, proof, digest, live)
     rows = storage.of(db).approvals.recent(
         action=APPROVAL_ACTION, artifact_hash=digest, limit=20, proof_only=public_only)
     row = next((r for r in rows if int(r["id"]) == int(proof.get("approval_id") or 0)), None)
@@ -3041,7 +3156,8 @@ def _recheck_production_review(db, cfg, lot: int) -> None:
 
 def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel: str,
            key_path: str | None = None, approver: str | None = None, signed: bool = False,
-           now: float | None = None, signer: dict | None = None) -> dict:
+           now: float | None = None, signer: dict | None = None,
+           receipt=None) -> dict:
     """Enregistre la réponse de `human` (déjà identifié : `answering_human`).
 
     #3892 : la réponse et la libération du lot sont UNE transaction ; le
@@ -3056,13 +3172,42 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
     `signer` (#7631) : la signature d'un avatar ({by: avatar, agent,
     accord}, `avatar_answerer`) ; exige `key_path`, et l'accord est vérifié
     (`check_accord`) avant de signer. Sans lui, une réponse signée est celle
-    de l'owner."""
+    de l'owner.
+
+    `receipt` (#11667) : la réponse est signée sur le téléphone par la clé
+    d'appareil de `human` (reçu de nature `decision`, façade device-es256,
+    opération decision-sign) au lieu de la clé owner ; le reçu est vérifié
+    contre la vue courante et consommé dans la transaction de la clôture.
+    Une décision close, remplacée ou échue est refusée (DeviceAnswerRefused,
+    jamais rejouée comme une re-saisie)."""
     now = time.time() if now is None else float(now)
     if channel not in CHANNELS:
         raise DecisionError("unknown channel: %r" % channel)
     view = get(db, decision_id, now)
     if view is None:
         raise DecisionError("decision #%s not found (ameesh decisions)" % decision_id)
+    if receipt is not None:
+        if key_path or signed or signer is not None:
+            raise DecisionError("a device-signed answer carries its own proof (no --key, "
+                                "--signed, avatar nor delegation)")
+        if storage.is_remote(db):
+            raise DecisionError("a device-signed answer requires a direct transactional "
+                                "session")
+        if view["state"] != "pending":
+            raise DeviceAnswerRefused("closed", "device-signed answer refused: %s"
+                                      % _closed_reason(view))
+        if view.get("overdue"):
+            raise DeviceAnswerRefused("overdue", "device-signed answer refused: decision "
+                                      "#%d is past due" % view["id"])
+        try:
+            require_current(db, view)
+        except DecisionError as exc:
+            raise DeviceAnswerRefused("superseded", "device-signed answer refused: %s"
+                                      % exc) from exc
+        refusal = device_refusal(view)
+        if refusal:
+            raise DeviceAnswerRefused("operation", "device-signed answer refused: %s"
+                                      % refusal)
     if view["owner"] and view["owner"] != human and not validations.can_answer(db, decision_id, human):
         raise DecisionError("decision #%d is addressed to %s: %s does not answer it"
                             % (view["id"], view["owner"], human))
@@ -3098,7 +3243,7 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
             return _replay_answer(cfg, db, view, text=text, option=option,
                                   human=human, now=now)
         raise DecisionError(_closed_reason(view))
-    signed_requested = bool(key_path or signed)
+    signed_requested = bool(key_path or signed or receipt is not None)
     if (signed_requested or view["needs_signature"]) and bare_question(view.get("question")):
         # #10321 : le document signé doit porter une question ; « - » ou vide
         # (décisions d'avant le refus à la demande) n'est pas signable
@@ -3143,13 +3288,19 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
     human_account = human_account_proof(cfg, db)
 
     def record_for(proof) -> dict:
+        if proof and proof.get("signed_by") == SIGNED_BY_DEVICE:
+            # #11667 : le journal dit que l'appareil a signé, et avec quelle clé
+            record_signer = {"by": SIGNED_BY_DEVICE, "fingerprint": proof["fingerprint"],
+                             "credential_id": proof["credential_id"]}
+        else:
+            record_signer = (signer if signer and signer.get("by") != SIGNED_BY_DELEGATED
+                             else {"by": SIGNED_BY_OWNER})
         answer = {
             "by": human, "channel": channel, "text": text, "option": option,
             "option_label": _option_label(view, option), "ts": round(now, 3),
             "host": cfg.host, "proof": proof,
             **({"human_account": human_account} if human_account else {}),
-            **({"signer": (signer if signer and signer.get("by") != SIGNED_BY_DELEGATED
-                          else {"by": SIGNED_BY_OWNER})} if proof else {})}
+            **({"signer": record_signer} if proof else {})}
         if proof:
             # #11290 : marqueur de version du client qui a contrôlé le
             # document signé ; le balayage serveur relève les preuves
@@ -3203,9 +3354,12 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
                           or prod_go.parse_op(view["question"]))
             if production:
                 storage.of(tx).work.lock(int(view["lot"]))
-            proof = _sign(tx, view, text, option, human, key_path=key_path,
-                          approver=approver, signer=signer,
-                          standing=standing_signature) if signed_requested else None
+            if receipt is not None:
+                proof = _sign_receipt(tx, view, text, option, human, receipt, now=now)
+            else:
+                proof = _sign(tx, view, text, option, human, key_path=key_path,
+                              approver=approver, signer=signer,
+                              standing=standing_signature) if signed_requested else None
             closed = storage.of(tx).decisions.close(int(view["id"]), status="answered",
                                                     record=record_for(proof))
             if closed is None:
@@ -3232,6 +3386,11 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
     except _DecisionRace:
         if signer and signer.get("by") == SIGNED_BY_DELEGATED:
             raise DecisionError("delegation cannot answer a closed decision")
+        if receipt is not None:
+            # #11667 : la transaction est annulée, nonce compris ; une autre
+            # réponse a gagné, jamais un rejeu du reçu
+            raise DeviceAnswerRefused("closed", "device-signed answer refused: decision "
+                                      "#%s answered meanwhile" % decision_id)
         latest = get(db, decision_id, now)
         if latest is not None and validations.can_answer(db, decision_id, human):
             followup = validations.late_response(cfg, db, latest, human=human,
@@ -3795,6 +3954,11 @@ def format_view(view: dict, now: float | None = None) -> list[str]:
             answer.get("by"), CHANNEL_LABELS.get(answer.get("channel"), "?"),
             _local(answer.get("ts") or view.get("closed_ts") or now),
             fil.excerpt(answer.get("text") or "", 200)))
+        signer = answer.get("signer") or {}
+        if signer.get("by") == SIGNED_BY_DEVICE:
+            # #11667 : signée sur le téléphone, avec l'empreinte de la clé
+            lines.append("      signed_by: device, key %s (%s)" % (
+                signer.get("fingerprint") or "?", signer.get("credential_id") or "?"))
         evidence = answer.get("evidence") or {}
         if answer.get("channel") == "external" and evidence.get("url"):
             lines.append("      proof: %s" % evidence["url"])
@@ -3838,6 +4002,8 @@ USAGE = ("usage: ameesh decide ask (--lot <id|ref> | --new-lot \"title\") --ques
          "        ameesh decide device enroll --public-key B64 --credential-id ID "
          "(--lot ID | --new-lot TITLE)\n"
          "        ameesh decide device revoke <sha256 fingerprint>\n"
+         "        ameesh decide device answer-key (init|show) --key-file PATH "
+         "--human human:NAME\n"
          "        ameesh decide withdraw <id> [--why \"…\"] [--json]\n"
          "        ameesh decide mark-delegable <id> [--note \"…\"] [--json]\n"
          "        ameesh decide repair-forward <id> [--json]\n"

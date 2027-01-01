@@ -34,7 +34,7 @@ KINDS = ("nexlink",)
 
 #: Options admitted for the kind, read by the core's configuration parser.
 OPTIONS = {"nexlink": ("type", "timeout", "url", "token_env", "token_file",
-                       "fallback", "decisions")}
+                       "fallback", "decisions", "answers", "answer_key_file")}
 
 #: #3383: the kind reaches a human from ANY host — the alerts role timer
 #: pushes from whichever candidate holds the lease.
@@ -51,6 +51,7 @@ FALLBACK_PREFIX = "repli nexlink — "
 KEYS_TTL_S = 3600.0
 
 _KEY_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
 def validate(name, raw):
@@ -376,3 +377,50 @@ def publish_decisions(sender, channel, views, ledger, now, timeout=None):
         ledger[mark] = round(float(now), 3)
         sent += 1
     return sent
+
+
+def answers_enabled(channel) -> bool:
+    """#11667: fetching device-signed answers is opt-in per channel
+    (`answers: true` and `answer_key_file`), like the decision feed."""
+    value = channel.options.get("answers")
+    if isinstance(value, str):
+        value = value.strip().lower() in ("1", "true", "yes", "on")
+    return value is True and bool(channel.options.get("answer_key_file"))
+
+
+def fetch_answers(sender, channel, cfg, db, now, timeout=None):
+    """#11667: fetch the device-signed answers the hub keeps for ameesh
+    (`GET /mesh/alerts/answers`, outgoing only), verify and apply each one
+    (:func:`decision_answers.apply`), then post its short result code. The
+    hub never reads an answer: it is sealed to ameesh's answer key. Returns
+    the outcomes; the first transport failure stops the channel for this
+    pass (an answer not reported is fetched again, then found applied)."""
+    import os
+    from . import decision_answers as answers
+    if not answers_enabled(channel):
+        return []
+    if timeout is None:
+        timeout = float(channel.options.get("timeout") or sender.timeout)
+    path = os.path.expanduser(str(channel.options["answer_key_file"]))
+    try:
+        private = answers.load_key(path)
+    except (OSError, ValueError) as exc:
+        raise core.ChannelError("answer key unusable: %s" % core._clean(exc, 120),
+                                permanent=True) from None
+    raw = signed_call(sender, channel, "GET", "/mesh/alerts/answers", None, timeout)
+    listed = _json_object(raw, "mesh answers").get("answers")
+    if not isinstance(listed, list):
+        raise core.ChannelError("mesh answers: list expected", permanent=True)
+    outcomes = []
+    for envelope in listed[:answers.MAX_PER_PASS]:
+        try:
+            outcome = answers.apply(cfg, db, private, envelope, now=now)
+        except alerts.CryptoUnavailable as exc:
+            raise core.ChannelError(str(exc), permanent=True) from None
+        outcomes.append(outcome)
+        ident = outcome.get("answer_id")
+        if not isinstance(ident, str) or not _UUID_RE.match(ident):
+            continue   # unreadable envelope: nothing to report it under
+        signed_call(sender, channel, "POST", "/mesh/alerts/answers/%s/result" % ident,
+                    answers.result_body(outcome), timeout)
+    return outcomes

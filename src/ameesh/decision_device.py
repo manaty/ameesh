@@ -427,7 +427,9 @@ def propose_canon_removal(cfg, revoked: dict, fp: str, *, run=_run) -> dict:
 
 USAGE = ("usage: ameesh decide device enroll --public-key B64 --credential-id ID "
          "[--human human:NAME] (--lot ID | --new-lot TITLE) [--json]\n"
-         "        ameesh decide device revoke <sha256 fingerprint> [--json]")
+         "        ameesh decide device revoke <sha256 fingerprint> [--json]\n"
+         "        ameesh decide device answer-key (init|show) --key-file PATH "
+         "--human human:NAME [--canon ID] [--json]")
 
 
 def _enroll_owner(cfg, db, *, requester: str, lot: str | None) -> str | None:
@@ -553,12 +555,54 @@ def cmd_revoke(cfg, argv: list[str]) -> int:
     return 1 if failed else 0
 
 
+def cmd_answer_key(cfg, argv: list[str]) -> int:
+    """#11667 : la clé X25519 de réponse d'ameesh (les réponses signées sur le
+    téléphone lui sont chiffrées) et le code d'enrôlement que l'application
+    lit. `init` tire la clé (0600, jamais réécrite : nouveau secret, go owner
+    en production) ; `show` réaffiche le code."""
+    from .modules.nexlink import decision_answers as answers
+    parser = argparse.ArgumentParser(prog="ameesh decide device answer-key")
+    parser.add_argument("action", choices=("init", "show"))
+    parser.add_argument("--key-file", required=True,
+                        help="the answer key file (the nexlink channel's answer_key_file)")
+    parser.add_argument("--human", required=True, help="the owner (human:NAME)")
+    parser.add_argument("--canon", default="", help="canon of the device key ('' = default)")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    human = args.human if args.human.startswith("human:") else "human:" + args.human
+    path = os.path.expanduser(args.key_file)
+    try:
+        if args.action == "init":
+            public = answers.init_key(path)
+        else:
+            public = answers.public_of(answers.load_key(path))
+    except FileExistsError:
+        raise DeviceError("%s already exists: an answer key is never overwritten "
+                          "(answer-key show)" % path) from None
+    except (OSError, ValueError) as exc:
+        raise DeviceError("answer key: %s" % exc) from exc
+    code = answers.enrollment_code(human, args.canon, public)
+    text = json.dumps(code, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    if args.json:
+        print(json.dumps(code, ensure_ascii=False, indent=2))
+        return 0
+    if args.action == "init":
+        print("answer key created in %s (0600): set answer_key_file and answers: true on "
+              "the nexlink channel" % path)
+    print("enrollment code (read by the Nexlink app):\n%s" % text)
+    picture = answers.qr(text)
+    if picture:
+        print(picture)
+    return 0
+
+
 def main(cfg, argv: list[str]) -> int:
-    if not argv or argv[0] not in ("enroll", "revoke"):
+    commands = {"enroll": cmd_enroll, "revoke": cmd_revoke, "answer-key": cmd_answer_key}
+    if not argv or argv[0] not in commands:
         print(USAGE, file=sys.stderr)
         return 2
     try:
-        return (cmd_enroll if argv[0] == "enroll" else cmd_revoke)(cfg, argv[1:])
+        return commands[argv[0]](cfg, argv[1:])
     except DeviceError as exc:
         print("refused: %s" % exc, file=sys.stderr)
         return 1
