@@ -21,7 +21,10 @@ Fichiers lus sous le HOME (`--home`, le HOME du processus par défaut) :
   concerné ;
 * `~/.config/pgbouncer/amont.dsn` : même liste d'hôtes, sans exigence sur
   `target_session_attrs` (`deploy/pgbouncer-host.py amont` résout le
-  primaire) ; contrôlé seulement, `--apply` n'y touche pas ;
+  primaire) ; contrôlé seulement : `--apply` n'y touche pas, et refuse tant
+  qu'il n'est pas conforme ;
+* un DSN à service (`service=`) est non conforme et non réparable : ses
+  hôtes viennent du fichier de services, que ce contrôle ne lit pas ;
 * `~/.pgpass` (ou `--pgpass`, ou `PGPASSFILE` sans `--home`) : pour chaque
   hôte de la grappe, une entrée qui couvre le port, la base et l'utilisateur
   de chaque DSN concerné et de chaque ligne du hub ; fichier ordinaire en
@@ -206,6 +209,12 @@ def _dsn_item(path: str, kind: str, cluster: list[str]) -> tuple[dict, str | Non
         item["problems"].append(str(exc))
         return item, None
     item["hosts"] = names
+    if dsn_mod.parameter(value, "service") is not None:
+        # ses hôtes sont dans le fichier de services, que ce contrôle ne lit pas
+        item["state"] = "nonconforming"
+        item["problems"].append("service DSN: its hosts come from the service file; "
+                                "write the cluster hosts in the DSN")
+        return item, None
     if not set(names) & set(cluster):
         item["state"] = "not-concerned"
         return item, None
@@ -360,9 +369,11 @@ def _rewrite_json(text: str, old: str, new: str) -> str:
 def apply(report: dict, state: dict, cluster: list[str], lot: str,
           now: datetime | None = None) -> list[str]:
     """Refait le geste du bureau ; [ce qui a été fait]. `Refused` : rien écrit."""
+    # amont.dsn n'est jamais réécrit ici : non conforme, il bloque comme tout
+    # écart que l'outil ne sait pas réparer
     blocking = [i for i in report["dsn"]
                 if i["state"] == "unreadable"
-                or (i["state"] == "nonconforming" and i["kind"] == "ameesh" and not i["fixable"])]
+                or (i["state"] == "nonconforming" and not i["fixable"])]
     info = report["pgpass"]
     if blocking:
         raise Refused("nothing written; not rewritable: %s"

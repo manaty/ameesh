@@ -182,6 +182,32 @@ class ClientDsnTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("mode 0644", out)
 
+    def _assert_refused_untouched(self):
+        code, _out, err = _run("--hosts", ARG, "--home", self.home, "--apply", "--lot", "8556")
+        self.assertEqual(code, 2)
+        self.assertIn("nothing written", err)
+        self.assertEqual(self._read(self.pgpass), self.pgpass_text)
+        self.assertEqual(self._read(self.critiques), self.critiques_text)
+        self.assertEqual(sorted(os.listdir(self.profiles)), ["critiques.json"])
+        self.assertEqual(sorted(p for p in os.listdir(self.home) if p.startswith(".pgpass")),
+                         [".pgpass"])
+
+    def test_service_dsn_is_non_conforming_and_refused(self):
+        self._write(self.config, json.dumps({"dsn": "service=grappe dbname=ameesh"}))
+        code, out, _err = _run("--hosts", ARG, "--home", self.home)
+        self.assertEqual(code, 1)
+        self.assertIn("service DSN", out)
+        self._assert_refused_untouched()
+
+    def test_non_conforming_amont_blocks_apply(self):
+        amont = os.path.join(self.home, ".config", "pgbouncer", "amont.dsn")
+        os.makedirs(os.path.dirname(amont))
+        self._write(amont, "host=10.78.0.10 dbname=ameesh user=ameesh\n")
+        code, out, _err = _run("--hosts", ARG, "--home", self.home)
+        self.assertEqual(code, 1)
+        self.assertIn("amont.dsn: nonconforming", out)
+        self._assert_refused_untouched()
+
     def test_nothing_written_when_a_line_has_no_model(self):
         # aucune ligne du hub pour ce port/base/utilisateur : rien à recopier
         self._write(self.pgpass, "127.0.0.1:55432:agent_mesh:agent_mesh:autre\n")
