@@ -2341,7 +2341,32 @@ def device_refusal(view: dict) -> str | None:
             or prod_go.parse_op(view.get("question"))):
         return ("decision #%d is a production go (prod-go/1, prod-op/1): signed with the "
                 "owner key of the PC" % int(view["id"]))
+    if view.get("supersedes") is not None:
+        return ("decision #%d replaces decision #%s (needs a live owner approval): "
+                "signed with the owner key of the PC" % (int(view["id"]),
+                                                         view["supersedes"]))
     return None
+
+
+def _device_gate(db, view: dict) -> None:
+    """#11667 : DeviceAnswerRefused si la décision `view` ne peut plus être
+    répondue depuis l'appareil : close, échue, remplacée, ou réservée au PC.
+    Appelée avant la transaction, puis sous verrou sur la vue relue."""
+    if view["state"] != "pending":
+        raise DeviceAnswerRefused("closed", "device-signed answer refused: %s"
+                                  % _closed_reason(view))
+    if view.get("overdue"):
+        raise DeviceAnswerRefused("overdue", "device-signed answer refused: decision "
+                                  "#%d is past due" % view["id"])
+    try:
+        require_current(db, view)
+    except DecisionError as exc:
+        raise DeviceAnswerRefused("superseded", "device-signed answer refused: %s"
+                                  % exc) from exc
+    refusal = device_refusal(view)
+    if refusal:
+        raise DeviceAnswerRefused("operation", "device-signed answer refused: %s"
+                                  % refusal)
 
 
 def _sign_receipt(db, view: dict, text: str, option: str | None, human: str,
@@ -3193,21 +3218,8 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
         if storage.is_remote(db):
             raise DecisionError("a device-signed answer requires a direct transactional "
                                 "session")
-        if view["state"] != "pending":
-            raise DeviceAnswerRefused("closed", "device-signed answer refused: %s"
-                                      % _closed_reason(view))
-        if view.get("overdue"):
-            raise DeviceAnswerRefused("overdue", "device-signed answer refused: decision "
-                                      "#%d is past due" % view["id"])
-        try:
-            require_current(db, view)
-        except DecisionError as exc:
-            raise DeviceAnswerRefused("superseded", "device-signed answer refused: %s"
-                                      % exc) from exc
-        refusal = device_refusal(view)
-        if refusal:
-            raise DeviceAnswerRefused("operation", "device-signed answer refused: %s"
-                                      % refusal)
+        # contrôle précoce ; refait sous verrou dans la transaction (revue cx2)
+        _device_gate(db, view)
     if view["owner"] and view["owner"] != human and not validations.can_answer(db, decision_id, human):
         raise DecisionError("decision #%d is addressed to %s: %s does not answer it"
                             % (view["id"], view["owner"], human))
@@ -3355,6 +3367,21 @@ def answer(cfg: Config, db, decision_id: int, text: str, *, human: str, channel:
             if production:
                 storage.of(tx).work.lock(int(view["lot"]))
             if receipt is not None:
+                # #11667 (revue ameesh-cx2) : la décision est verrouillée et
+                # relue ICI, à l'heure réelle ; validité, échéance et
+                # remplacement sont recontrôlés sur cette vue, le reçu est
+                # vérifié contre elle, puis la clôture reste conditionnelle.
+                tx.query("SELECT id FROM agent_mailbox WHERE id = %s FOR UPDATE",
+                         (int(view["id"]),))
+                locked = get(tx, int(view["id"]), max(now, time.time()))
+                if locked is None:
+                    raise DecisionError("decision #%s not found" % decision_id)
+                _device_gate(tx, locked)
+                if (locked["owner"] and locked["owner"] != human
+                        and not validations.can_answer(tx, decision_id, human)):
+                    raise DecisionError("decision #%d is addressed to %s: %s does not "
+                                        "answer it" % (locked["id"], locked["owner"], human))
+                view = locked
                 proof = _sign_receipt(tx, view, text, option, human, receipt, now=now)
             else:
                 proof = _sign(tx, view, text, option, human, key_path=key_path,

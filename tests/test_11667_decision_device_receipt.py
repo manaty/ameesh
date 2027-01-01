@@ -173,6 +173,57 @@ class DeviceAnswerTest(_Device):
             "to_jsonb(%s::float)) WHERE id = %s", (time.time() - 10, late["id"]))
         self.refused("overdue", decisions.get(self.db, late["id"]), "a", "a")
 
+    def _after_early_check(self, change):
+        """Passe le contrôle précoce, puis `change()` avant la transaction :
+        la fenêtre que la revue ameesh-cx2 (#275495) a relevée."""
+        original, calls = decisions._device_gate, []
+
+        def gate(db, view):
+            calls.append(view["id"])
+            original(db, view)
+            if len(calls) == 1:
+                change()
+        return mock.patch.object(decisions, "_device_gate", side_effect=gate), calls
+
+    def test_deadline_crossed_before_the_transaction_is_refused(self):
+        view = self.pending()
+
+        def expire():
+            self.db.execute(
+                "UPDATE agent_mailbox SET payload = jsonb_set(payload, '{decision,due_ts}',"
+                " to_jsonb(%s::float)) WHERE id = %s", (time.time() - 1, view["id"]))
+        patch, calls = self._after_early_check(expire)
+        receipt = self.device.receipt(decision_request(view, "a", "a"))
+        with patch, self.assertRaises(decisions.DeviceAnswerRefused) as ctx:
+            decisions.answer(self.cfg, self.db, view["id"], "a", human=ALICE,
+                             channel="signed", receipt=receipt)
+        self.assertEqual(ctx.exception.code, "overdue")
+        self.assertEqual(len(calls), 2)        # recontrôlé sous verrou
+        self.assertEqual(decisions.get(self.db, view["id"])["state"], "pending")
+        self.assertIsNone(storage.of(self.db).nonces.state(
+            ALICE, receipt["request"]["nonce"]))   # rien n'est consommé
+
+    def test_withdrawn_or_answered_meanwhile_is_refused_without_consuming(self):
+        for name in ("withdraw", "answer"):
+            with self.subTest(name):
+                view = self.pending()
+
+                def concurrent(view=view, name=name):
+                    if name == "withdraw":
+                        decisions.withdraw(self.cfg, self.db, view["id"], requester="orch")
+                    else:
+                        self.device_answer(view, "b", "b")
+                patch, calls = self._after_early_check(concurrent)
+                receipt = self.device.receipt(decision_request(view, "a", "a"))
+                with patch, self.assertRaises(decisions.DeviceAnswerRefused) as ctx:
+                    decisions.answer(self.cfg, self.db, view["id"], "a", human=ALICE,
+                                     channel="signed", receipt=receipt)
+                self.assertEqual(ctx.exception.code, "closed")
+                self.assertIsNone(storage.of(self.db).nonces.state(
+                    ALICE, receipt["request"]["nonce"]))
+                latest = decisions.get(self.db, view["id"])
+                self.assertNotEqual((latest.get("answer") or {}).get("option"), "a")
+
     def test_key_provenance_and_enrollment_decisions_stay_on_the_pc(self):
         view = self.pending(key_provenance=True)
         self.refused("operation", view, "a", "a")
