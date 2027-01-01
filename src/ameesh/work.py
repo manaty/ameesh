@@ -957,7 +957,7 @@ def add(
     #11708 (canon §4) : au plafond de lots ouverts du projet
     (`open_lots_cap`, réglage du canon), la création est refusée sauf
     `cap_exception` (`open_lots_cap.CapException` ou son texte
-    `panne:…`, `nexlink:N`, `owner:N`), dont la preuve est relue puis
+    `panne:…`, `blocked:N`, `owner:N`), dont la preuve est relue puis
     journalisée sur le lot. Refusée, la demande devient une entrée du panier
     de débordement et le `WorkError` la nomme ; les véhicules passent."""
     if (body or "").strip() == "-":
@@ -1385,7 +1385,7 @@ def _create(db: Db, *, title, type="evolution", source="", app="",  # noqa: A002
         open_cap = open_lots_cap.resolve(
             cfg if cfg is not None else getattr(db, "cfg", None), db,
             project=app or "", exception=cap_exception, branch=branch or "",
-            title=title, source=source or "")
+            title=title, source=source or "", body=body or "")
     except open_lots_cap.CapError as exc:
         raise WorkError(str(exc)) from None
 

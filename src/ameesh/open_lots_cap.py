@@ -22,17 +22,24 @@ refusés.
 Au plafond, une création passe seulement avec une **exception typée** dont la
 preuve est relue, puis attachée au journal du lot créé :
 
-* `panne` : une alerte liée (`panne:alert:<app>/<type>/<key>`, ligne de
-  `app_alerts`) ou un incident lié (`panne:incident:<lot>`, lot `bug` ouvert) ;
+* `panne` : une alerte liée (`panne:alert:<app>/<type>/<key>`, ligne
+  ouverte de `app_alerts` du projet) ou un incident lié
+  (`panne:incident:<lot>`, lot `bug` ouvert du projet) ;
   un créateur mécanique de panne (incident CI, empreinte §16, relevé nocturne,
   dérive de déploiement) prouve par sa propre source (`panne_source`), qui
   doit être exactement celle du lot créé ;
-* `blocked` : le lot bloqué d'un autre projet, cité (`blocked:<lot>`, lot
-  encore ouvert d'un projet autre que celui du plafond — le lot Nexlink
-  bloqué du canon §4, sans nom de projet écrit ici, §7) ;
+* `blocked` : le lot bloqué d'un autre projet (`blocked:<lot>`, lot d'un
+  projet autre que celui du plafond, à l'état `blocked` ou `waiting_human` —
+  le lot Nexlink bloqué du canon §4, sans nom de projet écrit ici, §7) ;
 * `owner` : une décision de l'owner signée (`owner:<décision>`, réponse
-  signée, preuve revérifiée, non remplacée). ameesh n'a pas de courrier signé
-  distinct : la décision signée (`ameesh decide`) est ce message.
+  signée, preuve revérifiée, non remplacée, posée sur le projet du plafond).
+  ameesh n'a pas de courrier signé distinct : la décision signée
+  (`ameesh decide`) est ce message.
+
+Une preuve qui existe ne suffit pas (revue #11708) : l'énoncé du lot créé
+(titre ou corps) la cite — `#<lot>`, `#<décision>`, `<app>/<type>/<key>` —,
+comme le canon §4 le demande (« nommées dans l'énoncé avec leur preuve »).
+Une référence sans rapport avec la création ne passe donc pas.
 
 Sans exception, rien n'est créé : la demande entre au **panier de
 débordement** (`work_open_cap_overflow`, une ligne par demande, rejouée sans
@@ -54,6 +61,9 @@ EXCEPTIONS_HELP = (
     "--cap-exception panne:alert:<app>/<type>/<key> | panne:incident:<lot>"
     " (outage) ; blocked:<lot> (blocked lot of another project) ; owner:<decision>"
     " (signed owner decision)")
+
+#: les lots de release par leur source (préparation, passation) : véhicules
+RELEASE_SOURCE_PREFIXES = ("release-preflight:", "release-handoff:")
 
 _LOT = re.compile(r"^#?([0-9]+)$")
 
@@ -115,7 +125,8 @@ def is_vehicle(*, branch="", title="", source="") -> bool:
     if branch and (packet_guard.is_packet_branch(branch)
                    or packet_guard.branch_of(branch).startswith("release/")):
         return True
-    if str(source or "").strip() == "release":
+    source = str(source or "").strip()
+    if source == "release" or source.startswith(RELEASE_SOURCE_PREFIXES):
         return True
     return packet_composition.is_carrier(branch=branch, title=title)
 
@@ -161,15 +172,34 @@ def panne_source(source: str) -> CapException | None:
     return CapException("panne", "source:" + source) if source else None
 
 
+def _cites(statement: str, ref: str, *, number: bool = True) -> bool:
+    """L'énoncé cite la preuve : `#<n>` (numéro entier), sinon le texte tel quel."""
+    statement = str(statement or "")
+    if number:
+        return re.search(r"#%d(?![0-9])" % int(ref), statement) is not None
+    return str(ref) in statement
+
+
+def _require_cited(statement: str, ref: str, label: str, *, number: bool = True) -> None:
+    if not _cites(statement, ref, number=number):
+        raise CapError("cap exception %s: the lot statement (title or body) does not"
+                       " cite %s%s (canon §4: the proof is named in the statement)"
+                       % (label, "#" if number else "", ref))
+
+
 def _lot(db, ident: int) -> dict | None:
     rows = db.query("SELECT id, type, app, state FROM work_items WHERE id = %s",
                     (int(ident),))
     return dict(rows[0]) if rows else None
 
 
-def verify(db, exception: CapException, *, source: str = "", project: str = "") -> str:
-    """Relit la preuve ; rend la ligne de journal du lot, sinon `CapError`."""
+def verify(db, exception: CapException, *, source: str = "", project: str = "",
+           statement: str = "") -> str:
+    """Relit la preuve et son lien avec la création (projet, citation dans
+    l'énoncé `statement`) ; rend la ligne de journal du lot, sinon `CapError`."""
+    from . import work_lifecycle
     kind, ref = exception.kind, exception.ref
+    project = str(project or "").strip()
     if kind == "panne":
         what, _, value = ref.partition(":")
         if what == "source":
@@ -184,6 +214,10 @@ def verify(db, exception: CapException, *, source: str = "", project: str = "") 
             if lot["type"] != "bug" or lot["state"] in CLOSED_STATES:
                 raise CapError("cap exception panne: lot #%s is not an open incident"
                                " (bug)" % value)
+            if str(lot.get("app") or "").strip() != project:
+                raise CapError("cap exception panne: incident #%s is not an outage of"
+                               " project %s" % (value, project))
+            _require_cited(statement, lot["id"], "panne")
             return "outage, linked incident #%d" % int(lot["id"])
         if what == "alert":
             parts = value.split("/", 2)
@@ -191,9 +225,14 @@ def verify(db, exception: CapException, *, source: str = "", project: str = "") 
                 raise CapError("cap exception panne: alert <app>/<type>/<key>")
             rows = db.query(
                 "SELECT app, type, key FROM app_alerts"
-                " WHERE app = %s AND type = %s AND key = %s", tuple(parts))
+                " WHERE app = %s AND type = %s AND key = %s AND resolved_at IS NULL",
+                tuple(parts))
             if not rows:
-                raise CapError("cap exception panne: alert %s not found" % value)
+                raise CapError("cap exception panne: no open alert %s" % value)
+            if parts[0].strip() != project:
+                raise CapError("cap exception panne: alert %s is not an outage of"
+                               " project %s" % (value, project))
+            _require_cited(statement, value, "panne", number=False)
             return "outage, linked alert %s" % value
         raise CapError("cap exception panne: unknown proof %r" % ref)
     if kind == "blocked":
@@ -201,10 +240,13 @@ def verify(db, exception: CapException, *, source: str = "", project: str = "") 
         if lot is None:
             raise CapError("cap exception blocked: lot #%s not found" % ref)
         app = str(lot.get("app") or "").strip()
-        if (not app or app == str(project or "").strip()
-                or lot["state"] in CLOSED_STATES):
-            raise CapError("cap exception blocked: lot #%s is not an open lot of"
-                           " another project" % ref)
+        if not app or app == project:
+            raise CapError("cap exception blocked: lot #%s is not a lot of another"
+                           " project" % ref)
+        if lot["state"] not in (work_lifecycle.BLOCKED, work_lifecycle.WAITING_HUMAN):
+            raise CapError("cap exception blocked: lot #%s is not blocked (state %s)"
+                           % (ref, lot["state"]))
+        _require_cited(statement, lot["id"], "blocked")
         return "blocked lot #%d of project %s" % (int(lot["id"]), app)
     if kind == "owner":
         from . import decisions
@@ -217,6 +259,10 @@ def verify(db, exception: CapException, *, source: str = "", project: str = "") 
         if not str(answer.get("by") or "").startswith("human:"):
             raise CapError("cap exception owner: decision #%s was not answered by a"
                            " human" % ref)
+        if str(view.get("project") or "").strip() != project:
+            raise CapError("cap exception owner: decision #%s does not concern project"
+                           " %s" % (ref, project))
+        _require_cited(statement, ref, "owner")
         ok, why = decisions.verify_proof(db, view)
         if not ok:
             raise CapError("cap exception owner: decision #%s: %s" % (ref, why))
@@ -229,7 +275,7 @@ def verify(db, exception: CapException, *, source: str = "", project: str = "") 
 
 
 def resolve(cfg, db, *, project: str, exception=None, branch="", title="",
-            source="") -> dict | None:
+            source="", body="") -> dict | None:
     """La garde à passer au stockage, ou None (pas de plafond, véhicule).
 
     Une exception fournie est relue ici, avant l'écriture : une preuve qui ne
@@ -244,7 +290,8 @@ def resolve(cfg, db, *, project: str, exception=None, branch="", title="",
         return None
     if isinstance(exception, str):
         exception = parse(exception)
-    proof = (verify(db, exception, source=source, project=project)
+    proof = (verify(db, exception, source=source, project=project,
+                    statement="%s\n%s" % (title or "", body or ""))
              if exception is not None else None)
     return {"project": str(project).strip(), "cap": int(cap),
             "exception": exception.label() if exception is not None else None,

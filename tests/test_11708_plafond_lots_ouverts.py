@@ -205,30 +205,56 @@ class CapTest(PgTestCase):
     # -- les exceptions, seulement avec leur preuve -------------------------
     def test_outage_incident_proof(self):
         lots = self.fill()
-        self.db.execute("UPDATE work_items SET type = 'bug' WHERE id = %s",
-                        (int(lots[0]["id"]),))
-        item = self.lot("correctif de panne",
-                        cap_exception="panne:incident:%d" % int(lots[0]["id"]))
+        ident = int(lots[0]["id"])
+        self.db.execute("UPDATE work_items SET type = 'bug' WHERE id = %s", (ident,))
+        item = self.lot("correctif de panne #%d" % ident,
+                        cap_exception="panne:incident:%d" % ident)
         self.assertIn("open lots cap exception (panne:incident:%d, cap %d): outage,"
-                      " linked incident #%d" % (int(lots[0]["id"]), CAP,
-                                                int(lots[0]["id"])),
+                      " linked incident #%d" % (ident, CAP, ident),
                       self.notes(item["id"]))
         # un lot qui n'est pas un incident ouvert ne prouve rien
         with self.assertRaises(work.WorkError) as caught:
-            self.lot("pas un incident", cap_exception="panne:incident:%d"
-                     % int(lots[1]["id"]))
+            self.lot("pas un incident #%d" % int(lots[1]["id"]),
+                     cap_exception="panne:incident:%d" % int(lots[1]["id"]))
         self.assertIn("not an open incident", str(caught.exception))
+        # revue #11708 : l'incident doit être cité dans l'énoncé
+        with self.assertRaises(work.WorkError) as caught:
+            self.lot("sans rapport", body="correctif #%d0" % ident,
+                     cap_exception="panne:incident:%d" % ident)
+        self.assertIn("does not cite #%d" % ident, str(caught.exception))
+        # ... et être une panne du projet créé
+        other = self.lot("panne ailleurs", app="nexlink", type="bug")
+        with self.assertRaises(work.WorkError) as caught:
+            self.lot("suite de #%d" % int(other["id"]),
+                     cap_exception="panne:incident:%d" % int(other["id"]))
+        self.assertIn("not an outage of project ameesh", str(caught.exception))
+        self.assertEqual(self.count(), CAP + 1)
 
     def test_outage_alert_proof(self):
         self.fill()
         with self.assertRaises(work.WorkError):
-            self.lot("alerte inconnue", cap_exception="panne:alert:ameesh/ci/k1")
+            self.lot("alerte inconnue ameesh/ci/k1",
+                     cap_exception="panne:alert:ameesh/ci/k1")
         self.db.execute(
             "INSERT INTO app_alerts (app, type, key, text, recipient) VALUES"
-            " ('ameesh', 'ci', 'k1', 'rouge', 'pilote')")
-        item = self.lot("alerte connue", cap_exception="panne:alert:ameesh/ci/k1")
+            " ('ameesh', 'ci', 'k1', 'rouge', 'pilote'),"
+            " ('ameesh', 'ci', 'k2', 'rouge', 'pilote'),"
+            " ('nexlink', 'ci', 'k3', 'rouge', 'pilote')")
+        self.db.execute("UPDATE app_alerts SET resolved_at = now() WHERE key = 'k2'")
+        item = self.lot("alerte connue", body="panne ameesh/ci/k1",
+                        cap_exception="panne:alert:ameesh/ci/k1")
         self.assertTrue(any("linked alert ameesh/ci/k1" in note
                             for note in self.notes(item["id"])))
+        # revue #11708 : non citée, résolue ou d'un autre projet : refusée
+        for title, ref, why in (
+                ("sans citation", "ameesh/ci/k1", "does not cite ameesh/ci/k1"),
+                ("résolue ameesh/ci/k2", "ameesh/ci/k2", "no open alert"),
+                ("ailleurs nexlink/ci/k3", "nexlink/ci/k3",
+                 "not an outage of project ameesh")):
+            with self.subTest(ref=ref), \
+                    self.assertRaises(work.WorkError) as caught:
+                self.lot(title, cap_exception="panne:alert:" + ref)
+            self.assertIn(why, str(caught.exception))
 
     def test_mechanical_outage_source_must_be_the_lot_source(self):
         self.fill()
@@ -244,34 +270,59 @@ class CapTest(PgTestCase):
     def test_blocked_nexlink_lot_proof(self):
         lots = self.fill()
         nexlink = self.lot("lot nexlink bloqué", app="nexlink")
-        item = self.lot("déblocage", cap_exception="blocked:%d" % int(nexlink["id"]))
-        self.assertTrue(any("blocked lot #%d of project nexlink" % int(nexlink["id"])
-                            in note
-                            for note in self.notes(item["id"])))
+        ident = int(nexlink["id"])
+        # revue #11708 : un lot ouvert d'un autre projet qui n'est pas bloqué
+        # ne prouve rien
         with self.assertRaises(work.WorkError) as caught:
-            self.lot("même projet", cap_exception="blocked:%d" % int(lots[0]["id"]))
-        self.assertIn("not an open lot of another project", str(caught.exception))
+            self.lot("déblocage de #%d" % ident, cap_exception="blocked:%d" % ident)
+        self.assertIn("is not blocked (state intake)", str(caught.exception))
+        self.db.execute("UPDATE work_items SET state = 'blocked' WHERE id = %s",
+                        (ident,))
+        item = self.lot("déblocage de #%d" % ident, cap_exception="blocked:%d" % ident)
+        self.assertTrue(any("blocked lot #%d of project nexlink" % ident in note
+                            for note in self.notes(item["id"])))
+        # bloqué, mais non cité dans l'énoncé : sans rapport
+        with self.assertRaises(work.WorkError) as caught:
+            self.lot("autre sujet", cap_exception="blocked:%d" % ident)
+        self.assertIn("does not cite #%d" % ident, str(caught.exception))
+        with self.assertRaises(work.WorkError) as caught:
+            self.lot("même projet #%d" % int(lots[0]["id"]),
+                     cap_exception="blocked:%d" % int(lots[0]["id"]))
+        self.assertIn("not a lot of another project", str(caught.exception))
 
     def test_signed_owner_decision_proof(self):
         self.fill()
-        signed = {"id": 77, "state": "answered",
+        signed = {"id": 77, "state": "answered", "project": "ameesh",
                   "answer": {"channel": "signed", "by": "human:owner"}}
-        with mock.patch("ameesh.decisions.get", return_value=signed), \
-                mock.patch("ameesh.decisions.verify_proof", return_value=(True, "")), \
-                mock.patch("ameesh.decisions.require_current", return_value=None):
-            item = self.lot("demande owner", cap_exception="owner:77")
+        current = (mock.patch("ameesh.decisions.verify_proof", return_value=(True, "")),
+                   mock.patch("ameesh.decisions.require_current", return_value=None))
+
+        def attempt(view, title, **kw):
+            with mock.patch("ameesh.decisions.get", return_value=view), \
+                    current[0], current[1]:
+                return self.lot(title, cap_exception="owner:77", **kw)
+
+        item = attempt(signed, "demande owner", body="décision #77")
         self.assertTrue(any("signed decision #77 by human:owner" in note
                             for note in self.notes(item["id"])))
         unsigned = dict(signed, answer={"channel": "chat", "by": "human:owner"})
-        with mock.patch("ameesh.decisions.get", return_value=unsigned), \
-                self.assertRaises(work.WorkError) as caught:
-            self.lot("demande non signée", cap_exception="owner:77")
+        with self.assertRaises(work.WorkError) as caught:
+            attempt(unsigned, "demande non signée #77")
         self.assertIn("no signed answer", str(caught.exception))
+        # revue #11708 : une décision signée sans rapport ne passe pas
+        with self.assertRaises(work.WorkError) as caught:
+            attempt(signed, "autre sujet")
+        self.assertIn("does not cite #77", str(caught.exception))
+        for project in ("nexlink", None):
+            with self.subTest(project=project), \
+                    self.assertRaises(work.WorkError) as caught:
+                attempt(dict(signed, project=project), "demande #77")
+            self.assertIn("does not concern project ameesh", str(caught.exception))
         with mock.patch("ameesh.decisions.get", return_value=signed), \
                 mock.patch("ameesh.decisions.verify_proof",
                            return_value=(False, "key revoked since")), \
                 self.assertRaises(work.WorkError):
-            self.lot("preuve révoquée", cap_exception="owner:77")
+            self.lot("preuve révoquée #77", cap_exception="owner:77")
 
     # -- les véhicules -------------------------------------------------------
     def test_vehicles_are_excluded_from_the_count_and_never_refused(self):
@@ -280,7 +331,11 @@ class CapTest(PgTestCase):
             "INSERT INTO work_items (type, app, title, state, branch, source) VALUES"
             " ('evolution', 'ameesh', 'paquet', 'qa', 'integration/paquet-h-1', ''),"
             " ('evolution', 'ameesh', 'release', 'qa', 'release/2.0.0', ''),"
-            " ('evolution', 'ameesh', 'go', 'intake', NULL, 'release')")
+            " ('evolution', 'ameesh', 'go', 'intake', NULL, 'release'),"
+            " ('evolution', 'ameesh', 'pré', 'intake', NULL,"
+            "  'release-preflight:ameesh:2.0.0'),"
+            " ('evolution', 'ameesh', 'passe', 'intake', NULL,"
+            "  'release-handoff:ameesh:2.0.0')")
         self.assertEqual(open_lots_cap.count_open(self.db, "ameesh"), CAP - 1)
         self.lot("la dixième")
         self.assertTrue(open_lots_cap.is_vehicle(branch="integration/paquet-h-2"))

@@ -711,7 +711,8 @@ def add(db: Db, *, title: str, expected_value: str, value_score: int,
     from . import open_lots_cap
     try:
         open_cap = open_lots_cap.resolve(cfg, db, project=project,
-                                         exception=cap_exception, source=source)
+                                         exception=cap_exception, source=source,
+                                         title=title, body=body or "")
     except open_lots_cap.CapError as exc:
         raise BacklogError(str(exc)) from None
     try:
