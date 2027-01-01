@@ -49,7 +49,9 @@ déclarer une **fenêtre d'observation** — une attente voulue et datée
 (`hold: fenêtre : …`, échéance armée par `--wake-at`) ; jusqu'à l'échéance,
 le débit la range dans `window_waits`, hors `slow_waits`, et `--check` ne
 sort pas 2 : rien n'est actionnable avant. À l'échéance, le hold redevient
-une attente ordinaire et le réveil échu la signale. #6089 : un hold de pilote
+une attente ordinaire et le réveil échu la signale. #11640 : la fenêtre
+posée d'office par la passe de découpage sur un hold sans lot attendu
+(`split hold window:`) vaut celle du pilote, pour ce hold. #6089 : un hold de pilote
 sur un lot que le quorum a validé (il survit à la transition, #5758) est une
 attente `hold_validated`, jamais humaine : au-delà du seuil compté depuis la
 validation (ou un hold reposé depuis), `--check` sort 2. #10167 : le hold de
@@ -2684,6 +2686,15 @@ def build(*, items: Iterable[Mapping[str, Any]],
                         window = None
                     else:
                         window["due_ts"] = due_ts
+            elif (declared is None and rejected_external is None
+                  and (hold.get("pilot") or self_hold)
+                  and _decoupage_project(item) is not None):
+                # #11640 : la fenêtre datée d'office par la passe de découpage
+                # (hold sans lot attendu, jusqu'à la prochaine tâche de
+                # sous-usage) vaut celle du pilote, pour ce hold seulement.
+                window, due_ts = _split_hold_window(hold, lot_events)
+                if window is not None:
+                    window["due_ts"] = due_ts
             device = match_device(note, devices)
             versions = _versions(note)
             version = max(versions) if versions else None
@@ -3900,6 +3911,31 @@ def build(*, items: Iterable[Mapping[str, Any]],
 
 
 # -- capacité (#3256 B) ------------------------------------------------------
+
+def _split_hold_window(hold: Mapping[str, Any],
+                       events: Iterable[Mapping[str, Any]]
+                       ) -> tuple[dict | None, float | None]:
+    """#11640 : `(fenêtre, échéance)` posée d'office sur ce hold de découpage
+    par `file_decoupage.date_hold` (dernière marque `split hold window:` de
+    la clé du hold, échéance de son réveil), sinon `(None, None)`. Un réveil
+    livré ou annulé depuis ne retire pas la marque : l'échéance passée rend le
+    hold à l'attente ordinaire, comme une fenêtre du pilote."""
+    from .file_decoupage import HOLD_WINDOW_NOTE_PREFIX, hold_key
+    wanted = "%s %s " % (HOLD_WINDOW_NOTE_PREFIX, hold_key(dict(hold)))
+    found = None
+    for event in events or ():
+        text = str(event.get("note") or "").strip()
+        if text.startswith(wanted):
+            found = text
+    if found is None:
+        return None, None
+    due_ts = parse_wake_due(found)
+    if due_ts is None:
+        return None, None
+    motif = _PROGRAMMED.sub("", found[len(HOLD_WINDOW_NOTE_PREFIX):]).strip()
+    motif = motif.split(" ", 1)[1] if " " in motif else motif
+    return {"motif": motif, "due": _iso(due_ts), "automatic": True}, due_ts
+
 
 def _decoupage_project(lot: Mapping[str, Any]) -> str | None:
     """#3256 : le projet d'un lot de découpage, lu à sa `source`
