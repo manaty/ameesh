@@ -1532,6 +1532,10 @@ def record_decision_commit(db, sha, *, harness, host, families, lot,
     valid, why = decisions.verify_proof(db, view)
     if not valid:
         raise ProvenanceError("invalid decision proof: %s" % why)
+    try:
+        decisions.require_current(db, view)
+    except decisions.DecisionError as exc:
+        raise ProvenanceError(str(exc)) from exc
     selected = option_of_signed_answer(view)
     options = [o for o in view.get("options") or () if o.get("key") == selected]
     if len(options) != 1:

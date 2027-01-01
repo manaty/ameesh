@@ -42,6 +42,7 @@ class DecisionProvenanceTest(unittest.TestCase):
         self.patches = [patch("ameesh.review_provenance.storage.of", return_value=self.ops),
                         patch("ameesh.decisions.get", side_effect=lambda *a: self.view),
                         patch("ameesh.decisions.verify_proof", return_value=(True, "valid")),
+                        patch("ameesh.decisions.supersession_event", return_value=None),
                         patch("ameesh.review_provenance.resolve_commit", side_effect=lambda sha, **kw: sha),
                         patch("ameesh.review_lot.family_of", side_effect=lambda h, f: h if h == "codex" else "")]
         for p in self.patches: p.start(); self.addCleanup(p.stop)
@@ -73,5 +74,22 @@ class DecisionProvenanceTest(unittest.TestCase):
         self.view = copy.deepcopy(VIEW)
         self.view["question"] += " " + "f" * 40
         with self.assertRaises(prov.ProvenanceError): self.record()
+
+    def test_signed_replacement_refuses_old_authority_without_writing(self):
+        replacement = {"id": 275999, "state": "answered", "needs_signature": True,
+                       "supersedes": 275305, "supersedes_option": "a",
+                       "options": [{"key": "a", "label": "Oui"}],
+                       "answer": {"channel": "signed", "option": "a", "text": "a",
+                                  "by": "human:smichea", "ts": 1000,
+                                  "proof": {"approval_id": 2000}}}
+        event = {"superseded_by": 275999, "person": "human:smichea",
+                 "occurred_at": "1970-01-01T00:16:40+00:00",
+                 "proof": replacement["answer"]["proof"]}
+        self.view["superseded_by"] = 275999
+        with patch("ameesh.decisions.supersession_event", return_value=event), \
+             patch("ameesh.decisions.get", side_effect=lambda db, key: self.view if key == 275305 else replacement):
+            with self.assertRaisesRegex(prov.ProvenanceError, "superseded by decision #275999"):
+                self.record()
+        self.assertEqual(self.ops.rows, {})
 
 if __name__ == "__main__": unittest.main()
