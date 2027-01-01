@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """#8119 — pourquoi la prise automatique (L165) n'a pas pris un lot, et
-l'échéance d'une heure.
+l'échéance de dix minutes (#11709 ; le journal et l'historique gardent une
+heure).
 
 Le constat du 22/11 : des lots et des paniers sont restés sans assigné six à
 onze heures pendant que la plupart des agents dormaient au motif « feuille de
@@ -11,10 +12,10 @@ l'ordre où le pilote les pose :
   tenue par un lot en cours, hold de pilote, décision, exécutant externe,
   classe sensible sans autre famille, capacité, équipe, agent endormi,
   agent occupé, plafond §4, budget, hôte fermé, ou prêt (le cas anormal) ;
-* **que faire** — un élément démarrable sans assigné depuis plus d'une heure
-  alors que des agents éligibles dorment réveille ces agents (la passe de
-  prise le prend ensuite) ; s'il reste unprenable, le pilote reçoit un
-  courrier d'information qui nomme le motif.
+* **que faire** — un élément démarrable sans assigné depuis plus de dix
+  minutes alors que des agents éligibles dorment réveille ces agents (la
+  passe de prise le prend ensuite) ; s'il reste unprenable, le pilote reçoit
+  un courrier d'information qui nomme le motif.
 
 Le journal lui-même est écrit sur le lot (`take refusal: …`), une note par
 heure au plus : il se lit avec `ameesh work show <lot>`, sans table neuve. Le
@@ -35,9 +36,13 @@ from . import work_lifecycle as lifecycle
 REFUSAL_PREFIX = "take refusal:"
 #: préfixe du motif de levée d'un sommeil par l'échéance
 DEADLINE_PREFIX = "take deadline:"
-#: échéance : un élément démarrable sans assigné depuis plus d'une heure alors
-#: que des agents éligibles dorment est pris automatiquement
-TAKE_DEADLINE_S = 3600.0
+#: échéance : un élément démarrable sans assigné depuis plus de dix minutes
+#: alors que des agents éligibles dorment est pris automatiquement (#11709 :
+#: l'hôte ne reste plus éveillé une heure pour un lot qu'un agent endormi
+#: pouvait prendre)
+TAKE_DEADLINE_S = 600.0
+#: âge minimal d'une attente pour être journalisée ou reconstituée : une heure
+REFUSAL_MIN_AGE_S = 3600.0
 #: une note de refus par élément et par heure au plus (motif démarrable)
 JOURNAL_WINDOW_S = 3600.0
 #: #11657 : un motif de blocage inchangé n'est rappelé qu'une fois par 24 h
@@ -502,7 +507,7 @@ def explain(cfg, db, *, now: float | None = None, listing: list | None = None,
 
 
 def journal(cfg, db, *, now: float | None = None, listing: list | None = None,
-            dry_run: bool = False, min_age: float = TAKE_DEADLINE_S) -> list[dict]:
+            dry_run: bool = False, min_age: float = REFUSAL_MIN_AGE_S) -> list[dict]:
     """Écrit le journal des refus des éléments sans assigné depuis `min_age`,
     une note par heure et par élément pour un motif démarrable, par 24 h pour
     un motif de blocage inchangé (#11657), tout de suite si le motif change ;
@@ -882,7 +887,7 @@ def _episode_reason(item: dict, episode: dict, lots: list[dict],
 
 
 def history(cfg, db, *, since: float, until: float | None = None,
-            min_wait: float = TAKE_DEADLINE_S) -> list[dict]:
+            min_wait: float = REFUSAL_MIN_AGE_S) -> list[dict]:
     """Les attentes sans assigné d'une période, reconstituées depuis le journal.
 
     Le journal vivant (`explain`) ne voit que l'état courant : un lot resté
@@ -941,7 +946,7 @@ def _moment(ts: float) -> str:
 
 def journal_history(cfg, db, *, now: float | None = None,
                     window: float = HISTORY_WINDOW_S,
-                    min_wait: float = TAKE_DEADLINE_S) -> list[dict]:
+                    min_wait: float = REFUSAL_MIN_AGE_S) -> list[dict]:
     """Rattrapage au démarrage : note les attentes historiques une fois.
 
     Un élément encore sans assigné est déjà couvert par `journal` ; seuls les

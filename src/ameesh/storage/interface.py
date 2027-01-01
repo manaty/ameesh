@@ -3593,7 +3593,9 @@ class WorkItems(Domain):
         ``state`` — réduits aux seuls champs utiles : ``id``, ``state``,
         ``assignee``, ``type``, ``planned_start``, ``wake_ts``, ``wake_claim_ts``,
         ``external_claim_session`` (#10759 : revendications du réveil),
-        ``updated_ts``, ``activity_ts``), ou None quand la lecture est
+        ``updated_ts``, ``activity_ts``, ``started_ts``, ``assigned_ts``,
+        ``holder_ts``, ``branch`` — #11709 : la preuve de travail de
+        `dormant`), ou None quand la lecture est
         tronquée : une liste
         peut alors l'être, et une lecture partielle ne prouve jamais qu'un
         hôte est au repos. La borne porte sur les lots non terminaux pour la
@@ -3647,6 +3649,7 @@ class WorkItems(Domain):
                 row.get("id") for row in open_rows
                 if row.get("id") is not None and not isinstance(row.get("id"), bool)
             ]) if open_rows else {})
+            evidence = self.dormancy_evidence(open_rows) if open_rows else {}
 
             def activity_ts(row, times=times):
                 ident = row.get("id")
@@ -3656,7 +3659,7 @@ class WorkItems(Domain):
                 # dernière mise à jour compte, jamais le repos.
                 return times.get(int(ident), row.get("updated_ts"))
 
-            def reduced(row, planned=planned):
+            def reduced(row, planned=planned, evidence=evidence):
                 ident = row.get("id")
                 entry = {key: row.get(key) for key in
                          ("id", "state", "assignee", "type", "wake_ts",
@@ -3671,6 +3674,17 @@ class WorkItems(Domain):
                     if key is not None and key in planned:
                         entry["planned_start"] = planned[key]
                 entry["activity_ts"] = activity_ts(row)
+                # #11709 : la preuve de travail lue dans le journal et le
+                # grand livre, comme la projection PostgreSQL agrégée.
+                key = None
+                if ident is not None and not isinstance(ident, bool):
+                    try:
+                        key = int(ident)
+                    except (TypeError, ValueError):
+                        key = None
+                proof = evidence.get(key) or {}
+                for name in ("started_ts", "assigned_ts", "holder_ts", "branch"):
+                    entry[name] = proof.get(name)
                 return entry
 
             out[name] = {
@@ -3678,6 +3692,87 @@ class WorkItems(Domain):
                     (float(ts) for ts in (activity_ts(row) for row in rows)
                      if ts is not None), default=None),
                 "open": (None if truncated else [reduced(row) for row in open_rows]),
+            }
+        return out
+
+    def dormancy_evidence(self, rows: Sequence[dict]) -> dict[int, dict]:
+        """#11709 : la preuve de travail de `unstarted.dormant`, par lot.
+
+        ``rows`` porte au moins ``id``, ``assignee``, ``started_ts`` et
+        ``branch`` (les lignes ouvertes de ``items``). Rend ``{id:
+        {started_ts, assigned_ts, holder_ts, branch}}`` : ``assigned_ts`` est
+        la plus récente ligne de journal commençant par un préfixe
+        d'attribution (`ASSIGN_NOTE_PREFIXES`), ``holder_ts`` la plus récente
+        ligne dont l'auteur est l'assigné, vide ou ``UNKNOWN_ACTOR``, ou le
+        dernier tour de l'assigné sur ce lot dans le grand livre
+        (`turn_costs.work_item_lines`, `at_ts`). Même règle que la projection
+        agrégée PostgreSQL.
+
+        Lecture DÉRIVÉE (pas une opération du contrat médié) : le repli lit
+        ``events`` une fois par lot et ``turn_costs.work_item_lines`` une fois
+        pour tous les lots."""
+        from . import of as storage_of
+        wanted: list[int] = []
+        by_id: dict[int, dict] = {}
+        for row in rows or ():
+            if not isinstance(row, dict):
+                continue
+            ident = row.get("id")
+            if ident is None or isinstance(ident, bool):
+                continue
+            try:
+                ident = int(ident)
+            except (TypeError, ValueError):
+                continue
+            wanted.append(ident)
+            by_id[ident] = row
+        if not wanted:
+            return {}
+        ids = sorted(set(wanted))
+        assignees = {ident: str(by_id[ident].get("assignee") or "").strip()
+                     for ident in ids}
+        turns: dict[int, list[float]] = {}
+        for line in storage_of(self.db).turn_costs.work_item_lines(ids) or ():
+            try:
+                ident = int(line.get("work_item_id"))
+            except (TypeError, ValueError):
+                continue
+            if ident not in assignees:
+                continue
+            if str(line.get("agent") or "").strip() != assignees[ident]:
+                continue
+            at = line.get("at_ts")
+            if at is None or isinstance(at, bool):
+                continue
+            try:
+                turns.setdefault(ident, []).append(float(at))
+            except (TypeError, ValueError):
+                continue
+        out: dict[int, dict] = {}
+        for ident in ids:
+            row = by_id[ident]
+            assignee = assignees[ident]
+            assigned = None
+            holder: list[float] = []
+            for event in self.events(ident, None) or ():
+                stamp = event.get("created_ts")
+                if stamp is None or isinstance(stamp, bool):
+                    continue
+                try:
+                    stamp = float(stamp)
+                except (TypeError, ValueError):
+                    continue
+                if str(event.get("note") or "").startswith(ASSIGN_NOTE_PREFIXES):
+                    assigned = stamp if assigned is None else max(assigned, stamp)
+                author = str(event.get("actor") or "").strip()
+                if not author or author == UNKNOWN_ACTOR or author == assignee:
+                    holder.append(stamp)
+            holder.extend(turns.get(ident, ()))
+            out[ident] = {
+                "started_ts": row.get("started_ts"),
+                "assigned_ts": assigned,
+                "holder_ts": max(holder) if holder else None,
+                "branch": row.get("branch"),
             }
         return out
 
@@ -4017,6 +4112,41 @@ class WorkItems(Domain):
         retour manuel §4 : `intake` ou `build`), relu dans la transaction qui
         écrit. Branche, tête de branche et jalons ne sont pas touchés ; L40 :
         la délégation en cours est annulée."""
+
+    @abc.abstractmethod
+    def unstarted_lots(self, *, now: float, threshold_s: float,
+                       limit: int = 1000) -> list[dict]:
+        """#11709 : les lots `intake` attribués à un agent (non humain) et
+        jamais démarrés depuis `threshold_s` — candidats au retour à la file
+        par le balayage (`unstarted.sweep`).
+
+        Rend, du plus ancien au plus récent : `id`, `state`, `assignee`,
+        `type`, `branch`, `planned_start` (jour ISO), `wake_ts`, `title`,
+        `package_id`, `created_ts`, `updated_ts`, et la preuve de travail
+        `started_ts` (début mesuré du lot), `assigned_ts` (dernière note
+        d'attribution), `holder_ts` (dernière ligne de l'assigné, d'un auteur
+        vide/`inconnu`, ou dernier tour de son grand livre). La borne âge et
+        les filtres bon marché (état, assigné, type, branche, exécutant
+        externe, date planifiée, réveil) sont la même règle que `dormant` ;
+        les holds, attentes déclarées et l'état de l'agent sont relus par
+        l'appelant. Lecture pure, sans verrou."""
+        raise NotImplementedError
+
+    @abc.abstractmethod
+    def unassign_unstarted(self, item_id: int, *, current: str, note: str,
+                           actor: str, now: float,
+                           threshold_s: float) -> dict | None:
+        """#11709 : rend à la file un lot d'intake dormant, sous le verrou de
+        sa ligne : l'état, l'assigné `current`, le type, la branche, la date
+        planifiée, le réveil et l'âge de la preuve de travail sont relus dans
+        la transaction qui écrit ; aucun début, aucune note de l'assigné et
+        aucun tour de sa session ne doit être plus récent que `threshold_s`.
+        None si l'une des conditions ne tient plus (lot réattribué, sorti
+        d'`intake`, branche posée, preuve récente) : rien n'est écrit.
+        L'assignation est retirée, la délégation en cours annulée et `note`
+        (préfixée de `RETURNED_NOTE`, avec `(before: …)` par l'appelant) part
+        dans la même transaction — comme `unassign` borné à `intake`."""
+        raise NotImplementedError
 
     @abc.abstractmethod
     def unassign_surplus(self, item_id: int, *, current: str, marker: str,
