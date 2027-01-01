@@ -23,7 +23,7 @@ from unittest import mock
 from ameesh import file_decoupage as fd
 from ameesh import mechanics, packet_candidates, registry, work
 
-from .support import PgTestCase
+from .support import PgTestCase, legacy_split
 from .test_4610_sleep_work_mail import agent
 
 SETTINGS = mechanics.QueueFill(repos_part=0.20, repos_s=1800, wake_mail_s=7200)
@@ -64,9 +64,7 @@ class SleepAuthorRefusalTest(PgTestCase):
 
     def exhausted_split(self):
         self.run_pass(0)
-        self.run_pass(1800)
-        split = int(self.db.query("SELECT id FROM work_items WHERE source = %s",
-                                  ("file-decoupage:ameesh",))[0]["id"])
+        split = legacy_split(self.db)  # #11707 : lot d'avant la règle
         work.note(self.db, split, "roadmap: épuisée ameesh (test)", actor="pilote")
         return split
 

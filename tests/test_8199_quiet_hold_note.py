@@ -116,10 +116,11 @@ class QuietCapacityTest(_SplitBase):
     def test_a_recent_hold_note_does_not_mute_the_split_alert(self):
         # Témoin de l'auditeur : 49 h, `hold:` il y a 10 min, 0 lot
         # démarrable, 20 % au repos → l'alerte sort (aucune avant #8199).
+        # #11707 (canon §4) : sans travail qui attend, plus d'alerte ; la
+        # mesure du lot ignore toujours la note `hold:`.
         self.note("hold: fenêtre du paquet, rien à découper")
         cap = self.capacity()
-        self.assertEqual(len(cap["alerts"]), 1)
-        self.assertIn("sans mouvement", cap["alerts"][0]["gesture"])
+        self.assertEqual(cap["alerts"], [])
         entry = cap["projects"][0]["decoupage"]
         self.assertAlmostEqual(entry["age_s"], 49 * H, delta=5)
         self.assertAlmostEqual(entry["quiet_s"], 49 * H, delta=5)
@@ -161,8 +162,7 @@ class ObservationWindowTest(unittest.TestCase):
     def test_an_expired_window_does_not_silence_the_fallback(self):
         now = time.time()
         cap = self.capacity(now, window_waits=self.window(now, due=now - 60))
-        self.assertEqual(len(cap["alerts"]), 1)
-        self.assertIn("sans mouvement", cap["alerts"][0]["gesture"])
+        self.assertEqual(cap["alerts"], [])  # #11707 : plus de repli
         self.assertNotIn("window", cap["projects"][0]["decoupage"])
 
     def test_a_startable_lot_still_alerts_during_a_window(self):
@@ -254,64 +254,6 @@ class ReadWindowTest(PgTestCase):
         self.assertAlmostEqual(project["decoupage"]["window"]["due_ts"],
                                self.due, delta=61)
         self.assertEqual(report["totals"]["capacity_alerts"], 0)
-
-
-class FallbackWindowTest(PgTestCase):
-    """Le remplissage de file ne relance pas l'auditeur pendant la fenêtre."""
-
-    def setUp(self) -> None:
-        super().setUp()
-        from ameesh import mechanics
-        from .test_3256_file_decoupage import agent as fd_agent
-        self.fd_agent = fd_agent
-        self.settings = mechanics.QueueFill(repos_part=PART, repos_s=REPOS)
-        self.state: dict = {}
-        self.t0 = time.time()
-        for name in ("pilote", "dev0", "dev1", "devb0", "devb1", "devb2"):
-            registry.upsert(self.db, name, harness="deepseek",
-                            host=self.cfg.host, cwd=self.tmp)
-        self.db.execute("UPDATE agent_registry SET responsible = 'human:alice'")
-        pilots = mock.patch("ameesh.alert_briefs.project_pilots",
-                            return_value=["pilote"])
-        pilots.start()
-        self.addCleanup(pilots.stop)
-
-    def listing(self) -> list[dict]:
-        return ([self.fd_agent("dev0"), self.fd_agent("dev1"),
-                 self.fd_agent("devb0", idle=False),
-                 self.fd_agent("devb1", idle=False),
-                 self.fd_agent("devb2", idle=False),
-                 self.fd_agent("auditeur", roles=["auditeur"])])
-
-    def run_pass(self, offset: float, listing=None) -> list[dict]:
-        return fd.run(None, self.db, now=self.t0 + offset, state=self.state,
-                      listing=self.listing() if listing is None else listing,
-                      canons=[], settings=self.settings)
-
-    def test_a_dated_window_holds_the_fallback_until_its_due(self):
-        listing = self.listing()
-        self.run_pass(0, listing)
-        self.run_pass(1800, listing)
-        split = int(self.db.query(
-            "SELECT id FROM work_items WHERE source = %s",
-            (SPLIT,))[0]["id"])
-        due = self.t0 + 1800 + 3700 + 3600
-        self.db.execute(
-            "INSERT INTO work_item_events"
-            " (work_item_id, state, note, actor, created_at)"
-            " VALUES (%s, 'build', %s, 'human:owner', to_timestamp(%s))",
-            (split,
-             "hold: fenêtre : attendre la découpe (due %s)" % utc_text(due),
-             self.t0 + 1800))
-        out = self.run_pass(1800 + 3700, listing)
-        self.assertNotIn("fallback", [gesture["kind"] for gesture in out])
-        mails = self.db.query(
-            "SELECT recipient FROM agent_mailbox WHERE work_item_id = %s",
-            (str(split),))
-        self.assertEqual(mails, [])
-        # À l'échéance, le repli reprend son cours.
-        out = self.run_pass(1800 + 3700 + 3600 + 1, listing)
-        self.assertIn("fallback", [gesture["kind"] for gesture in out])
 
 
 if __name__ == "__main__":

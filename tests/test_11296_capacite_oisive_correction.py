@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""#11296 — capacité oisive et forfait sous-utilisé déclenchent une correction.
+"""#11296 — capacité oisive et forfait sous-utilisé (tâche retirée en #11707).
 
 Constat du 28/12 : claude/primaire à 27 % de sa fenêtre 7 j, quatre agents
 d'exécution sans lot démarrable, et la feuille de route d'ameesh déclarée
@@ -7,13 +7,9 @@ d'exécution sans lot démarrable, et la feuille de route d'ameesh déclarée
 le détectait (`plan_underused`, `idle_capacity`, `roadmap_exhausted`) sans
 rien corriger.
 
-Témoins :
-* forfait sous-utilisé + agents au repos + lots réservés → UNE tâche bornée
-  « produire N lots démarrables » au pilote par fenêtre de forfait et par
-  projet ; une fenêtre nouvelle la renvoie, aucune jauge sous-utilisée non ;
-* la note d'épuisement est refusée (une fois par note) tant qu'un lot
-  d'intake sans preneur existe, et `roadmap_exhausted` n'est pas émis ; un
-  projet dont les lots d'intake ont tous un preneur garde l'alerte.
+Témoins depuis #11707 (canon §4) : ni tâche bornée au pilote ni refus de la
+note d'épuisement ; l'alerte `roadmap_exhausted` part et nomme les lots
+réservés ; un projet dont les lots d'intake ont tous un preneur la garde.
 """
 from __future__ import annotations
 
@@ -23,7 +19,7 @@ from unittest import mock
 
 from ameesh import file_decoupage as fd, mechanics, registry, work
 
-from .support import PgTestCase
+from .support import PgTestCase, legacy_split
 
 SETTINGS = mechanics.QueueFill(repos_part=0.20, repos_s=1800)
 
@@ -41,31 +37,6 @@ def plan_alert(*, reset=1_900_000_000.0, gauge="seven_day", used=0.27):
     return {"type": "plan_underused", "harness": "claude", "account": "primaire",
             "gauge": gauge, "resets_at": reset, "value": round(100 * (1 - used)),
             "used": used, "idle_agents": ["dev0", "dev1"]}
-
-
-class UnclaimedIntakeTest(unittest.TestCase):
-    def test_only_lots_without_a_mesh_taker_count(self):
-        lots = [
-            {"id": 1, "state": "intake", "app": "ameesh"},  # libre
-            {"id": 2, "state": "intake", "app": "ameesh", "assignee": "dev0"},
-            {"id": 3, "state": "intake", "app": "ameesh", "assignee": "bureau",
-             "external_executor": "bureau"},
-            {"id": 4, "state": "intake", "app": "ameesh",
-             "branch": "integration/paquet-h-20261228-01"},
-            {"id": 5, "state": "intake", "app": "ameesh",
-             "source": "file-decoupage:ameesh"},
-            {"id": 6, "state": "in_progress", "app": "ameesh"},
-            {"id": 7, "state": "intake", "app": "nexlink"},
-            {"id": 8, "state": "intake", "app": "ameesh"},
-        ]
-        got = [int(l["id"]) for l in fd.unclaimed_intake(lots, "ameesh", exclude=(8,))]
-        self.assertEqual(got, [1, 3])
-
-    def test_window_key_names_every_gauge_and_its_reset(self):
-        key = fd.underuse_window_key([plan_alert(reset=200.5),
-                                      plan_alert(gauge="five_hour", reset=100.0)])
-        self.assertEqual(key, "claude/primaire/five_hour@100,"
-                              "claude/primaire/seven_day@200")
 
 
 class UnderuseCorrectionTest(PgTestCase):
@@ -96,14 +67,8 @@ class UnderuseCorrectionTest(PgTestCase):
                       canons=[], settings=SETTINGS)
 
     def make_split(self):
-        self.plan_saved, self.plan = self.plan, []
-        self.assertEqual(self.run_pass(0), [])
-        out = self.run_pass(1800)
-        self.assertEqual([g["kind"] for g in out], ["split"])
-        self.plan = self.plan_saved
-        rows = self.db.query("SELECT id FROM work_items WHERE source = %s",
-                             ("file-decoupage:ameesh",))
-        return int(rows[0]["id"])
+        # #11707 : le module n'ouvre plus de découpage ; lot d'avant la règle
+        return legacy_split(self.db)
 
     def reserved_lot(self, title):
         """Un lot réservé à l'exécuteur externe `bureau` (non démarrable par un
@@ -124,46 +89,21 @@ class UnderuseCorrectionTest(PgTestCase):
     def kinds(self, out):
         return [g["kind"] for g in out]
 
-    def test_the_28_12_situation_wakes_the_pilot_once(self):
-        split = self.make_split()
-        reserved = [self.reserved_lot("geste bureau A"),
-                    self.reserved_lot("geste bureau B")]
-        work.note(self.db, split, "roadmap: épuisée ameesh — gestes bureau seuls",
-                  actor="pilote")
-        out = self.run_pass(1900)
-        kinds = self.kinds(out)
-        self.assertIn("underuse_task", kinds)
-        self.assertIn("exhaustion_refused", kinds)
-        task = next(g for g in out if g["kind"] == "underuse_task")
-        self.assertEqual(task["count"], 2)
-        refused = next(g for g in out if g["kind"] == "exhaustion_refused")
-        self.assertEqual(refused["unclaimed"], reserved)
-        bodies = [m["body"] for m in self.mails()]
-        self.assertEqual(len(bodies), 2, bodies)
-        self.assertTrue(any("produire 2 lot(s) démarrable(s)" in b for b in bodies))
-        self.assertTrue(any("#%d" % reserved[0] in b for b in bodies))
-        # Une seule fois : ni la passe suivante, ni la même fenêtre plus tard.
-        for offset in (2000, 4000, 9000):
-            out = self.run_pass(offset)
-            self.assertNotIn("underuse_task", self.kinds(out))
-            self.assertNotIn("exhaustion_refused", self.kinds(out))
-        self.assertEqual(len(self.mails()), 2)
-        # `roadmap_exhausted` n'est pas émis tant que les lots réservés attendent.
-        self.assertEqual(fd.exhausted_alerts(self.db, self.listing()), [])
-
-    def test_a_new_plan_window_sends_a_new_task(self):
+    def test_the_28_12_situation_sends_no_task_since_11707(self):
         split = self.make_split()
         self.reserved_lot("geste bureau A")
-        out = self.run_pass(1900)
-        self.assertEqual(self.kinds(out), ["underuse_task"])
-        self.assertEqual(self.kinds(self.run_pass(2000)), [])
-        self.plan = [plan_alert(reset=1_900_604_800.0)]
-        self.assertEqual(self.kinds(self.run_pass(3000)), ["underuse_task"])
-        notes = [r["note"] for r in self.db.query(
-            "SELECT note FROM work_item_events WHERE work_item_id = %s"
-            " ORDER BY id", (split,))
-            if r["note"].startswith(fd.UNDERUSE_NOTE_PREFIX)]
-        self.assertEqual(len(notes), 2, notes)
+        self.reserved_lot("geste bureau B")
+        work.note(self.db, split, "roadmap: épuisée ameesh — gestes bureau seuls",
+                  actor="pilote")
+        for offset in (1900, 4000, 9000):
+            kinds = self.kinds(self.run_pass(offset))
+            self.assertNotIn("underuse_task", kinds)
+            self.assertNotIn("exhaustion_refused", kinds)
+        self.assertEqual(self.mails(), [])
+        # L'owner reçoit `roadmap_exhausted`, qui nomme les lots réservés.
+        alerts = fd.exhausted_alerts(self.db, self.listing())
+        self.assertEqual([a["type"] for a in alerts], ["roadmap_exhausted"])
+        self.assertIn("reserved for external executor bureau", alerts[0]["detail"])
 
     def test_no_underused_plan_no_task(self):
         self.make_split()

@@ -2360,11 +2360,8 @@ def exhausted_alerts(db, listing: list) -> list:
                                             exclude=(int(split["id"]),))
         except Exception:  # noqa: BLE001 - le détail ne retient pas l'alerte
             count, reasons = 0, ""
-        # #11296 (2) : pas d'alerte d'épuisement tant qu'un lot d'intake sans
-        # preneur existe (le pilote en reçoit la tâche, `refuse_exhaustion`).
-        if lots is not None and unclaimed_intake(lots, project,
-                                                 exclude=(int(split["id"]),)):
-            continue
+        # #11707 : la tâche `refuse_exhaustion` (#11296) est retirée ; l'alerte
+        # part même si des lots d'intake attendent sans preneur, et les nomme.
         if count:
             action = ("Action: %d lot(s) in intake are not started (%s): unblock "
                       "or assign them, add a decision (ameesh decide), or close #%d"
@@ -2433,8 +2430,8 @@ def plan_alerts(db, listing: list, canons, *, canon_error: str | None = None) ->
     return out
 
 # --------------------------------------------------------------------------
-# #11296, #11577 : lots d'intake sans preneur, revue d'un hold de découpage
-# (#11707 : la tâche de sous-usage et le refus d'épuisement sont retirés)
+# #11577 : revue d'un hold de découpage (#11707 : la tâche de sous-usage,
+# le refus d'épuisement et les lots d'intake sans preneur de #11296 sont retirés)
 # --------------------------------------------------------------------------
 
 #: #11577 : marque, sur le lot de découpage, de la revue de hold envoyée au
@@ -2448,33 +2445,6 @@ HOLD_REVIEW_STATE_KEY = "split_hold_waited"
 #: réveil armé à l'heure où la tâche de sous-usage peut repartir. Le débit la
 #: lit comme une fenêtre d'observation du pilote (#4235).
 HOLD_WINDOW_NOTE_PREFIX = "split hold window:"
-def unclaimed_intake(lots: list, project: str, *, exclude=()) -> list:
-    """#11296 : les lots d'intake de `project` qu'aucun agent du mesh ne
-    démarrera de lui-même : sans assignee, ou réservés à un exécuteur externe
-    (bureau, root, owner). Hors suivis (#8194), véhicules de paquet (#10969),
-    sentinelles de découpage et `exclude` (le lot de découpage). Un lot
-    d'intake déjà confié à un agent du mesh a son preneur : il ne rend pas la
-    feuille de route « non épuisée ». Rend les lots triés par id."""
-    from . import projects as projects_mod
-    skip = {int(i) for i in exclude}
-    out = []
-    for lot in lots or ():
-        try:
-            ident = int(lot["id"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if (ident in skip or lot.get("state") != lifecycle.REQUESTED
-                or lifecycle.is_follow_up(lot) or is_packet_vehicle(lot)
-                or is_sentinel_source(lot.get("source"))
-                or projects_mod.lot_project(lot) != project):
-            continue
-        external = str(lot.get("external_executor") or "").strip()
-        assignee = str(lot.get("assignee") or "").strip()
-        if external or not assignee:
-            out.append(lot)
-    return sorted(out, key=lambda lot: int(lot["id"]))
-
-
 def _task_pilots(db, project: str, split: dict, *, listing=(), cfg=None,
                  canons=None) -> list:
     """Les pilotes du projet (`alert_briefs.project_pilots`), repli sur

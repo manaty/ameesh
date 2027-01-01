@@ -49,32 +49,6 @@ class DecoupagePiloteTest(_Lots):
             "SELECT note FROM work_item_events WHERE work_item_id = %s ORDER BY id",
             (int(lot),))]
 
-    def test_le_pilote_avec_un_lot_non_demarre_recoit_le_decoupage(self):
-        self.lot("lot du pilote", app="ameesh", assignee="pilote")
-        self.run_pass(0)
-        out = self.run_pass(1800)
-        self.assertEqual([g["kind"] for g in out], ["split"])
-        self.assertNotIn("assign_error", out[0])
-        lot = self.split()
-        self.assertEqual(lot["assignee"], "pilote")
-        self.assertFalse([n for n in self.notes(lot["id"]) if "team queue" in n],
-                         self.notes(lot["id"]))
-        self.assertFalse([c for c in self.courriers() if c["recipient"] == "pilote"])
-
-    def test_un_refus_d_attribution_est_dit_au_pilote(self):
-        with mock.patch.object(work, "assign", side_effect=work.WorkError("pilote arrêté")):
-            self.run_pass(0)
-            out = self.run_pass(1800)
-        self.assertIn("pilote arrêté", out[0]["assign_error"])
-        lot = self.split()
-        self.assertIsNone(lot["assignee"])
-        mails = [c for c in self.courriers() if c["recipient"] == "pilote"]
-        self.assertEqual(len(mails), 1, mails)
-        self.assertEqual(str(mails[0]["work_item_id"]), str(lot["id"]))
-        self.assertIn("pilote arrêté", mails[0]["body"])
-        self.assertTrue([n for n in self.notes(lot["id"]) if "non attribué" in n],
-                        self.notes(lot["id"]))
-
     def test_un_lot_de_decoupage_libre_n_est_pas_pris_au_repos(self):
         split = self.lot("Découper la feuille de route de ameesh", app="ameesh",
                          source="file-decoupage:ameesh", priority=1)

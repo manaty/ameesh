@@ -1174,7 +1174,7 @@ le fil du projet que lit le propriétaire.
 * **Relevé hebdomadaire à l'owner** (#11707, canon §4) : envoyé par le code du
   tick (`ameesh auditor tick`, module `auditor_weekly`), une fois par semaine
   ISO, à l'avatar de l'owner (courrier `info`) : lots ouverts par projet, part
-  de la gouvernance (bureau, orchestrateur, conception, auditeur) dans la valeur
+  de la gouvernance (orchestrateur, conception, auditeur, avatars) dans la valeur
   des tours, heures d'hôtes allumés sans travail (séries de 30 min ou plus).
   L'auditeur ne le recompose pas.
 * `agent-mail status "audit 14:00 : <une ligne>"` à la fin de chaque passage.

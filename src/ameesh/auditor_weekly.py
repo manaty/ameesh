@@ -8,8 +8,9 @@ Trois chiffres, une fois par semaine ISO (UTC), sur la semaine écoulée
   (#8194) et véhicules de paquet (#10969), par projet (`projects.lot_project`) ;
 * **part de la gouvernance dans la valeur des tours** : la dépense des tours
   (`turn_costs.usd`, hors tours annulés) des agents dont la fiche déclare un
-  rôle de gouvernance (bureau, orchestrateur, conception, auditeur), sur la
-  dépense de tous les tours ;
+  rôle de gouvernance (orchestrateur, conception, auditeur) ou qui sont
+  l'avatar d'un humain (`releve: preference`), sur la dépense de tous les
+  tours ;
 * **heures d'hôtes allumés sans travail** : par hôte, les tranches de 10 min
   où l'hôte a publié (`host_resource_slots`) sans qu'aucun agent placé sur lui
   n'ait un tour qui la recouvre, comptées seulement par séries d'au moins
@@ -37,8 +38,8 @@ WEEK_S = 7 * 86400.0
 SLOT_S = 600.0
 #: une série de tranches sans travail ne compte qu'à partir de 30 min
 IDLE_RUN_S = 1800.0
-#: rôles de gouvernance d'une fiche (le bureau, avatar de l'owner, compris)
-GOVERNANCE_ROLES = ("bureau",) + ORCHESTRATOR_ROLES + DESIGN_ROLES + AUDITOR_ROLES
+#: rôles de gouvernance d'une fiche ; les avatars (`releve: preference`) en sont
+GOVERNANCE_ROLES = ORCHESTRATOR_ROLES + DESIGN_ROLES + AUDITOR_ROLES
 
 
 def week_of(now: float) -> tuple[str, float]:
@@ -64,12 +65,15 @@ def open_lots_by_project(lots) -> dict:
 
 
 def governance_names(db) -> list:
-    """Les agents actifs du registre qui portent un rôle de gouvernance."""
+    """Les agents actifs du registre qui portent un rôle de gouvernance, et
+    les avatars des humains."""
     rows = db.query(
         "SELECT name FROM agent_registry"
-        " WHERE retired_at IS NULL AND roles IS NOT NULL"
-        "   AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(to_jsonb(roles)) r"
-        "                WHERE lower(r) = ANY(%s::text[]))"
+        " WHERE retired_at IS NULL"
+        "   AND (releve = 'preference'"
+        "        OR (roles IS NOT NULL AND EXISTS ("
+        "            SELECT 1 FROM jsonb_array_elements_text(to_jsonb(roles)) r"
+        "             WHERE lower(r) = ANY(%s::text[]))))"
         " ORDER BY name", (list(GOVERNANCE_ROLES),))
     return [row["name"] for row in rows or ()]
 

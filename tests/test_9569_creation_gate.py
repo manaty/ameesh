@@ -203,38 +203,6 @@ class DecoupageHoldTest(PgTestCase):
             "SELECT id, recipient, body FROM agent_mailbox"
             " WHERE recipient = %s ORDER BY id", (recipient,))
 
-    def test_a_held_split_suspends_the_auditor_fallback_until_the_lift(self):
-        self.run_pass(0)
-        lot = self.make_split()
-        self.hold(lot)
-        self.assertEqual(self.run_pass(1800), [])
-        self.assertEqual(self.run_pass(5500), [])
-        self.assertEqual(self.mails("auditeur"), [])
-        self.unhold(lot)
-        out = self.run_pass(5600)
-        self.assertEqual([g["kind"] for g in out], ["fallback"])
-        self.assertEqual([row["recipient"] for row in self.mails("auditeur")],
-                         ["auditeur"])
-
-    def test_an_auto_closed_split_held_by_the_pilot_blocks_a_new_split(self):
-        self.run_pass(0)
-        lot = self.make_split()
-        self.hold(lot)
-        # la fermeture automatique ne lève pas un hold de pilote (#5758)
-        self.db.execute(
-            "UPDATE work_items SET state = 'closed',"
-            " close_reason = 'superseded' WHERE id = %s", (lot,))
-        out = self.run_pass(1800)
-        self.assertEqual([g["kind"] for g in out], ["split_refused"])
-        self.assertEqual([row["state"] for row in self.split_lots()], ["closed"])
-        # le refus ne se rejoue pas à chaque passe tant que le hold tient
-        self.assertEqual(self.run_pass(1850), [])
-        self.unhold(lot)
-        out = self.run_pass(1900)
-        self.assertEqual([g["kind"] for g in out], ["split"])
-        self.assertEqual(len(self.split_lots()), 2)
-
-
     def test_the_pilot_hold_only_guards_the_decoupage(self):
         """#9792 : la veille GitHub et l'intake ne lisent que la chute."""
         lot = self.make_split()

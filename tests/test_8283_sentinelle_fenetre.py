@@ -60,12 +60,6 @@ class SentinelFormsTest(unittest.TestCase):
         self.assertEqual(debit._SENTINEL_SQL_RE.replace("''", "'"),
                          "^" + fd.SENTINEL_WRAPPER + r"roadmap\s*:")
 
-    def test_the_split_lot_body_documents_the_window_form(self):
-        item = fd.Measure(project="nexlink", wakeable=["a", "b"], idle=["a"])
-        body = fd.body_of("nexlink", item, T - H, T, [])
-        self.assertIn("hold: fenêtre : roadmap: épuisée <projet>", body)
-
-
 class TransitionsTest(unittest.TestCase):
     def test_repeated_notes_are_not_transitions(self):
         notes = [{"id": 1, "note": "roadmap: épuisée nexlink", "at_ts": 10.0},
