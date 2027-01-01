@@ -1326,12 +1326,15 @@ class WorkItems(interface.WorkItems):
         """#11709 : rend un lot d'intake dormant, sous les verrous de l'agent
         puis du lot (voir l'interface ; ordre invariant agent -> lots, #753).
         L'agent est relu sous `FOR SHARE` (un tour qui commence, un prompt en
-        attente ou un marqueur comptable le rendent actif) ; le lot est relu
-        sous son verrou et sa preuve de travail recomptée dans le journal et
-        le grand livre ; les holds et attentes déclarées (dépendances, date,
-        réveil, engagements, paquet) sont relus dans la même transaction.
-        None si l'une des conditions ne tient plus ou si une preuve est plus
-        récente."""
+        attente ou un marqueur comptable le rendent actif) ; ce verrou de ligne
+        est le même que celui pris `FOR UPDATE` par `PendingSpend.put_get`
+        (#11709 B impl-11) : la pose d'un marqueur ne peut ni se glisser
+        pendant la relecture de son absence ni après la désattribution avant
+        son commit. Le lot est relu sous son verrou et sa preuve de travail
+        recomptée dans le journal et le grand livre ; les holds et attentes
+        déclarées (dépendances, date, réveil, engagements, paquet) sont relus
+        dans la même transaction. None si l'une des conditions ne tient plus
+        ou si une preuve est plus récente."""
         ident = int(item_id)
         holder = str(current or "").strip()
         if not holder:

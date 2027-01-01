@@ -955,7 +955,10 @@ class PendingSpend(Domain):
 
     Extensions PostgreSQL optionnelles (#1469), détectées par `hasattr` :
     `put_get(name, start_index, turn, model)` écrit et rend le marqueur comme
-    `get`, dans la même instruction ; `clear_if(name, created_at, spend_key)`
+    `get`, dans une transaction qui verrouille d'abord la ligne de l'agent au
+    registre (`FOR UPDATE`), commune avec `WorkItems.unassign_unstarted`
+    (`FOR SHARE`) : la pose du marqueur et la relecture de son absence ne se
+    chevauchent pas (#11709) ; `clear_if(name, created_at, spend_key)`
     ne retire que ce marqueur. Absentes de l'interface distante : elle garde
     les opérations de base, avec le contrôle du bail côté serveur.
 
@@ -4139,7 +4142,10 @@ class WorkItems(Domain):
         """#11709 : rend à la file un lot d'intake dormant, sous les verrous de
         l'agent puis de la ligne du lot (ordre invariant agent -> lots) :
         l'état de l'agent (au repos, sans tour ouvert, sans prompt en attente
-        ni marqueur comptable), les holds actifs, les attentes déclarées
+        ni marqueur comptable, sous `FOR SHARE` sur `agent_registry` — le
+        verrou commun avec `PendingSpend.put_get`, qui prend `FOR UPDATE` sur
+        cette ligne avant de poser son marqueur, protège aussi l'absence de
+        marqueur), les holds actifs, les attentes déclarées
         (dépendances, date, réveil, engagements), l'état du lot,
         l'assigné `current`, le type, la branche, la date planifiée, le réveil
         et l'âge de la preuve de travail sont relus dans la transaction qui

@@ -2438,14 +2438,22 @@ SELECT m.agent, m.start_index, m.turn, m.model, m.work_item_id, m.turn_id,
     def put_get(self, name, start_index, turn, model,
                 work_item_id=None, turn_id=None, attribution=None,
                 effort=None) -> dict | None:
-        """Return THIS marker in its write, before any replacement can change it."""
+        """Return THIS marker in its write, before any replacement can change it.
+
+        #11709 (B impl-11) : la pose et la lecture de l'agent sont
+        sérialisées par le verrou de sa ligne `agent_registry` (`FOR UPDATE`,
+        commun avec `WorkItems.unassign_unstarted`, qui la tient `FOR SHARE`
+        pendant la relecture de l'absence du marqueur et la désattribution).
+        La pose ne peut donc pas s'insérer entre cette relecture et l'écriture
+        du retour ; un marqueur posé avant elle la fait refuser, un marqueur
+        posé après attend son commit. Un agent sans ligne au registre n'a pas
+        de désattribution possible : l'INSERT part comme avant."""
         # #6005 (0551) : l'attribution d'appelant voyage avec le marqueur, donc
         # la ligne écrite par la réparation d'un autre worker la garde.
         attribution_json = (None if attribution is None
                             else json.dumps(dict(attribution), ensure_ascii=False,
                                             sort_keys=True))
-        rows = self.db.query(
-            """
+        sql = """
             INSERT INTO spend_pending (agent, start_index, turn, model, work_item_id,
                                        turn_id, attribution, attribution_at,
                                        effort, effort_at,
@@ -2480,12 +2488,17 @@ SELECT m.agent, m.start_index, m.turn, m.model, m.work_item_id, m.turn_id,
                       resident_usage, spend_key,
                       """ + self._EXACT_CREATED_AT + """ as created_at,
                       extract(epoch from created_at)::float8 as created_ts
-            """,
-            (name, int(start_index), turn, model,
-             None if work_item_id is None else int(work_item_id),
-             turn_id or None, attribution_json, effort or None, name,
-             int(start_index)),
-        )
+            """
+        params = (name, int(start_index), turn, model,
+                  None if work_item_id is None else int(work_item_id),
+                  turn_id or None, attribution_json, effort or None, name,
+                  int(start_index))
+        with self.db.transaction() as tx:
+            # Le verrou de la ligne de l'agent d'abord (absent : rien à
+            # verrouiller, aucune désattribution ne peut viser cet agent).
+            tx.query("SELECT 1 AS locked FROM agent_registry"
+                     " WHERE name = %s FOR UPDATE", (name,))
+            rows = tx.query(sql, params)
         if not rows:
             return None
         row = rows[0]

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import inspect
+import threading
 import time
 import unittest
 from unittest import mock
@@ -421,6 +422,123 @@ class UnstartedStorageTest(PgTestCase):
             blocked, current="r5", note="x", actor="ameesh", now=self.now,
             threshold_s=7200))
         self.assertEqual(work.get(self.db, blocked)["assignee"], "r5")
+
+    def _wait_blocked(self, *patterns, timeout=10.0):
+        """Attend une session qui attend un verrou (sans pid : le pilote psql
+        ouvre une session par requête)."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            clauses = ["wait_event_type = 'Lock'", "pid <> pg_backend_pid()",
+                       "datname = current_database()"]
+            params = []
+            for pattern in patterns:
+                clauses.append("query LIKE %s")
+                params.append("%" + pattern + "%")
+            row = self.db.query(
+                "SELECT count(*)::int AS waiting FROM pg_stat_activity"
+                " WHERE " + " AND ".join(clauses), tuple(params))[0]
+            if int(row["waiting"]):
+                return
+            time.sleep(0.02)
+        self.fail("no session waited on a lock for %r" % (patterns,))
+
+    def test_put_get_and_unassign_unstarted_serialize_on_the_agent_lock(self):
+        """B impl-11 : un marqueur posé sous le verrou FOR UPDATE de l'agent
+        fait attendre le retour (FOR SHARE) puis le fait refuser."""
+        self.agent("m1")
+        ident = self.lot("course-marqueur", assignee="m1")
+        holder, reader = self.connect(), self.connect()
+        self.addCleanup(holder.close)
+        self.addCleanup(reader.close)
+        out, ready = {}, threading.Event()
+
+        def unassign():
+            ready.set()
+            out["row"] = storage.of(reader).work.unassign_unstarted(
+                ident, current="m1", note="x", actor="ameesh",
+                now=self.now, threshold_s=7200)
+
+        thread = threading.Thread(target=unassign)
+        try:
+            with holder.transaction() as tx:
+                marker = storage.of(tx).pending_spend.put_get(
+                    "m1", 0, "tour", "m")
+                self.assertIsNotNone(marker)
+                thread.start()
+                self.assertTrue(ready.wait(5), "the reader did not start")
+                self._wait_blocked("has_pending_prompt", "FOR SHARE")
+                self.assertTrue(thread.is_alive(),
+                                "the unassignment must wait on the agent lock")
+            thread.join(30)
+            self.assertFalse(thread.is_alive(),
+                             "the unassignment stayed blocked")
+            self.assertIsNone(out.get("row"))
+            self.assertEqual(work.get(self.db, ident)["assignee"], "m1")
+            self.assertEqual(
+                [r["agent"] for r in self.db.query(
+                    "SELECT agent FROM spend_pending WHERE agent = 'm1'")],
+                ["m1"])
+        finally:
+            if thread.is_alive():
+                thread.join(30)
+
+    def test_put_get_waits_for_unassign_unstarted_holding_the_agent_lock(self):
+        """Le retour tient le verrou FOR SHARE de l'agent pendant toute sa
+        transaction : put_get (FOR UPDATE) ne peut pas poser son marqueur entre
+        la relecture de son absence et la désattribution."""
+        self.agent("m2")
+        ident = self.lot("course-retour", assignee="m2")
+        holder, reader, writer = self.connect(), self.connect(), self.connect()
+        for conn in (holder, reader, writer):
+            self.addCleanup(conn.close)
+        out, reader_ready, writer_ready = {}, threading.Event(), threading.Event()
+
+        def unassign():
+            reader_ready.set()
+            out["row"] = storage.of(reader).work.unassign_unstarted(
+                ident, current="m2", note="x", actor="ameesh",
+                now=self.now, threshold_s=7200)
+
+        def put_marker():
+            writer_ready.set()
+            out["marker"] = storage.of(writer).pending_spend.put_get(
+                "m2", 0, "tour", "m")
+
+        reader_thread = threading.Thread(target=unassign)
+        writer_thread = threading.Thread(target=put_marker)
+        try:
+            with holder.transaction() as tx:
+                # Retient le lot : le retour a déjà pris FOR SHARE sur l'agent
+                # et relu l'absence de marqueur quand il attend ce verrou.
+                tx.query("SELECT id FROM work_items WHERE id = %s FOR UPDATE",
+                         (ident,))
+                reader_thread.start()
+                self.assertTrue(reader_ready.wait(5), "the reader did not start")
+                self._wait_blocked("FROM work_items w WHERE w.id =", "FOR UPDATE")
+                writer_thread.start()
+                self.assertTrue(writer_ready.wait(5), "the writer did not start")
+                self._wait_blocked("SELECT 1 AS locked FROM agent_registry",
+                                   "FOR UPDATE")
+                self.assertTrue(reader_thread.is_alive())
+                self.assertTrue(writer_thread.is_alive(),
+                                "put_get must wait on the agent lock")
+            reader_thread.join(30)
+            writer_thread.join(30)
+            self.assertFalse(reader_thread.is_alive(),
+                             "the unassignment stayed blocked")
+            self.assertFalse(writer_thread.is_alive(),
+                             "put_get stayed blocked")
+            self.assertIsNotNone(out.get("row"))
+            self.assertIsNone(work.get(self.db, ident)["assignee"])
+            self.assertIsNotNone(out.get("marker"))
+            self.assertEqual(
+                [r["agent"] for r in self.db.query(
+                    "SELECT agent FROM spend_pending WHERE agent = 'm2'")],
+                ["m2"])
+        finally:
+            for thread in (reader_thread, writer_thread):
+                if thread.is_alive():
+                    thread.join(30)
 
     def test_sweep_revalidates_agent_hold_and_dependency_after_its_read(self):
         original_get = work.get
