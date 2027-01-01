@@ -448,6 +448,28 @@ class ReconcileTest(unittest.TestCase):
         self.assertEqual(store.lots[1]["state"], "closed")
         self.assertIn("a-jour", store.lots[1]["close_note"])
 
+    def test_code_lot_up_to_date_is_left_to_its_merge(self):
+        # #11638 : un lot livré qui porte une branche n'est jamais clos `done`
+        # (work.close le refuse) ; la passe le laisse, sans erreur, et les
+        # autres paires continuent.
+        store = FakeStore()
+        source = cd.source_for("vm-1", "runtime")
+        store.lots[7] = {"id": 7, "source": source, "title": "x", "body": "y",
+                         "assignee": "pilote", "state": "delivered",
+                         "branch": "lot/7-rattrapage"}
+        store.lots[8] = {"id": 8, "source": cd.source_for("vm-1", "adapter"),
+                         "title": "x", "body": "y", "assignee": "pilote",
+                         "state": "intake"}
+        up = report({("vm-1", "runtime"): obs(B), ("vm-1", "adapter"): obs(B)})
+        actions = cd.reconcile(store, up, BOUNDS, pilot="pilote")
+        self.assertEqual([(a["component"], a["action"]) for a in actions],
+                         [("adapter", "closed")])
+        self.assertEqual(store.lots[7]["state"], "delivered")
+        plan = plan_of(cd.assess(up, BOUNDS, open_lots={source: store.lots[7]},
+                                 pilot="pilote"), "vm-1", "runtime")
+        self.assertEqual(plan.action, "none")
+        self.assertIn("branch lot/7-rattrapage", plan.reason)
+
     def test_dry_run_writes_nothing(self):
         store = FakeStore()
         first = report({("vm-1", "runtime"): obs(C)})
