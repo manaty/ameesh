@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""#11709 — une réponse finie ne retient plus le courrier.
+"""#11740 — une réponse finie ne retient plus le courrier.
 
 Constat du 01/01/2027 : bureau a rendu son `result` à 19:31Z, un script lancé
 en fond tournait encore, et le tour est resté ouvert jusqu'à 20:14Z. Dix-sept

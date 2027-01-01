@@ -401,7 +401,7 @@ TURN_HARD_MARGIN_RATIO = 0.5
 #: #7008 : pas de sondage de la borne dure (le moniteur dort jusqu'à elle,
 #: puis revérifie le temps gelé par la garde de l'hôte)
 TURN_HARD_POLL_S = 30.0
-#: #11709 : une réponse finie (`result`) dont le harnais reste ouvert sur un
+#: #11740 : une réponse finie (`result`) dont le harnais reste ouvert sur un
 #: travail de fond ne retient plus le courrier. Un humain ou un urgent attend
 #: au plus `ANSWERED_HUMAN_S` après la réponse ; le courrier ordinaire,
 #: `ANSWERED_MAIL_S` (le travail de fond court a le temps de finir).
@@ -1229,7 +1229,7 @@ class AgentWorker(threading.Thread):
         self._turn_close_observation: dict | None = None
         #: #7008 : raison de la clôture dure du tour en cours (borne hors flux)
         self._turn_hard_closed: str | None = None
-        #: #11709 : instant (monotone) de la réponse finie du tour en cours,
+        #: #11740 : instant (monotone) de la réponse finie du tour en cours,
         #: None tant que le modèle travaille ; et raison de la clôture quand
         #: du courrier attendait derrière un travail de fond
         self._answer_done: float | None = None
@@ -3092,7 +3092,7 @@ class AgentWorker(threading.Thread):
         log_async("[%s] %s: harness group stopped" % (self.name, raison))
 
     def _answered_mail_due(self, served: set) -> str:
-        """#11709 : le courrier qui attend derrière une réponse finie, ou ''."""
+        """#11740 : le courrier qui attend derrière une réponse finie, ou ''."""
         fini = self._answer_done
         if fini is None:
             return ""
@@ -3109,7 +3109,7 @@ class AgentWorker(threading.Thread):
         return ""
 
     def _answered_mail_monitor(self, done: threading.Event, served: set) -> None:
-        """#11709 : livre le courrier quand la réponse est finie.
+        """#11740 : livre le courrier quand la réponse est finie.
 
         `claude -p` reste ouvert après son `result` tant qu'un shell de fond
         tourne. Le tour restait « running » et rien n'était remis : le
@@ -13581,7 +13581,7 @@ class AgentWorker(threading.Thread):
                         if not plafonne:
                             self._keep_summary_display(text)
                     if "final" in parsed:
-                        self._answer_done = time.monotonic()  # #11709
+                        self._answer_done = time.monotonic()  # #11740
                     elif any(cle in parsed for cle in (
                             "session", "model_message", "call_usage", "safe_point")):
                         self._answer_done = None  # le modèle a repris
@@ -13725,7 +13725,7 @@ class AgentWorker(threading.Thread):
                 result_code = proc.wait()
                 if self._answered_closed is not None and not clos:
                     if self._answer_done is not None:
-                        result_code = 0  # #11709 : la réponse était complète
+                        result_code = 0  # #11740 : la réponse était complète
                     else:
                         # le modèle reprenait à l'instant de l'arrêt : suite
                         # au tour suivant, comme une clôture de plafond
