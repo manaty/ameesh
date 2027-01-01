@@ -44,8 +44,11 @@ recalculer (vecteur : `tests/fixtures/decision-receipt-vectors.json`).
 
 **Transport** : ``GET /mesh/alerts/answers`` (même HMAC que ``POST
 /mesh/alerts``) → ``{"answers": [scellées…]}`` ; puis ``POST
-/mesh/alerts/answers/<answer_id>/result`` ``{"result": "applied"|"refused",
-"code": <code court>}``.
+/mesh/alerts/answers/<answer_id>/result`` ``{"answer_id": <answer_id>,
+"result": "applied"|"refused", "code": <code court>}``. ``answer_id`` répète
+l'id du chemin (#11733) : le HMAC v1 couvre le corps, pas le chemin ; le hub
+refuse un corps sans ``answer_id`` ou dont l'``answer_id`` diffère du chemin,
+un résultat signé ne se rejoue donc pas sous une autre réponse.
 
 **Codes** (liste fermée, note mesh-design du 01/01 11:22) : ``applied``,
 ``replay``, ``expired``, ``digest_mismatch``, ``superseded``, ``closed``,
@@ -342,7 +345,11 @@ def apply(cfg, db, private: bytes, envelope, *, now: float | None = None) -> dic
 
 
 def result_body(outcome: dict) -> dict:
-    return {"result": outcome["result"], "code": code_of(outcome.get("code"))}
+    """Le corps signé de ``POST /mesh/alerts/answers/<answer_id>/result`` :
+    ``answer_id`` (celui du chemin) est dans le corps, seul couvert par le
+    HMAC v1 (#11733)."""
+    return {"answer_id": outcome["answer_id"], "result": outcome["result"],
+            "code": code_of(outcome.get("code"))}
 
 
 # --------------------------------------------------------------------------

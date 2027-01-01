@@ -24,6 +24,7 @@ from .webauthn_soft import SoftDevice, SoftEd25519, b64u, make_receipt, es256_si
 FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures")
 VECTORS = os.path.join(FIXTURES, "decision-answer-vectors.json")
 RECEIPT_VECTORS = os.path.join(FIXTURES, "decision-receipt-vectors.json")
+RESULT_VECTORS = os.path.join(FIXTURES, "mesh-answer-result-vectors.json")
 
 
 def decision_request(view: dict, text: str, option, human: str = ALICE, *,
@@ -309,7 +310,8 @@ class TransportTest(_Device):
         self.assertEqual(again["result"], da.APPLIED)
         self.assertEqual(again["reason"], "already processed")
         self.assertEqual(again["code"], da.APPLIED)
-        self.assertEqual(da.result_body(out), {"result": "applied", "code": "applied"})
+        self.assertEqual(da.result_body(out), {"answer_id": envelope["answer_id"],
+                                               "result": "applied", "code": "applied"})
 
     def test_tampered_or_misdirected_answer_is_refused(self):
         view = self.pending()
@@ -342,7 +344,8 @@ class TransportTest(_Device):
         other_id = da.seal(self.public, answer_id=str(uuid.uuid4()),
                            decision_id=view["id"], text="a", receipt=receipt)
         out = da.apply(self.cfg, self.db, self.private, other_id)
-        self.assertEqual(da.result_body(out), {"result": "refused", "code": "replay"})
+        self.assertEqual(da.result_body(out), {"answer_id": other_id["answer_id"],
+                                               "result": "refused", "code": "replay"})
         # même answer_id pour un autre pli : replay, rien n'est appliqué
         second = self.pending()
         reused = self.sealed(second, "b", "b")
@@ -429,8 +432,10 @@ class TransportTest(_Device):
     def test_refusal_code_goes_back_to_the_hub(self):
         view = self.pending()
         self.device_answer(view, "a", "a")
-        out = da.apply(self.cfg, self.db, self.private, self.sealed(view, "b", "b"))
-        self.assertEqual(da.result_body(out), {"result": "refused", "code": "closed"})
+        late = self.sealed(view, "b", "b")
+        out = da.apply(self.cfg, self.db, self.private, late)
+        self.assertEqual(da.result_body(out), {"answer_id": late["answer_id"],
+                                               "result": "refused", "code": "closed"})
 
     def test_channel_fetches_applies_and_reports(self):
         from types import SimpleNamespace
@@ -455,7 +460,10 @@ class TransportTest(_Device):
         self.assertEqual(calls, [
             ("GET", "/mesh/alerts/answers", None),
             ("POST", "/mesh/alerts/answers/%s/result" % envelope["answer_id"],
-             {"result": "applied", "code": "applied"})])
+             {"answer_id": envelope["answer_id"], "result": "applied", "code": "applied"})])
+        # #11733 : le HMAC ne couvre pas le chemin, le corps porte l'id du chemin
+        _, path, payload = calls[1]
+        self.assertEqual(path.split("/")[-2], payload["answer_id"])
         self.assertEqual(decisions.get(self.db, view["id"])["state"], "answered")
 
     def test_answer_key_command_reached_through_the_module_registry(self):
@@ -587,6 +595,48 @@ class VectorsTest(unittest.TestCase):
         self.assertEqual(again, sealed["envelope"])
         opened = da.open_answer(answer_private, sealed["envelope"])
         self.assertEqual(opened["receipt"], case["receipt"])
+
+
+class ResultVectorsTest(unittest.TestCase):
+    """#11733 : vecteur partagé avec le hub nexlink : même corps de résultat,
+    même HMAC v1 (le chemin n'est pas signé, l'answer_id du corps le lie)."""
+
+    def test_result_body_and_signature_match_the_shared_vector(self):
+        from ameesh.modules.nexlink import notify as channel_mod
+        with open(RESULT_VECTORS, encoding="utf-8") as handle:
+            fixture = json.load(handle)
+        answer_id = fixture["answer_id"]
+        for case in fixture["cases"]:
+            with self.subTest(case["name"]):
+                expected = json.loads(case["body"])
+                self.assertEqual(expected["answer_id"], answer_id)
+                self.assertEqual(case["path"].split("/")[-2], answer_id)
+                body = da.result_body({"answer_id": answer_id,
+                                       "result": expected["result"],
+                                       "code": expected["code"]})
+                self.assertEqual(body, expected)
+                sent = []
+
+                def request(_url, data, headers, _timeout, **_kw):
+                    sent.append((data, headers))
+                    return 200, b"{}"
+
+                channel = mock.Mock(options={"url": "https://hub.invalid"})
+                with mock.patch.object(channel_mod, "_secret",
+                                       return_value=fixture["secret"]), \
+                        mock.patch.object(channel_mod, "_key_id",
+                                          return_value=fixture["key_id"]), \
+                        mock.patch.object(channel_mod.core, "_request",
+                                          side_effect=request), \
+                        mock.patch.object(alerts.time, "time",
+                                          return_value=int(fixture["timestamp"])):
+                    channel_mod.signed_call(mock.Mock(), channel, case["method"],
+                                            case["path"], body, 5)
+                data, headers = sent[0]
+                self.assertEqual(data, case["body"].encode("utf-8"))
+                self.assertEqual(headers["X-Mesh-Signature"], case["signature"])
+                self.assertEqual(headers["X-Mesh-Timestamp"], fixture["timestamp"])
+                self.assertEqual(headers["X-Mesh-Key-Id"], fixture["key_id"])
 
 
 def build_fixture() -> dict:   # pragma: no cover - régénération manuelle
