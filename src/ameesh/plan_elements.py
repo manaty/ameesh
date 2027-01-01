@@ -167,6 +167,7 @@ def link(db, item_id: int, ref: str, *, actor: str, cfg=None, plan: dict | None 
     """Pose (ou remplace) le lien du lot vers `ref`, vérifié au canon ; une
     ligne de journal. `plan` : le résultat de `canon_elements` (tests)."""
     project, key = parse_ref(ref)
+    cfg = cfg if cfg is not None else getattr(db, "cfg", None)
     plan = plan if plan is not None else canon_elements(cfg, project)
     if key not in (plan.get("elements") or {}):
         known = ", ".join(sorted(plan.get("elements") or ())) or "none"
@@ -255,15 +256,18 @@ def to_review(row: dict, elements: dict, current_commit, titles_at) -> dict | No
     colonne « Clé ») suit la ligne, pas l'élément : si l'owner a réordonné le
     tableau depuis la pose, il désigne un autre élément. Rend `{lot, element,
     was, now}` quand le titre de la ligne au commit de pose diffère du titre
-    courant, ou que ce commit est illisible (rien n'est compté sans preuve) ;
+    courant, ou que ce commit est absent ou illisible (rien n'est compté sans
+    preuve) ;
     None si le lien tient."""
     key = str(row["element"])
     element = elements.get(key) or {}
     commit = row.get("canon_commit")
-    if (element.get("source") != "index" or element.get("number") != key
-            or not commit or commit == current_commit):
+    if element.get("source") != "index" or element.get("number") != key:
         return None
-    old = titles_at(commit)
+    if commit and commit == current_commit:
+        return None
+    # sans commit de pose (NULL) : aucune preuve que la ligne n'a pas bougé
+    old = titles_at(commit) if commit else None
     was = (old or {}).get(key)
     if old is not None and was == element.get("title"):
         return None
@@ -322,6 +326,8 @@ def figure(db, project: str, *, since: float, until: float, cfg=None,
     canon (élément retiré, renuméroté) est rendu à part (`stale_links`) et ne
     compte pas. Un lien sur un « # » dont la ligne a changé depuis la pose est
     rendu « à revoir » (`review_links`, `to_review`) et ne compte pas non plus."""
+    # le relevé (#11707) appelle sans cfg : celui de la connexion, comme activation
+    cfg = cfg if cfg is not None else getattr(db, "cfg", None)
     plan = plan if plan is not None else canon_elements(cfg, project)
     elements = plan.get("elements") or {}
     titles_at = titles_at if titles_at is not None else _titles_reader(cfg, project)
@@ -359,7 +365,8 @@ def figure(db, project: str, *, since: float, until: float, cfg=None,
         "entered_prod": in_window,
         "undated": [r["key"] for r in rows if r["in_prod"] and r["entered_at"] is None],
         "remaining": [r["key"] for r in rows if not r["in_prod"]],
-        "unlinked": [r["key"] for r in rows if not r["lots"]],
+        "unlinked": [r["key"] for r in rows if not r["lots"]
+                     and r["key"] not in {m["element"] for m in review}],
         "unmeasured": [r["key"] for r in rows if not r["in_prod"] and r["unmeasured"]],
         "stale_links": sorted(k for k in linked if k not in elements),
         "review_links": review,

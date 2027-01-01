@@ -99,6 +99,12 @@ class ReviewTest(unittest.TestCase):
         out = pe.to_review(self.row("2"), self.elements, "c" * 40, lambda c: None)
         self.assertEqual((out["lot"], out["was"]), (7, None))
 
+    def test_link_without_commit_is_to_review(self):
+        # relecture mty-amh-docs-01 : NULL n'est pas une preuve
+        boom = mock.Mock(side_effect=AssertionError("not read"))
+        out = pe.to_review(self.row("2", None), self.elements, "c" * 40, boom)
+        self.assertEqual((out["lot"], out["element"], out["was"]), (7, "2", None))
+
     def test_same_commit_and_stable_key_are_not_checked(self):
         boom = mock.Mock(side_effect=AssertionError("not read"))
         self.assertIsNone(pe.to_review(self.row("2", "c" * 40), self.elements,
@@ -217,6 +223,20 @@ class DatabaseTest(PgTestCase):
         self.assertEqual(fig["in_prod"], [])
         self.assertIn("lien à revoir : → 3 (absent du plan)", pe.line_of(fig))
 
+    def test_figure_without_cfg_uses_the_connection_cfg(self):
+        # relecture mty-amh-docs-01 : le relevé appelle weekly_line sans cfg
+        sentinel = object()
+        seen = []
+        with mock.patch.object(self.db, "cfg", sentinel, create=True), \
+                mock.patch.object(pe, "canon_elements",
+                                  side_effect=lambda cfg, project: seen.append(cfg) or PLAN), \
+                mock.patch.object(pe, "_titles_reader",
+                                  side_effect=lambda cfg, project: seen.append(cfg) or
+                                  (lambda c: None)):
+            line = pe.weekly_line(self.db, "demo", since=0, until=1)
+        self.assertEqual(seen, [sentinel, sentinel])
+        self.assertNotIn("illisible", line)
+
     def test_reordered_number_link_is_not_counted(self):
         lot = self.lot()
         pe.link(self.db, lot, "demo/1", actor="pilote", plan=PLAN)
@@ -230,6 +250,7 @@ class DatabaseTest(PgTestCase):
         self.assertEqual(fig["review_links"],
                          [{"lot": lot, "element": "1", "was": "Premier", "now": "Autre"}])
         self.assertIn("lien à revoir : #%d → 1" % lot, pe.line_of(fig))
+        self.assertNotIn("1", fig["unlinked"])   # à revoir, pas « sans lot lié »
 
 
 if __name__ == "__main__":
