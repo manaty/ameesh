@@ -2,9 +2,13 @@
 """#11709 — rendre à la file un lot d'intake attribué mais jamais démarré.
 
 Un lot `intake` attribué à un agent au repos qui n'a, pendant deux heures,
-reçu ni début, ni attribution, ni note de son assigné, ni tour de sa session
+reçu ni début de son assigné courant (un début postérieur à la dernière
+attribution), ni attribution, ni note de son assigné, ni tour de sa session
 sur lui n'est plus du travail : il retient son porteur (et l'hôte qui le
-porte) sans avancer. La passe le rend à la file d'équipe avec une note
+porte) sans avancer. Un début antérieur à une réattribution ne protège pas le
+nouvel assigné ; un début postérieur à l'attribution courante écarte le lot
+définitivement (il est commencé, §4 ne rend que le « non commencé »). La
+passe le rend à la file d'équipe avec une note
 `returned to the queue by ameesh (before: …)` et un courrier passif à
 l'agent ; `host_idle` ne le compte plus comme travail de l'hôte.
 
@@ -137,14 +141,24 @@ def dormant(lot, agent, *, now: float, holds=None, waits=None,
         return False
 
     stamps: list[float] = []
+    parsed: dict[str, float | None] = {}
     for key in ("started_ts", "assigned_ts", "holder_ts"):
         raw = lot.get(key)
         if raw is None:
+            parsed[key] = None
             continue
         value = _finite(raw)
         if value is None:
             return False
+        parsed[key] = value
         stamps.append(value)
+    started = parsed["started_ts"]
+    assigned = parsed["assigned_ts"]
+    if started is not None and (assigned is None or started >= assigned):
+        # #11709 B impl-11 : un début postérieur à la dernière attribution
+        # (ou dont l'attribution n'est pas datée : doute) est celui de
+        # l'assigné courant ; le lot est commencé, pas « non commencé » (§4).
+        return False
     if not stamps:
         # Aucune preuve datée : repli conservateur sur la mise à jour du lot.
         updated = _finite(lot.get("updated_ts"))

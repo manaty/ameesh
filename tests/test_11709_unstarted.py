@@ -70,6 +70,21 @@ class DormantPredicateTest(unittest.TestCase):
             started_ts=self.NOW - 9000, assigned_ts=self.NOW - 8000,
             holder_ts=self.NOW - 60)))
 
+    def test_start_by_current_holder_is_not_dormant(self):
+        # #11709 B impl-11 : un début postérieur à l'attribution courante est
+        # celui de l'assigné courant : le lot est commencé, pas « non
+        # commencé » (§4), même sans autre preuve depuis plus de deux heures.
+        self.assertFalse(self.dormant(_lot(
+            started_ts=self.NOW - 20000, assigned_ts=self.NOW - 21000)))
+        self.assertFalse(self.dormant(_lot(
+            started_ts=self.NOW - 10000, assigned_ts=self.NOW - 10000)))
+        # Attribution non datée : doute, le début peut être celui du courant.
+        self.assertFalse(self.dormant(_lot(
+            started_ts=self.NOW - 20000, assigned_ts=None)))
+        # Après une réattribution, le début antérieur ne protège plus.
+        self.assertTrue(self.dormant(_lot(
+            started_ts=self.NOW - 20000, assigned_ts=self.NOW - 7200)))
+
     def test_hold_dependency_branch_wake_schedule_human_and_external_guard(self):
         self.assertFalse(self.dormant(holds={1: {"since": 1}}))
         self.assertFalse(self.dormant(holds={1: {}}))
@@ -280,12 +295,18 @@ class UnstartedStorageTest(PgTestCase):
         follow = self.lot("suivi", type="follow-up")
         external = self.lot("externe", external_executor="exec:<id>")
         started = self.lot("commence", started_ts=self.now - 100)
+        begun_current = self.lot("commence-courant",
+                                 started_ts=self.now - 3 * 3600,
+                                 assign_age_s=4 * 3600)
+        reassigned_old_start = self.lot("commence-reattribue",
+                                        started_ts=self.now - 5 * 3600)
 
         rows = self.store.unstarted_lots(now=self.now, threshold_s=7200)
         ids = {int(r["id"]) for r in rows}
         self.assertIn(stale, ids)
+        self.assertIn(reassigned_old_start, ids)
         for ident in (fresh, held_branch, future_wake, future_start, human,
-                      follow, external, started):
+                      follow, external, started, begun_current):
             self.assertNotIn(ident, ids)
         self.assertEqual(
             self.store.unstarted_lots(now=self.now, threshold_s=100000), [])
@@ -343,11 +364,15 @@ class UnstartedStorageTest(PgTestCase):
         busy = self.lot("occupe-agent", assignee="a2")
         self.agent("a3", pending=True)
         pending = self.lot("prompt-agent", assignee="a3")
+        # Un lot démarré par son assigné courant n'est pas « non commencé ».
+        begun = self.lot("commence-courant", started_ts=self.now - 3 * 3600,
+                         assign_age_s=4 * 3600)
 
         out = unstarted.sweep(self.cfg, self.db, now=self.now)
         ids = {int(r["item"]["id"]) for r in out}
         self.assertEqual(ids, set())
-        for ident in (held, blocked, recent_note, recent_turn, busy, pending):
+        for ident in (held, blocked, recent_note, recent_turn, busy, pending,
+                      begun):
             self.assertIsNotNone(work.get(self.db, ident)["assignee"],
                                  "lot #%d should keep its assignee" % ident)
 
@@ -382,6 +407,27 @@ class UnstartedStorageTest(PgTestCase):
         self.assertEqual(row["state"], "intake")
         notes = [e["note"] for e in work.events(self.db, ident)]
         self.assertIn(note, notes)
+
+    def test_unassign_unstarted_keeps_started_lot_and_returns_it_after_reassignment(self):
+        """#11709 B impl-11 : la revalidation sous verrou distingue un début
+        de l'assigné courant (lot commencé, jamais rendu) d'un début antérieur
+        à une réattribution (le nouveau porteur n'a rien commencé)."""
+        self.agent("s1")
+        ident = self.lot("commence", assignee="s1",
+                         started_ts=self.now - 20000,
+                         assign_age_s=22000, age_s=22000)
+        self.assertIsNone(self.store.unassign_unstarted(
+            ident, current="s1", note="x", actor="ameesh",
+            now=self.now, threshold_s=7200))
+        self.assertEqual(work.get(self.db, ident)["assignee"], "s1")
+        # Réattribution postérieure au début, sans autre preuve depuis 2 h.
+        self.event(ident, "orch", note="assigned to s1 (before: nobody)",
+                   at=self.now - 3 * 3600)
+        row = self.store.unassign_unstarted(
+            ident, current="s1", note=unstarted.return_note("s1"),
+            actor="ameesh", now=self.now, threshold_s=7200)
+        self.assertIsNotNone(row)
+        self.assertIsNone(row["assignee"])
 
     def test_unassign_unstarted_revalidates_agent_holds_and_waits_in_transaction(self):
         # Agent started a turn, got a pending prompt or a turn marker between

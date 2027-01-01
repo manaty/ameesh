@@ -4132,7 +4132,10 @@ class WorkItems(Domain):
         les filtres bon marché (état, assigné, type, branche, exécutant
         externe, date planifiée, réveil) sont la même règle que `dormant` ;
         les holds, attentes déclarées et l'état de l'agent sont relus par
-        l'appelant. Lecture pure, sans verrou."""
+        l'appelant. Un lot déjà démarré par son assigné courant (début
+        postérieur à la dernière attribution, ou attribution non datée) ou
+        dont la branche est posée n'est jamais candidat. Lecture pure, sans
+        verrou."""
         raise NotImplementedError
 
     @abc.abstractmethod
@@ -4149,10 +4152,13 @@ class WorkItems(Domain):
         (dépendances, date, réveil, engagements), l'état du lot,
         l'assigné `current`, le type, la branche, la date planifiée, le réveil
         et l'âge de la preuve de travail sont relus dans la transaction qui
-        écrit ; aucun début, aucune note de l'assigné et aucun tour de sa
-        session ne doit être plus récent que `threshold_s`. None si l'une des
-        conditions ne tient plus (agent actif, hold ou dépendance apparu, lot
-        réattribué, sorti d'`intake`, branche posée, preuve récente) : rien
+        écrit ; aucun début postérieur à la dernière attribution (le lot est
+        alors commencé), aucune attribution, aucune note de l'assigné et aucun
+        tour de sa session ne doit être plus récent que `threshold_s` ; un
+        début antérieur à une réattribution ne protège pas le nouvel assigné.
+        None si l'une des conditions ne tient plus (agent actif, hold ou
+        dépendance apparu, lot réattribué ou déjà commencé par son assigné
+        courant, sorti d'`intake`, branche posée, preuve récente) : rien
         n'est écrit. L'assignation est retirée, la délégation en cours annulée
         et `note` (préfixée de `RETURNED_NOTE`, avec `(before: …)` par
         l'appelant) part dans la même transaction — comme `unassign` borné à

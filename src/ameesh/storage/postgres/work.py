@@ -1305,6 +1305,13 @@ class WorkItems(interface.WorkItems):
             "   AND w.type IS DISTINCT FROM %s"
             "   AND btrim(coalesce(" + external + ", '')) = ''"
             "   AND btrim(coalesce(w.branch, '')) = ''"
+            # #11709 B impl-11 : un début par l'assigné courant (postérieur à
+            # la dernière attribution, ou attribution non datée) est un lot
+            # commencé, jamais candidat ; un début antérieur à une
+            # réattribution ne protège pas le nouvel assigné.
+            "   AND (w.started_at IS NULL"
+            "        OR (j.assigned_at IS NOT NULL"
+            "            AND w.started_at < j.assigned_at))"
             "   AND (w.planned_start IS NULL OR w.planned_start <= %s::date)"
             "   AND (w.wake_at IS NULL OR w.wake_at <= to_timestamp(%s))"
             "   AND to_timestamp(%s) - coalesce(greatest("
@@ -1419,9 +1426,27 @@ class WorkItems(interface.WorkItems):
                 " WHERE btrim(t.agent) = btrim(%s)))::float8 AS turn_ts"
                 "  FROM turn_costs t WHERE t.work_item_id = %s",
                 (assignee, ident))
+            started_raw = row.get("started_ts")
+            assigned_raw = ev[0].get("assigned_ts") if ev else None
+            if started_raw is not None:
+                try:
+                    started = float(started_raw)
+                except (TypeError, ValueError):
+                    return None
+                # #11709 B impl-11 : le début relu sous le verrou du lot est
+                # celui de l'assigné courant (postérieur à la dernière
+                # attribution) ou l'attribution n'est pas datée : le lot est
+                # commencé, il n'est pas rendu (§4).
+                if assigned_raw is None:
+                    return None
+                try:
+                    assigned = float(assigned_raw)
+                except (TypeError, ValueError):
+                    return None
+                if started >= assigned:
+                    return None
             stamps = []
-            for value in (row.get("started_ts"),
-                          ev[0].get("assigned_ts") if ev else None,
+            for value in (started_raw, assigned_raw,
                           ev[0].get("holder_ts") if ev else None,
                           turn_rows[0].get("turn_ts") if turn_rows else None):
                 if value is None:
