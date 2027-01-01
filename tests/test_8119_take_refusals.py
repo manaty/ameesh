@@ -145,6 +145,47 @@ class JournalTest(Base):
                              for note in notes))
 
 
+class BlockedJournalWindowTest(Base):
+    """#11657 : un motif de blocage inchangé n'est noté qu'une fois par 24 h,
+    un motif changé l'est tout de suite, un motif démarrable garde l'heure."""
+
+    def journal(self, item, reason, at):
+        row = {"id": int(item["id"]), "title": item["title"], "kind": "lot",
+               "state": item["state"], "reason": reason, "detail": "d",
+               "age_s": 3 * HEURE, "eligible": [], "asleep": [],
+               "startable": reason not in take_refusals.BLOCKED_REASONS}
+        with mock.patch.object(take_refusals, "explain", return_value=[row]), \
+                mock.patch("ameesh.sous_utilisation.orchestrators",
+                           return_value=[]):
+            take_refusals.journal(self.cfg, self.db, now=at)
+        return [row["note"] for row in work.events(self.db, int(item["id"]))
+                if row["note"].startswith(take_refusals.REFUSAL_PREFIX)]
+
+    def test_same_blocked_reason_is_noted_once_per_day(self):
+        item = self.lot("réservé au bureau")
+        self.assertEqual(len(self.journal(item, "external", self.now)), 1)
+        self.assertEqual(len(self.journal(item, "external", self.now + HEURE)), 1)
+        self.assertEqual(len(self.journal(item, "external",
+                                          self.now + 23 * HEURE)), 1)
+        self.assertEqual(len(self.journal(item, "external",
+                                          self.now + 24 * HEURE + 60)), 2)
+
+    def test_a_changed_reason_is_noted_at_once(self):
+        item = self.lot("réservé puis tenu")
+        self.journal(item, "external", self.now)
+        notes = self.journal(item, "hold", self.now + 60)
+        self.assertEqual(len(notes), 2)
+        self.assertEqual(sum(" — hold :" in note for note in notes), 1)
+        self.assertEqual(len(self.journal(item, "hold", self.now + HEURE)), 2)
+
+    def test_a_startable_reason_keeps_the_hourly_window(self):
+        item = self.lot("endormi")
+        self.journal(item, "asleep", self.now)
+        self.assertEqual(len(self.journal(item, "asleep", self.now + 60)), 1)
+        self.assertEqual(len(self.journal(item, "asleep",
+                                          self.now + HEURE + 60)), 2)
+
+
 class HistoryTest(Base):
     def age_events(self, ident, seconds):
         self.db.execute(
