@@ -87,6 +87,7 @@ LOCK = BASE / '.catchup.lock'
 ORIGIN = 'https://github.com/manaty/ameesh.git'
 
 BUREAU_USER = 'bureau'
+ADAPTER_USER = 'ameesh-vmadapter'
 UNIT = 'ameesh-runner-agent@bureau.service'
 ADAPTER_BASE = Path('/opt/ameesh-vm-adapter')
 ADAPTER_HELPER = Path('/usr/local/sbin/ameesh-vm-adapter-catchup')
@@ -292,6 +293,8 @@ def parse_database_env(text):
             continue
         if line.startswith('export '):
             line = line[len('export '):].strip()
+        if not line.startswith('AMEESH_CONFIG='):
+            raise Refused('database.env unexpected entry')
         if line.startswith('AMEESH_CONFIG='):
             value = line.split('=', 1)[1].strip()
             if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
@@ -307,17 +310,21 @@ def parse_database_env(text):
 
 
 def env_config_path(path=ENV_FILE):
-    """The AMEESH_CONFIG path from the root-owned database.env (0600)."""
-    path = Path(path)
+    """Read only the expected key from a safely opened adapter file."""
     try:
-        info = path.lstat()
-    except FileNotFoundError:
-        raise Refused('database.env absent') from None
-    if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
-            or info.st_mode & 0o022 or info.st_size > 65536):
-        raise Refused('database.env unsafe')
-    try:
-        text = path.read_text(encoding='utf-8')
+        adapter_uid = pwd.getpwnam(ADAPTER_USER).pw_uid
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, adapter_uid)
+                    or info.st_mode & 0o077 or info.st_size > 65536):
+                raise Refused('database.env unsafe')
+            data = stream.read(65537)
+        if len(data) > 65536:
+            raise Refused('database.env unsafe')
+        text = data.decode('utf-8')
+    except KeyError:
+        raise Refused('adapter account absent') from None
     except (OSError, UnicodeDecodeError):
         raise Refused('database.env unreadable') from None
     return parse_database_env(text)
@@ -405,7 +412,8 @@ def query_attestations(config_path):
     env = dict(ENV)
     env['AMEESH_CONFIG'] = str(config_path)
     python = ADAPTER_BASE / 'venv/bin/python'
-    code, out, _err = run_child([str(python), '-I', '-c', script], cwd='/',
+    code, out, _err = run_child(['/usr/sbin/runuser', '-u', ADAPTER_USER, '--',
+                                str(python), '-I', '-c', script], cwd='/',
                                 env=env, timeout=120)
     if code != 0 or len(out) > MAX_DB_OUTPUT:
         raise Refused('active release unreadable')
@@ -1854,9 +1862,10 @@ def run_locked(*, force=False):
     _marker, recovery = recover_restart_intent(base=BASE, budget=budget)
     try:
         active = read_active_release()
-    except (Refused, OSError, ValueError):
+    except (Refused, OSError, ValueError) as exc:
+        reason = str(exc) if isinstance(exc, Refused) else type(exc).__name__
         value = {'schema': SCHEMA, 'verdict': 'sante-non-concluante',
-                 'at': time.time(), 'detail': 'release active illisible'}
+                 'at': time.time(), 'detail': 'release active illisible: ' + reason[:150]}
         if recovery is not None:
             value['relance'] = recovery
         # A transient read failure never overwrites the last receipt: the
