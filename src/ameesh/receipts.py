@@ -107,6 +107,13 @@ LOGIN_BINDING_FIELDS = ("login_id", "host", "provider", "account", "scope", "exp
 #: consommer (un grant d'attach ne vaut que pour CET agent, CET hôte, CE tenant
 #: et CET appareil)
 ATTACH_BINDING_FIELDS = ("attach_id", "agent", "host", "tenant", "device_key", "exp")
+#: #11667 (A3 de #11664) : champs qu'un appelant lie dans `expected_decision` —
+#: tous, recalculés par `decisions` depuis la vue COURANTE de la décision
+DECISION_BINDING_FIELDS = ("decision_id", "digest", "option", "requested_by")
+#: #11667 : la seule façade d'un reçu de décision (clé d'appareil de l'owner)
+DECISION_FACADE = "device-es256"
+#: #11667 : durée de vie maximale d'un reçu de décision (contrat N2↔A3, 15 min)
+DECISION_MAX_TTL = 900
 ACTION_CLASSES = ("read", "reversible", "irreversible", "costly")
 ACTION_DIGEST_FIELDS = ("action_id", "project", "connector", "operation", "target",
                         "args", "amount", "currency", "policy_version")
@@ -127,6 +134,10 @@ UNBOUND = "unbound"
 ACTION_MISMATCH = "action_mismatch"
 LOGIN_MISMATCH = "login_mismatch"
 ATTACH_MISMATCH = "attach_mismatch"
+#: #11667 : reçu de décision sur une autre décision, option ou demandeur
+DECISION_MISMATCH = "decision_mismatch"
+#: #11667 : l'authentificateur ne porte pas l'opération decision-sign
+OPERATION = "operation"
 DIGEST_MISMATCH = "digest_mismatch"
 DECISION = "decision"
 EXPIRED = "expired"
@@ -200,6 +211,11 @@ _LOGIN_FIELDS = _COMMON_FIELDS | {"login_id", "host", "provider", "account", "sc
 #: dédié) et la clé d'appareil du poste (credential_id d'un authentificateur
 #: `device-es256` du même humain) ; ni action ni empreinte d'action
 _ATTACH_FIELDS = _COMMON_FIELDS | {"attach_id", "agent", "host", "tenant", "device_key"}
+#: #11667 (A3) : réponse à une décision ameesh, signée par la clé d'appareil —
+#: `digest` = "sha256:" + decisions.answer_digest(vue, texte, option, humain),
+#: `option` = la clé choisie ou null (réponse libre), `summary_digest` = digest
+_DECISION_FIELDS = _COMMON_FIELDS | {"decision_id", "digest", "option"}
+_OPTION_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _STANDING_FIELDS = _COMMON_FIELDS | {"standing"}
 #: #7629 : le bénéficiaire, les cibles et la charte sont OPTIONNELS dans le
 #: reçu ; c'est la politique du canon qui décide si leur absence est permise.
@@ -439,6 +455,8 @@ class ReceiptVerdict:
     digest: str = ""
     login_id: str = ""
     attach_id: str = ""
+    #: #11667 : la décision ameesh dont le reçu signe la réponse (0 sinon)
+    decision_id: int = 0
     nonce: str = ""
     challenge: str = ""
     iat: int = 0
@@ -613,7 +631,7 @@ def _check_standing(standing, iat: int) -> None:
 
 def check_request(request) -> str:
     """Valide la forme d'une demande ; renvoie sa nature
-    (`action` | `standing` | `login` | `attach`)."""
+    (`action` | `standing` | `login` | `attach` | `decision`)."""
     if not isinstance(request, dict):
         raise ReceiptError("request: object expected")
     keys = set(request)
@@ -623,10 +641,13 @@ def check_request(request) -> str:
         kind = "login"
     elif "attach_id" in keys:
         kind = "attach"
+    elif "decision_id" in keys:
+        kind = "decision"
     else:
         kind = "action"
     expected = {"standing": _STANDING_FIELDS, "login": _LOGIN_FIELDS,
-                "attach": _ATTACH_FIELDS, "action": _ACTION_FIELDS}[kind]
+                "attach": _ATTACH_FIELDS, "decision": _DECISION_FIELDS,
+                "action": _ACTION_FIELDS}[kind]
     if "accord" in keys and kind in _ACCORD_KINDS:
         expected = expected | {"accord"}
     if keys != expected:
@@ -639,6 +660,12 @@ def check_request(request) -> str:
     if kind == "login":
         if request["decision"] not in LOGIN_DECISIONS:
             raise ReceiptError("request.decision (login): view, done or cancel expected")
+    elif kind == "decision":
+        # #11667 : le choix est dans `option` et dans l'empreinte ; le reçu
+        # dit seulement que l'owner approuve CETTE réponse
+        if request["decision"] != "approve":
+            raise ReceiptError("request.decision (decision): approve expected (the choice "
+                               "is the signed option)")
     elif request["decision"] not in DECISIONS:
         raise ReceiptError("request.decision: approve or deny")
     if not isinstance(request["summary_digest"], str) or not _DIGEST_RE.fullmatch(request["summary_digest"]):
@@ -685,6 +712,21 @@ def check_request(request) -> str:
         device = request["device_key"]
         if not isinstance(device, str) or not _CREDENTIAL_RE.fullmatch(device):
             raise ReceiptError("request.device_key: device credential_id expected")
+    elif kind == "decision":
+        decision_id = request["decision_id"]
+        if type(decision_id) is not int or decision_id <= 0:
+            raise ReceiptError("request.decision_id: positive decision number expected")
+        if not isinstance(request["digest"], str) or not _DIGEST_RE.fullmatch(request["digest"]):
+            raise ReceiptError("request.digest: \"sha256:<hex>\" expected")
+        if not _same(request["summary_digest"], request["digest"]):
+            raise ReceiptError("request.summary_digest: the answer digest expected")
+        option = request["option"]
+        if option is not None and (not isinstance(option, str)
+                                   or not _OPTION_KEY_RE.fullmatch(option)):
+            raise ReceiptError("request.option: option key or null (free answer) expected")
+        if exp - iat > DECISION_MAX_TTL:
+            raise ReceiptError("request (decision): validity of at most %d s"
+                               % DECISION_MAX_TTL)
     else:
         _check_standing(request["standing"], iat)
     if "accord" in request:
@@ -936,7 +978,8 @@ def _verify(db: Db, receipt, policy: Policy | None, *, kind: str | None,
             expected_login: dict | None, expect_decision: str | None,
             consume_by: str | None, now: float | None,
             expected_attach: dict | None = None,
-            expected_operation: str | None = None) -> tuple[ReceiptVerdict, Receipt | None]:
+            expected_operation: str | None = None,
+            expected_decision: dict | None = None) -> tuple[ReceiptVerdict, Receipt | None]:
     policy = policy or Policy()
     moment = time.time() if now is None else float(now)
     ctx: dict = {}
@@ -954,7 +997,7 @@ def _verify(db: Db, receipt, policy: Policy | None, *, kind: str | None,
         credential_id=parsed.credential_id, decision=request["decision"],
         action_id=request.get("action_id", ""), digest=request.get("digest", ""),
         login_id=request.get("login_id", ""), attach_id=request.get("attach_id", ""),
-        nonce=request["nonce"], challenge=parsed.challenge.hex(),
+        decision_id=request.get("decision_id", 0), nonce=request["nonce"], challenge=parsed.challenge.hex(),
         iat=request["iat"], exp=request["exp"], standing=request.get("standing"),
     )
 
@@ -971,6 +1014,37 @@ def _verify(db: Db, receipt, policy: Policy | None, *, kind: str | None,
                          if parsed.facade == "ed25519" else ""))
     if kind is not None and parsed.kind != kind:
         return refuse(KIND, "receipt of kind %s, %s expected" % (parsed.kind, kind))
+    if parsed.kind == "decision" and parsed.facade != DECISION_FACADE:
+        # #11667 : une réponse de décision n'est signée que par la clé
+        # d'appareil (device-es256, decision-sign) ; la clé owner du PC signe
+        # par `ameesh decide --key` (mesh_approvals), jamais par un reçu
+        return refuse(FACADE, "a decision receipt is signed by a %s device key only, not %s"
+                      % (DECISION_FACADE, parsed.facade))
+    if expected_decision is not None:
+        if parsed.kind != "decision":
+            return refuse(KIND, "expected_decision given for a receipt of kind %s"
+                          % parsed.kind)
+        if not isinstance(expected_decision, dict) or set(expected_decision) != set(
+                DECISION_BINDING_FIELDS):
+            return refuse(FORMAT, "expected_decision: %s expected"
+                          % list(DECISION_BINDING_FIELDS))
+        for name in DECISION_BINDING_FIELDS:
+            expected, actual = expected_decision[name], request[name]
+            if name == "decision_id":
+                same = type(expected) is int and expected == actual
+            elif expected is None or actual is None:
+                same = expected is None and actual is None
+            else:
+                same = isinstance(expected, str) and _same(expected, actual)
+            if not same:
+                return refuse(DIGEST_MISMATCH if name == "digest" else DECISION_MISMATCH,
+                              "the receipt signs %s %r, not %r" % (name, actual, expected))
+    elif parsed.kind == "decision" and (expected_digest is not None
+                                        or expected_action_id is not None
+                                        or expected_login is not None
+                                        or expected_attach is not None):
+        return refuse(KIND, "a decision receipt is bound by expected_decision (decision, "
+                            "answer digest, option, requester), not by an action")
     if parsed.kind == "standing" and consume_by:
         return refuse(KIND, "a standing receipt is consumed by registering the grant "
                             "(register_standing), not here")
@@ -1024,7 +1098,12 @@ def _verify(db: Db, receipt, policy: Policy | None, *, kind: str | None,
         return refuse(KIND, "an attach receipt is bound by expected_attach (agent, host, "
                             "tenant, device), not by an action or a login challenge")
     if consume_by:
-        if parsed.kind == "attach":
+        if parsed.kind == "decision":
+            if expected_decision is None:
+                return refuse(UNBOUND, "consuming a decision receipt requires "
+                                       "expected_decision recomputed from the current "
+                                       "decision (otherwise it would answer any decision)")
+        elif parsed.kind == "attach":
             required = set(ATTACH_BINDING_FIELDS)
             if not isinstance(expected_attach, dict) or set(expected_attach) != required:
                 return refuse(UNBOUND, "consuming an attach receipt requires expected_attach "
@@ -1079,6 +1158,13 @@ def _verify(db: Db, receipt, policy: Policy | None, *, kind: str | None,
         key = parse_public_key(parsed.facade, b64u_decode(row["public_key"], "stored key"))
     except ReceiptError as exc:
         return refuse(KEY, "stored key unusable: %s" % exc)
+    if parsed.kind == "decision":
+        # #11667 : l'opération decision-sign nommée par le canon sur CETTE clé
+        # d'appareil (enrôlement prouvé, #11666) ; decision-sign-key jamais
+        refusal = _decision_device.signer_refusal(
+            row, expected_operation or _decision_device.OPERATION)
+        if refusal:
+            return refuse(OPERATION, "device decision signature refused: %s" % refusal)
 
     # 3 bis. #7631 : opérations nommées par le canon pour la clé fichier
     if file_key:
@@ -1532,7 +1618,8 @@ def verify_receipt(db: Db, receipt, policy: Policy | None = None, *,
                    expect_decision: str | None = "approve", consume_by: str | None = None,
                    now: float | None = None,
                    expected_attach: dict | None = None,
-                   expected_operation: str | None = None) -> ReceiptVerdict:
+                   expected_operation: str | None = None,
+                   expected_decision: dict | None = None) -> ReceiptVerdict:
     """Vérifie un reçu ; le consomme (une fois, atomiquement) si `consume_by`.
 
     Sans `consume_by`, le nonce est seulement contrôlé (non encore consommé) :
@@ -1546,7 +1633,11 @@ def verify_receipt(db: Db, receipt, policy: Policy | None = None, *,
     `ATTACH_BINDING_FIELDS`), recalculé par l'hôte de l'agent.
     `expected_operation` (#7631) : l'opération de l'action approuvée,
     recalculée par la porte ; exigée pour un reçu par clé fichier sous accord.
-    `kind=None` accepte les quatre natures ; `expect_decision=None` toutes les
+    `expected_decision` (#11667) : pour un reçu de décision, tous les champs
+    de `DECISION_BINDING_FIELDS`, recalculés par `decisions` depuis la vue
+    courante (jamais lus dans le reçu) ; `expected_operation` y vaut
+    l'opération de la décision (`decision-sign-key` est refusé).
+    `kind=None` accepte les cinq natures ; `expect_decision=None` toutes les
     décisions.
     `now` ne règle que les contrôles faits ici : une consommation recontrôle
     exp et iat en SQL, après le dernier verrou, à l'heure réelle de la base
@@ -1557,8 +1648,46 @@ def verify_receipt(db: Db, receipt, policy: Policy | None = None, *,
         db, receipt, policy, kind=kind, expected_digest=expected_digest,
         expected_action_id=expected_action_id, expected_login=expected_login,
         expect_decision=expect_decision, consume_by=consume_by, now=now,
-        expected_attach=expected_attach, expected_operation=expected_operation)
+        expected_attach=expected_attach, expected_operation=expected_operation,
+        expected_decision=expected_decision)
     return verdict
+
+
+def recheck_decision_receipt(db: Db, receipt, *, expected_decision: dict,
+                             consumed_by: str, canon: str = "") -> tuple[bool, str, dict | None]:
+    """#11667 : revérifie après coup un reçu de décision DÉJÀ consommé (preuve
+    gardée avec la réponse, `decisions.verify_proof`) : forme, liaison à la
+    décision, authentificateur encore ACTIF et portant decision-sign,
+    signature ES256, et nonce consommé par `consumed_by`. L'échéance n'est pas
+    rejouée (le reçu a servi avant elle, à la consommation). Rend
+    `(ok, raison, ligne du registre)`."""
+    try:
+        parsed = parse_receipt(receipt)
+    except ReceiptError as exc:
+        return False, "receipt unreadable: %s" % exc, None
+    request = parsed.request
+    if parsed.kind != "decision" or parsed.facade != DECISION_FACADE:
+        return False, "not a %s decision receipt" % DECISION_FACADE, None
+    for name in DECISION_BINDING_FIELDS:
+        if request[name] != expected_decision.get(name):
+            return False, "the receipt signs another %s" % name, None
+    row, _code, reason = _find_authenticator(
+        db, request["approver"], parsed.facade, parsed.credential_id, canon)
+    if row is None:
+        return False, reason, None
+    refusal = _decision_device.signer_refusal(row, _decision_device.OPERATION)
+    if refusal:
+        return False, refusal, row
+    try:
+        key = parse_public_key(parsed.facade, b64u_decode(row["public_key"], "stored key"))
+    except ReceiptError as exc:
+        return False, "stored key unusable: %s" % exc, row
+    if not key.verify(parsed.challenge, parsed.proof_bytes["signature"]):
+        return False, "invalid %s signature" % key.alg, row
+    state = storage.of(db).nonces.state(request["approver"], request["nonce"])
+    if not state or state.get("consumed_by") != consumed_by:
+        return False, "receipt nonce not consumed by %s" % consumed_by, row
+    return True, "", row
 
 
 def consume_nonce(db: Db, approver: str, nonce: str, *, by: str, exp: int, iat: int,

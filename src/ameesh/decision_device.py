@@ -427,7 +427,9 @@ def propose_canon_removal(cfg, revoked: dict, fp: str, *, run=_run) -> dict:
 
 USAGE = ("usage: ameesh decide device enroll --public-key B64 --credential-id ID "
          "[--human human:NAME] (--lot ID | --new-lot TITLE) [--json]\n"
-         "        ameesh decide device revoke <sha256 fingerprint> [--json]")
+         "        ameesh decide device revoke <sha256 fingerprint> [--json]\n"
+         "        ameesh decide device answer-key (init|show) --key-file PATH "
+         "--human human:NAME [--canon ID] [--json]")
 
 
 def _enroll_owner(cfg, db, *, requester: str, lot: str | None) -> str | None:
@@ -553,12 +555,31 @@ def cmd_revoke(cfg, argv: list[str]) -> int:
     return 1 if failed else 0
 
 
+def cmd_answer_key(cfg, argv: list[str]) -> int:
+    """#11667 : la clé de réponse d'ameesh et le code d'enrôlement, portés par
+    le canal de notification qui relève les réponses signées sur l'appareil
+    (`answer_key_command` de son fournisseur, lu par le registre des
+    modules : le cœur ne nomme aucun module)."""
+    from .modules import registry as modules_registry
+    for kind in modules_registry.notify_channel_kinds():
+        provider = modules_registry.notify_channel(kind)
+        command = getattr(provider, "answer_key_command", None)
+        if callable(command):
+            try:
+                return command(argv)
+            except ValueError as exc:
+                raise DeviceError(str(exc)) from exc
+    raise DeviceError("no notification channel module fetches device-signed answers "
+                      "(answer-key unavailable in this profile)")
+
+
 def main(cfg, argv: list[str]) -> int:
-    if not argv or argv[0] not in ("enroll", "revoke"):
+    commands = {"enroll": cmd_enroll, "revoke": cmd_revoke, "answer-key": cmd_answer_key}
+    if not argv or argv[0] not in commands:
         print(USAGE, file=sys.stderr)
         return 2
     try:
-        return (cmd_enroll if argv[0] == "enroll" else cmd_revoke)(cfg, argv[1:])
+        return commands[argv[0]](cfg, argv[1:])
     except DeviceError as exc:
         print("refused: %s" % exc, file=sys.stderr)
         return 1

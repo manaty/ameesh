@@ -181,6 +181,9 @@ KEPT = (
     "key_events.holder", "key_events.name", "key_holders.name", "mesh_approvals.approver",
     "mesh_approvals.consumed_by", "mesh_consumed_nonces.approver",
     "mesh_consumed_nonces.consumed_by",
+    # #11667 (0675) : l'humain qui a signé une réponse d'appareil relevée
+    # (human:<nom>, comme mesh_consumed_nonces.approver) : preuve datée.
+    "decision_device_answers.approver",
     # #6873 (0566) : la révocation est une preuve datée (acteur, raison) ;
     # sa colonne vit avec le module `dev` (P1b #7650).
     # #7119 (0574) : le journal des grants d'attach est une preuve datée (grant
