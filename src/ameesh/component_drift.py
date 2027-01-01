@@ -306,6 +306,15 @@ def assess(report: cr.Report, bounds, *, open_lots: dict,
                                   "à jour sur déclaration, non prouvé : lot "
                                   "gardé", lot=lot_id))
                 continue
+            artifact = work._code_artifact(lot)
+            if artifact:
+                # #11638 : un lot qui porte du code se fusionne, il ne se clôt
+                # pas `done` ; sinon chaque passe relance le même refus.
+                plans.append(Plan(source, pair.host, pair.component,
+                                  pair.placement, "none",
+                                  "à jour ; le lot porte %s : laissé à sa "
+                                  "fusion" % artifact, lot=lot_id))
+                continue
             proof = "sonde : a-jour sur la release %s" % (
                 _release_label(report.release))
             if pair.observed:

@@ -24,7 +24,7 @@ import time
 import unittest
 from unittest import mock
 
-from ameesh import offload, prevalidation
+from ameesh import offload, platform, prevalidation
 from ameesh.platform import offload_shell
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
@@ -34,6 +34,8 @@ from tests.test_4304_paquet_poussee_precoce import paquet_auto  # noqa: E402
 from tests.test_l159b_offload import AMEESH, OffloadBase  # noqa: E402
 
 
+@unittest.skipUnless(platform.is_linux(),
+                     "offload : le côté VM est Linux seulement (L68)")
 class CacheHorsBorneTest(OffloadBase):
     """Un cache absent (construction plus longue que `--timeout` de la série)
     ne rend pas non conclusifs des tests qui tiennent dans la borne."""
