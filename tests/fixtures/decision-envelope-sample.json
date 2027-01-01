@@ -1,0 +1,60 @@
+{
+  "aad": "1|299ea184-e397-5951-8105-7f2cf96f4e32|2026-12-31T23:00:00Z|decision|af9b2348-737c-5172-b2cc-b0b596420b0f|pending",
+  "envelope": {
+    "alert_id": "299ea184-e397-5951-8105-7f2cf96f4e32",
+    "ciphertext": "5IlcOdgStZq/Ka//r6KwhtEnDaADM/wHrHuHb3HWY4TVVaWnREVs6K7zjIJisDIhoCy6k1jBHWvgzGeOphw8nLB2mfNL4wkirJXe3ADHHPygS3WWKL6RqaoDKwF6fci1kaADHbf55ASb2FwXW+ipZsmh69oA2OMqtIGqbpVmUy7j2feItxFFNdaWkEeG3tPct9DY7o80QjVYipouO3XMKwPMt1Gc2vnRFCJpVYxgtby0vmRpaZn3kZwWd5KPF9Lw1g7NZV79OCS7SVY9I9D2b5wNLpk/ewvbsQzhjTXsDq4otPq5+i85O5+9hDT6IwVrwR8SaGEZrTjIJQO7qSfOEX9havVLk89lEgchQwBVDP/C1jks7JOEkx8V07BfQ87DYLmgWaSZKZ0S1T2ccBfAMD6bXmEZaUQlmWPNEzPzmbSlhXxYXqIXfgtHwToDIVd8T2qC1W3dx6hT8T2CihEDJEIu6BPxt8Pz5vaU6QB1NYwISFJkm1KIwb4sd6I9Mkq9iIcJ8J60ViDB1rgPUPiK9ig1qdJuDBVmqDmE/Z7PnhBtKfIdOvoXd4Zclnn0vQEQkPfwnrRXfgbSYxR0QVOHdRKHsgxfHBUaCNlNgCE9gUURov9GWq+FfO4YhJwClN66s/IOPba/XhLsbCXbpF7b4EGTJemwbQ==",
+    "kind": "decision",
+    "nonce": "AAECAwQFBgcICQoL",
+    "occurred_at": "2026-12-31T23:00:00Z",
+    "severity": "urgent",
+    "state": "pending",
+    "subject_id": "af9b2348-737c-5172-b2cc-b0b596420b0f",
+    "v": 1,
+    "wraps": [
+      {
+        "gen": 1,
+        "key_id": "wrap-1",
+        "wrap": "AeBbGuMiAkg4CV/979hlRo3bd7FLLdJ1F16gq0KU+m16FBUWFxgZGhscHR4f6/Se6JzbmKF3Ip6LSIh+ni2pwyKNm2un/hndHou8jSjOhhOmFP+rKUz4NtGnRzSf"
+      }
+    ]
+  },
+  "plaintext": {
+    "due_ts": 1798848000.0,
+    "kind": "decision",
+    "lot_title": "titre du lot",
+    "needs_signature": true,
+    "owner": "human:owner",
+    "project": "ameesh",
+    "recommend": "a",
+    "replaced_by": null,
+    "state": "pending",
+    "subject_id": "af9b2348-737c-5172-b2cc-b0b596420b0f",
+    "urgent": true,
+    "view": {
+      "created_ts": 1798758000.0,
+      "id": 4242,
+      "lot": 11665,
+      "options": [
+        {
+          "key": "a",
+          "label": "oui"
+        },
+        {
+          "key": "b",
+          "label": "non"
+        }
+      ],
+      "question": "Allumer le canal mesh-alerts en staging ? « oui » 🚀",
+      "requester": "mesh-design"
+    },
+    "why": "parce que"
+  },
+  "recipient": {
+    "account_id": "b1e3c612-4825-4716-abe9-194ab3acde43",
+    "gen": 1,
+    "private_key_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+    "public_key_hex": "07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c"
+  },
+  "schema": "ameesh-decision-envelope-sample/1",
+  "source": "#11665 / #11668 : test key only, never a real key"
+}

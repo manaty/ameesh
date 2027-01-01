@@ -2407,7 +2407,10 @@ def empty_state() -> dict:
             "avatar_signals": {},
             #: #11120 : fenêtres de regroupement des alertes « note périmée »
             #: par lot de découpage (lot → {event, since, lots}).
-            "stale_note_alerts": {}}
+            "stale_note_alerts": {},
+            #: #11665 : enveloppes `decision` déjà acceptées par un canal
+            #: (`<canal>|<envelope_id>` → instant), une par état de décision
+            "decision_feed": {}}
 
 
 #: #3576 : le document d'envoi et son bail d'exécution sont partagés en base
@@ -2422,6 +2425,9 @@ def empty_state() -> dict:
 #: `TimeoutStartSec=10min` de l'unité de rôle (`role_timers.render_service`) :
 #: la passe s'arrête d'elle-même avant.
 STATE_SCOPE = "alerts"
+#: #11665 : durée de vie d'une marque du registre `decision_feed` (le hub
+#: déduplique par identifiant d'enveloppe au-delà)
+DECISION_FEED_LEDGER_S = 30 * 86400.0
 STATE_LEASE_S = 90.0
 
 #: #7634 : délai laissé à l'avatar d'un humain pour lire son courrier avant
@@ -3953,6 +3959,9 @@ class Notifier:
         # #9928 : les avis one-shot des applications passent par le même
         # livreur, mais jamais par `active` ni par une résolution.
         self._notices(db, router, now)
+        # #11665 : les décisions de l'owner, chiffrées, vers les canaux qui
+        # savent les porter (Nexlink) ; jamais leur texte en clair.
+        self._decision_feed(db, now)
         self._avatar_signals(db, now)
         self._journal_capacity(db, current, now)
         self._journal_alerts(db, notifications, deferred=deferred_auth_blocked)
@@ -5722,6 +5731,70 @@ class Notifier:
                      % (notice_id, type(exc).__name__))
             return
         entry["notice_delivered"] = True
+
+    def _decision_feed(self, db, now: float) -> None:
+        """#11665: publish each decision state once per capable channel.
+
+        A channel kind opts in by offering ``publish_decisions`` (today the
+        `nexlink` module). The recipients are the decisions' owners (the
+        default human for a decision without a precise owner); each owner's
+        routed channels receive their own decisions only. A failure is
+        logged and retried at the next pass; nothing is marked sent."""
+        if self._hold_tripped():
+            return
+        if db is None or self.dry_run or not self._effects_open():
+            return
+        if not hasattr(self.sender, "channel_state"):
+            return
+        capable = {}
+        for channel in self.ncfg.channels.values():
+            provider = channel_provider(channel.kind)
+            publish = getattr(provider, "publish_decisions", None)
+            enabled = getattr(provider, "decisions_enabled", None)
+            if callable(publish) and (not callable(enabled) or enabled(channel)):
+                capable[channel.name] = publish
+        if not capable:
+            return   # aucun canal allumé : la base n'est pas lue
+        from . import decisions as decisions_mod
+        default = normalize_human(self.ncfg.default_human)
+        by_human: dict = {}
+        try:
+            views = decisions_mod.pending(db, now) + decisions_mod.history(db, now)
+        except Exception as exc:  # noqa: BLE001 — une table illisible ne bloque pas
+            self.log("decision feed unreadable (%s)" % type(exc).__name__)
+            return
+        for view in views:
+            human = normalize_human(view.get("owner")) or default
+            if human:
+                by_human.setdefault(human, []).append(view)
+        if not by_human:
+            return
+        ledger = self.state.get("decision_feed")
+        if not isinstance(ledger, dict):
+            ledger = self.state["decision_feed"] = {}
+        for mark, ts in list(ledger.items()):
+            try:
+                stale = now - float(ts) > DECISION_FEED_LEDGER_S
+            except (TypeError, ValueError):
+                stale = True
+            if stale:
+                del ledger[mark]
+        for human, owned in sorted(by_human.items()):
+            for channel in self.ncfg.channels_for(human):
+                publish = capable.get(channel.name)
+                if publish is None:
+                    continue
+                if not self._effects_open():
+                    return
+                try:
+                    sent = publish(self.sender, channel, owned, ledger, now)
+                except ChannelError as exc:
+                    self.log("decision feed on %s not delivered (%s)"
+                             % (channel.name, _clean(exc, 160)))
+                    continue
+                if sent:
+                    self.delivery_dirty = True
+                    self.log("decision feed: %d envelope(s) on %s" % (sent, channel.name))
 
     def _notices(self, db, router: Router, now: float) -> None:
         """Collect the pending one-shot notices and hand them to the deliverer.
