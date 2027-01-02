@@ -2608,10 +2608,14 @@ verifier_fenetre_agents() {
 # #11710 : au retour vers N-1, `role timers --install` réécrit les unités
 # résidentes de N en oneshot mais ne stoppe pas leurs processus actifs, qui
 # empêcheraient les minuteries N-1 de lancer leurs oneshots. Le helper
-# (envoyé par l'entrée standard, exécuté comme le compte ameesh) arrête les
-# boucles restantes et prouve leur mort ; il ne touche pas un oneshot N-1.
+# (envoyé par l'entrée standard) arrête les boucles restantes et prouve leur
+# mort ; il ne touche pas un oneshot N-1.
+# #5094 : transport administratif direct (SSH root), sans runuser ameesh qui
+# perdrait l'accès aux processus non dumpables ; l'environnement du compte et
+# du bus utilisateur d'ameesh lui est fourni.
 arreter_boucles_residentes_agents() {
-  utilisateur_agents_stdin python3 - < "$ICI/boucles-residentes.py"
+  ENTREE_STDIN=1 ssh_agents "uid=\$(id -u ameesh); HOME=/home/ameesh XDG_RUNTIME_DIR=/run/user/\$uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/\$uid/bus python3 -" \
+    < "$ICI/boucles-residentes.py"
 }
 
 controler_agents() {
