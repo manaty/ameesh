@@ -987,6 +987,7 @@ a compatibility window on roadmap links (2.2). See
 - **v2.64.0** (2027-01-02): +2 internal lots.
 - **v2.65.0** (2027-01-02): Migrations 0678; +6 internal lots.
 - **v2.65.1** (2027-01-02): +6 internal lots.
+- **v2.66.0** (2027-01-02): Migrations 0679; Commands capabilities; +13 internal lots.
 <!-- generated releases: end -->
 
 ## In progress
