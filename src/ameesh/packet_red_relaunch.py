@@ -14,8 +14,8 @@ pilote=<nom>]`) et un courrier urgent. Ce module, appelé par le tic release
 `RELAUNCH_S` tant qu'aucun geste n'est vu sur le porteur depuis la marque :
 
 * une tentative de (re)composition (`paquet-horaire: tentative `) ;
-* une nouvelle demande de ci-full (`ci-label reserve|applied … sha=<tête>`) ou
-  un run de la tête, autre que le run consigné ou encore en cours ;
+* une nouvelle demande de ci-full (`ci-label reserve|applied … sha=<tête>`),
+  un run de la tête créé après la marque, ou le run consigné relancé ;
 * la note explicite du pilote `rouge pris en main : …` ;
 * un nouveau rouge consigné (l'épisode suivant prend la main) ;
 * une tête gelée différente, un porteur clos ou fusionné.
@@ -72,6 +72,19 @@ def episode(events: list[dict]) -> dict | None:
             "pilot": tag.group("pilot")}
 
 
+def _run_ts(row: dict) -> float:
+    """Instant de création du run (GitHub), sinon de sa première vue ; 0 si
+    illisible."""
+    for key in ("created_ts", "first_seen_ts"):
+        try:
+            value = float(row.get(key) or 0)
+        except (TypeError, ValueError):
+            value = 0.0
+        if value > 0:
+            return value
+    return 0.0
+
+
 def gesture(events: list[dict], red: dict, runs: list[dict] | None) -> str:
     """Le geste vu depuis la marque, ou "" (relance due)."""
     for event in events:
@@ -89,7 +102,11 @@ def gesture(events: list[dict], red: dict, runs: list[dict] | None) -> str:
         if _text(row.get("head_sha")).lower() != red["sha"]:
             continue
         if _text(row.get("run_id")) != red["run"]:
-            return "nouveau run %s" % _text(row.get("run_id"))
+            # un run de la même tête antérieur à la marque (rejeu d'avant
+            # l'épisode) n'est pas un geste ; instant illisible : rien inventé
+            if _run_ts(row) > red["ts"]:
+                return "nouveau run %s" % _text(row.get("run_id"))
+            continue
         if _text(row.get("status")).lower() in _IN_FLIGHT:
             return "run relancé"
     return ""

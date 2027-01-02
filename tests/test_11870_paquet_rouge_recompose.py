@@ -227,6 +227,46 @@ class RedRecomposeTest(base.Base):
                              for n in ph.marks(item)))
 
 
+    def test_ecarte_par_la_base_n_est_pas_reattribue_par_son_fichier(self):
+        """B #278586 : TA (égalité) situé à u1 mais rouge sur la base ; u2 ne
+        conclut pas pour TB. Le fichier de TA, changé par la seule u2, ne
+        désigne pas #3807 : aucun retrait, doute au pilote."""
+        self.manifest = MANIFEST
+        run = two_red_run()
+        run["attribution"]["tests"] = [
+            {"test": TA, "status": "probable",
+             "units": [{"lot": 3801, "best": 4}, {"lot": 3807, "best": 4}]},
+            {"test": TB, "status": "probable",
+             "units": [{"lot": 3801, "best": 4}, {"lot": 3807, "best": 1}]}]
+        self.open_carrier(run)
+        git_run = self.shell.run
+
+        def git(cmd, **kw):
+            if cmd[0] == "git" and "diff" in cmd and "--name-only" in cmd:
+                self.shell.calls.append(list(cmd))
+                changed = {"035249f49": "src/a.py\n",
+                           "6f5d44e94": "src/b.py\ntests/test_x.py\n"}[cmd[-1]]
+                return ph.Result(0, changed)
+            return git_run(cmd, **kw)
+
+        self.shell.run = git
+
+        def replay(ctx, sha, tests):
+            if sha in (HEAD, "c" * 40):
+                return ph.Replay("red", failed=tuple(tests))
+            if sha == "035249f49":
+                return ph.Replay("red", failed=(TA,))
+            if sha == "6f5d44e94":
+                return ph.Replay("inconclusive", "délai dépassé")
+            raise AssertionError(sha)
+
+        ph.replay_locally = replay
+        self.assertIn("rouge consigné", ph.tick(self.ctx))
+        self.assertEqual(self.autos(), [])
+        self.assertEqual(self.shell.ran("work", "move"), [])
+        self.assertNotIn("auteur-3807", [to for to, _ in self.shell.mails])
+
+
 class ConstantsTest(unittest.TestCase):
     def test_script_et_veille_lisent_la_meme_marque(self):
         self.assertEqual(relaunch.MARK_RED, ph.MARK_RED)
@@ -303,6 +343,21 @@ class RelaunchTest(unittest.TestCase):
         self.events.pop()
         self.runs = [{"run_id": "91", "head_sha": SHA, "status": "running"}]
         self.assertEqual(self.tick(NOW), [])
+
+    def test_ancien_run_de_la_tete_n_est_pas_un_geste(self):
+        """B #278586 : un run de la même tête antérieur à la marque ne coupe
+        pas la relance ; un run créé après la marque la coupe."""
+        self.runs = [{"run_id": "91", "head_sha": SHA, "status": "failure",
+                      "created_ts": NOW - 900},
+                     {"run_id": "90", "head_sha": SHA, "status": "success",
+                      "created_ts": NOW - 3000, "first_seen_ts": NOW - 2990}]
+        self.assertEqual([r.get("action") for r in self.tick(NOW)], ["relaunched"])
+        self.runs.insert(0, {"run_id": "92", "head_sha": SHA, "status": "failure",
+                             "created_ts": NOW - 50})
+        self.assertEqual(self.tick(NOW + 300), [])
+        # instant illisible : rien inventé, la relance continue
+        self.runs[0] = {"run_id": "92", "head_sha": SHA, "status": "failure"}
+        self.assertEqual([r.get("action") for r in self.tick(NOW + 300)], ["relaunched"])
 
     def test_gel_deplace_ou_rouge_sans_marque_ne_relance_pas(self):
         self.row["frozen_sha"] = "e" * 40

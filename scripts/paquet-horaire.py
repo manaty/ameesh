@@ -3454,15 +3454,18 @@ def finished_red(ctx: Context, item: dict, sha: str, run: dict,
                     "la ci-full nomme : aucun retrait", ambiguous=verdict.ambiguous)
             else:
                 located, flaky, why = locate_on_prefixes(ctx, item, sha, confirmed)
-                located = base_checked(ctx, item, sha, located, verdict.ambiguous)
+                located, base_dropped = base_checked(ctx, item, sha, located,
+                                                     verdict.ambiguous)
                 by_file: dict[int, list[str]] = {}
                 if why:
                     # #11870 : préfixes non concluants ; un test encore sans
                     # unité dont le fichier n'est changé que par une unité la
-                    # désigne.
+                    # désigne. Un test écarté par la base ne désigne
+                    # personne, pas même par son fichier.
                     situated = {t for tests_ in located.values() for t in tests_}
                     by_file = tests_owned_by_one_unit(
-                        ctx, item, sha, [t for t in confirmed if t not in situated])
+                        ctx, item, sha, [t for t in confirmed if t not in situated
+                                         and t not in base_dropped])
                     for lot, tests_ in by_file.items():
                         located.setdefault(lot, []).extend(tests_)
                 located_tests: list[str] = []
@@ -3528,15 +3531,16 @@ def finished_red(ctx: Context, item: dict, sha: str, run: dict,
 
 
 def base_checked(ctx: Context, item: dict, sha: str, located: dict[int, list[str]],
-                 ambiguous: list[str]) -> dict[int, list[str]]:
+                 ambiguous: list[str]) -> tuple[dict[int, list[str]], set[str]]:
     """#11870 : un test ambigu situé à la première unité doit être vert sur la
-    base du manifeste. #3801 écarte les rouges de la base qu'il connaît ; un
+    base du manifeste. Rend `(located, écartés)` : les écartés ne sont
+    attribués par aucune autre preuve (fichier du test). #3801 écarte les rouges de la base qu'il connaît ; un
     test qu'il n'a pas su lire, rouge dès la base, rougirait à chaque préfixe
     et désignerait à tort la première unité. Rouge ou non concluant sur la
     base : le test ne désigne personne (doute au pilote)."""
     doubtful = set(ambiguous)
     if not located or not doubtful:
-        return located
+        return located, set()
     try:
         text = manifest_at(ctx, item, sha)
     except HoraireError:
@@ -3546,7 +3550,7 @@ def base_checked(ctx: Context, item: dict, sha: str, located: dict[int, list[str
     suspect = sorted({test for lot, tests in located.items() if lot in first
                       for test in tests if test in doubtful})
     if not suspect:
-        return located
+        return located, set()
     base = manifest_base(text)
     state, failed = ("inconclusive", set())
     if base:
@@ -3555,7 +3559,7 @@ def base_checked(ctx: Context, item: dict, sha: str, located: dict[int, list[str
     if state == "red" and failed:
         dropped = {test for test in suspect if auto._failure_matches(test, failed)}
     if not dropped:
-        return located
+        return located, set()
     ctx.say("rouge(s) ambigu(s) non vert(s) sur la base %s : %s, sans unité"
             % (base[:12] or "?", ", ".join(sorted(dropped))))
     out: dict[int, list[str]] = {}
@@ -3563,7 +3567,7 @@ def base_checked(ctx: Context, item: dict, sha: str, located: dict[int, list[str
         kept = [test for test in tests if test not in dropped]
         if kept:
             out[lot] = kept
-    return out
+    return out, dropped
 
 
 def unit_files(ctx: Context, item: dict, sha: str) -> list[tuple[list[int], set[str]]] | None:
