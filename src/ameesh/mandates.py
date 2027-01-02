@@ -12,7 +12,7 @@ opération `mandate-set` nommée par le canon sur la clé) :
 * `seq` strictement croissant par approbateur, sous verrou : un reçu de seq
   égal ou inférieur est refusé (`stale_seq`), si bien qu'une suspension ne
   peut être écrasée par un réglage arrivé en retard. Le nonce est consommé
-  dans la transaction qui inscrit le mandat (`avatar_mandates`, 0677).
+  dans la transaction qui inscrit le mandat (`avatar_mandates`, 0679).
 * `delegation_refusal` est lu à CHAQUE signature déléguée, sur la base
   partagée : suspendu, échu, famille retirée ou état illisible → refus clair.
   Sans mandat inscrit, le canon seul vaut (actif, toutes ses familles).

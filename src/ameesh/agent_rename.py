@@ -187,7 +187,7 @@ KEPT = (
     # #11734 (0678) : qui a posé le lien lot → élément de plan, attribution
     # datée comme `work_subjects.author` ; un renommage ne la réécrit pas.
     "work_plan_elements.linked_by",
-    # #11711 (0677) : le journal des mandats signés (approbateur, appliqueur)
+    # #11711 (0679) : le journal des mandats signés (approbateur, appliqueur)
     # est une preuve datée ; un renommage ne le réécrit pas.
     "avatar_mandates.approver", "avatar_mandates.applied_by",
     # #6873 (0566) : la révocation est une preuve datée (acteur, raison) ;

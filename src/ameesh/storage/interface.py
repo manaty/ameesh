@@ -6039,7 +6039,7 @@ class Decisions(Domain):
         raise NotImplementedError
 
     # #11711 : journal des mandats signés de l'avatar délégué
-    # (`avatar_mandates`, 0677). Opérations serveur seules (domaine refusé au
+    # (`avatar_mandates`, 0679). Opérations serveur seules (domaine refusé au
     # contrat médié) ; l'état courant d'un approbateur = la ligne de plus
     # grand seq.
     def mandate_lock(self, approver: str) -> None:

@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-only
--- 0677_avatar_mandates — #11711 (A1 de #11706) : le mandat signé de
+-- 0679_avatar_mandates — #11711 (A1 de #11706) : le mandat signé de
 -- l'approbateur sur son avatar délégué.
 --
 -- Journal des reçus `mandate` appliqués, une ligne par (approbateur, seq),
