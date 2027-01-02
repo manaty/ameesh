@@ -28,6 +28,9 @@ _TRANSITIONS = {
 }
 _DATE_OPERATIONS = {"propose-target", "accept-target", "revise-forecast"}
 _OBSERVATIONS = {"observe", "distribute", "propose-target"}
+#: Operations that validate a milestone or the acceptance criterion and are
+#: refused while an attached link quotes a changed contract field.
+_VALIDATIONS = {"observe", "deliver"}
 #: Operations a declared date delegate may record for its responsible. A human
 #: date delegate still needs an owner-signed decision for the two date changes;
 #: a bound agent delegate records them with an approval reference and an
@@ -473,6 +476,18 @@ def apply(db, project_id, *, actor, revision, expected_version, decision_id, ope
             raise LifecycleError("this decision requires the project's responsible human or an authorized date delegate")
         if len(events) != expected_version:
             raise LifecycleError("project decisions changed, read the project again")
+        if operation in _VALIDATIONS:
+            from . import roadmap_project_links as links_mod
+            gaps = links_mod.blocking_scope_gaps(tx, project_id, project["revision"], definition)
+            if gaps:
+                detail = "; ".join(
+                    "%s %s (%s: %s)" % (gap["target_kind"], gap["target_id"], gap["relation"],
+                                        ", ".join(gap["scope_gap"]))
+                    for gap in gaps)
+                raise LifecycleError(
+                    "project scope changed since an attachment revision; re-attach the affected "
+                    "link to %s with a reason before validating a milestone (%s)"
+                    % (project["revision"], detail))
         if delegated and human:
             try:
                 roadmap_signed.check(tx, signed_decision,

@@ -100,6 +100,10 @@ INSERT INTO pg_temp.bureau_spec(rel, priv, cols) VALUES
   -- exige un droit UPDATE) ; `zz_ameesh_limited_login` (0648) refuse tout DML
   -- réel sur les définitions.
   ('roadmap_projects','SELECT',NULL),
+  -- #11801 : l'écart de périmètre lit la définition d'une révision d'attache
+  -- dans l'historique immuable (0624), pour `portfolio get|affected|gantt`
+  -- et `ameesh work show`. Lecture seule, sans droit d'écriture.
+  ('roadmap_project_revisions','SELECT',NULL),
   ('roadmap_projects','UPDATE',ARRAY['id']),
   ('roadmap_project_events','SELECT',NULL),
   ('roadmap_project_events','INSERT',ARRAY['project_id','version','decision_id','decision','before_value','after_value','binding_id']),

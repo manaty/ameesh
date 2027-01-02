@@ -630,6 +630,8 @@ HORS_CONTRAT = {
         # #9898 (0649) : approbation d'une vérification déléguée et marqueur
         # du chemin agent, lus par le portefeuille, fermés au superviseur.
         "approval", "delegated",
+        # #11801 (0681) : motif d'une ré-attache à une révision nouvelle.
+        "reason",
         "signed_decision", "signed_by", "created_at"},
     "host_release_fences": {"operation", "probe", "created_at"},
     "host_release_fence_receipts": {"action_id", "operation", "step", "receipt",

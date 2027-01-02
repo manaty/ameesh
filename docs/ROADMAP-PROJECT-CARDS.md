@@ -65,6 +65,14 @@ delegates:
   dates: [human:bruno, agent:field-bot]
 ```
 
+A card rewrite that changes `outcome`, `acceptance_criterion`, `first_milestone`
+or `target` leaves every already attached lot under the old revision visible
+with its `attached_revision` and a `scope_gap` listing the changed fields.
+Until the link is re-attached to the current revision with a top-level `reason`
+and a new decision ID, `observe` and `deliver` are refused; the attachment
+revision is exposed by `portfolio get`, `portfolio affected`, `portfolio gantt`
+and `ameesh work show` (#11801). No automatic relaunch or detachment occurs.
+
 Optional `products` and `documents` are lists of opaque references such as
 `{type: document, ref: runbook-17, revision: "4"}`. Each entry requires
 `type` and `ref`; a revision is optional. Local entries of `related_projects`

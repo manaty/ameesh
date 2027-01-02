@@ -50,6 +50,8 @@ def parse_decision(text):
             raise ValueError("only attach names a milestone")
         optional = ({"signed_decision", "approval"}
                     if doc["operation"] == "verify" else set())
+        if doc["operation"] == "attach":
+            optional.add("reason")
     else:
         required.add("source")
         optional = {"reason"}
@@ -77,7 +79,8 @@ def apply(db, project_id, doc, actor, binding_id=None):
                                  request_id=doc["decision_id"], expected_version=doc["expected_version"], binding_id=binding_id,
                                  signed_decision=doc.get("signed_decision"),
                                  approval=doc.get("approval"),
-                                 milestone=doc["data"].get("milestone"))
+                                 milestone=doc["data"].get("milestone"),
+                                 reason=doc.get("reason"))
     return lifecycle.apply(db, project_id, actor=actor, revision=doc["revision"],
                            expected_version=doc["expected_version"], decision_id=doc["decision_id"],
                            operation=doc["operation"], data=doc["data"], source=doc["source"],
