@@ -368,8 +368,16 @@ class PreflightCliPrecedentTest(VmAgentsHarness):
         pose = self.run_vm_de(SCRIPT, 'timers')
         self.assert_mesh_design_controle(pose)
         self.installer_cli(self.n1 / 'src')
+        # #11710 : ne garder que les appels du contrôle, pour prouver que le
+        # CLI N-1 repose les unités de rôle avant de les juger (une unité de N
+        # est une boucle résidente que N-1 dit périmée).
+        (self.state / 'cli-n1.log').write_text('', encoding='utf-8')
         self.assert_vert(self.run_vm('controler'))
-        # #6643 : le retour a bien reposé la minuterie avec le CLI N-1 avant
+        lignes = (self.state / 'cli-n1.log').read_text(encoding='utf-8').splitlines()
+        self.assertIn('role timers --install', lignes)
+        self.assertLess(lignes.index('role timers --install'),
+                        lignes.index('role timers --check'))
+        # #6643 : le contrôle a bien reposé la minuterie avec le CLI N-1 avant
         # de la contrôler (l'unité de N lance `ameesh auditor tick`).
         self.assertIn('role timers --role auditeur --install',
                       (self.state / 'cli-n1.log').read_text())
@@ -454,6 +462,9 @@ TOUTES = ('verifier', 'controler', 'retour')
 CONTROLES_CLI = {
     'ameesh_agents doctor --profiles': dict(etapes=TOUTES),
     'ameesh_agents doctor': dict(etapes=TOUTES),
+    # #11710 : repose les unités avec le CLI installé avant de les juger ; un
+    # retour vers N-1 (unités résidentes de N) reste ainsi vert.
+    'ameesh_agents role timers --install': dict(etapes=TOUTES),
     'ameesh_agents role timers --check': dict(etapes=TOUTES),
     # sonde du code installé (#5937) : connue de tout CLI, elle décide du suivant
     'python_agents -c': dict(etapes=TOUTES),

@@ -2723,6 +2723,12 @@ controler_agents() {
   # #3311 × #3327 : le CLI lit son DSN dans l'EnvironmentFile du service ; un
   # appel direct sous runuser n'a pas cet environnement et échoue sur un hôte
   # sain. `ameesh_agents` passe par systemd-run + EnvironmentFile, comme doctor.
+  # #11710 : les unités des passes courtes sont devenues des boucles
+  # résidentes ; reposer les unités avec le CLI INSTALLÉ avant de les juger,
+  # comme la minuterie de l'auditeur (#6643, #11707) et le retour (#8380),
+  # garde le contrôle vert après un retour vers N-1 (unités de N) et sous N
+  # (pose idempotente). Un échec de pose est un échec du contrôle.
+  ameesh_agents role timers --install || echec=1
   ameesh_agents role timers --check || echec=1
   # #5863 : le passage court de l'auditeur, posé jusqu'ici à la main (3 h).
   # #5937 : contrôlé seulement si le code INSTALLÉ connaît ce passage. Un CLI
