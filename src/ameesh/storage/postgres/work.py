@@ -1209,7 +1209,7 @@ class WorkItems(interface.WorkItems):
             "         FROM work_item_events e"
             "        WHERE e.work_item_id = w.id) j ON true"
             "     LEFT JOIN LATERAL ("
-            "       SELECT max(coalesce(t.started_at, t.recorded_at)) FILTER ("
+            "       SELECT max(greatest(t.started_at, t.recorded_at)) FILTER ("
             "                WHERE btrim(t.agent) = btrim(w.assignee)) AS turn_at"
             "         FROM turn_costs t"
             "        WHERE t.work_item_id = w.id) tc ON true"
@@ -1295,7 +1295,7 @@ class WorkItems(interface.WorkItems):
             "      FROM work_item_events e"
             "     WHERE e.work_item_id = w.id) j ON true"
             "  LEFT JOIN LATERAL ("
-            "    SELECT max(coalesce(t.started_at, t.recorded_at)) FILTER ("
+            "    SELECT max(greatest(t.started_at, t.recorded_at)) FILTER ("
             "             WHERE btrim(t.agent) = btrim(w.assignee)) AS turn_at"
             "      FROM turn_costs t"
             "     WHERE t.work_item_id = w.id) tc ON true"
@@ -1421,7 +1421,7 @@ class WorkItems(interface.WorkItems):
                 (*interface.ASSIGN_NOTE_PREFIXES, interface.UNKNOWN_ACTOR,
                  assignee, ident))
             turn_rows = tx.query(
-                "SELECT extract(epoch from max(coalesce(t.started_at,"
+                "SELECT extract(epoch from max(greatest(t.started_at,"
                 " t.recorded_at)) FILTER ("
                 " WHERE btrim(t.agent) = btrim(%s)))::float8 AS turn_ts"
                 "  FROM turn_costs t WHERE t.work_item_id = %s",

@@ -1802,7 +1802,8 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
               lot_per_agent: float = DEFAULT_LOT_PER_AGENT,
               review_max_per_hour: int = REVIEW_PROPOSAL_MAX_PER_HOUR,
               orchestras=None,
-              agents: set[str] | None = None) -> list:
+              agents: set[str] | None = None,
+              refusals: list | None = None) -> list:
     """Un passage de prise automatique ; rend les prises faites (ou prévues
     en `dry_run`) : `[{item, agent, message_id, kind, notified}]`, `kind`
     valant `lot` (lot non assigné de l'équipe, L165), `review`/`correction`
@@ -1825,8 +1826,14 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
 
     `agents`, quand il est donné, borne les preneurs à ces noms (l'exécuteur
     de leurs hôtes, #804) sans rétrécir `listing` : les gardes et les
-    orchestrateurs prévenus restent ceux du mesh entier."""
-    from . import mail, registry, sous_utilisation, work
+    orchestrateurs prévenus restent ceux du mesh entier.
+
+    #11795 : si le canon exige une version d'ameesh que le paquet installé ne
+    satisfait pas (`requires_ameesh`), aucun élément n'est attribué — lots,
+    propositions de relecture et file d'amélioration — et le motif est ajouté
+    à `refusals` quand l'appelant en fournit une liste (journal de
+    l'exécuteur, journal des refus L165)."""
+    from . import compatibility, mail, registry, sous_utilisation, work
 
     now = time.time() if now is None else float(now)
     st = storage.of(db)
@@ -1936,6 +1943,20 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
     dir_notes = _DirNotes(st.work, [item["id"] for item in lots]
                                    + [item["id"] for item in queue])
     listing = st.operations.listing() if listing is None else listing
+    from . import auditor as auditor_mod
+    try:
+        canons = auditor_mod.load_all(cfg, strict=False) if cfg is not None else []
+    except Exception:
+        # Pas de prise quand le périmètre des rôles est illisible.
+        return []
+    # #11795 : paquet installé incompatible avec la version exigée au canon :
+    # refus avant toute attribution (et avant de réveiller un agent), motif
+    # visible par l'appelant.
+    refusal = compatibility.refusal_for_canons(canons)
+    if refusal:
+        if refusals is not None:
+            refusals.append(refusal)
+        return []
     # #8119 : un lot démarrable sans assigné depuis plus d'une heure alors que
     # des agents éligibles dorment réveille ces agents AVANT la sélection ; la
     # passe les voit ensuite dans son relevé relu. Le sommeil automatique seul
@@ -1948,12 +1969,6 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
                 listing = st.operations.listing()
         except Exception:  # noqa: BLE001 - l'échéance ne fait pas tomber la prise
             pass
-    from . import auditor as auditor_mod
-    try:
-        canons = auditor_mod.load_all(cfg, strict=False) if cfg is not None else []
-    except Exception:
-        # Pas de prise quand le périmètre des rôles est illisible.
-        return []
     # #754 : un agent en pause budget ne prend rien — il n'est déjà pas un
     # candidat (`idle_agents` écarte l'état `blocked`), et rien ici ne doit
     # arrêter les autres : un forfait au seuil (Claude, Codex) privait tout le

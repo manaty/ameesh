@@ -295,13 +295,13 @@ class RewriteDeclarationsTest(unittest.TestCase):
         self.assertEqual(data["declarations"][new_sql]["restore"], new_restore)
 
     def test_comment_renumbering_carries_signed_decision_and_gate_accepts(self):
-        # #10865 : la migration 0848 -> 0847 réécrit son numéro dans un
-        # commentaire (`_comment_numbers`). L'autorisation de staging signée
-        # pour l'ancien numéro suit la migration renumérotée : sa déclaration
-        # est déplacée, son restore et son checksum deviennent ceux des octets
-        # transformés.
+        # #10865, #11840 : la migration 0848 -> 0847 porte son numéro dans un
+        # commentaire. Sa déclaration lie la somme à une décision signée : le
+        # train la renomme sans en réécrire les octets (la somme signée reste
+        # exacte) ; la déclaration est déplacée, son restore suit, son
+        # checksum est inchangé.
         sql = "-- 848 feature\nDROP TABLE legacy;\n"
-        new_text = "-- 847 feature\nDROP TABLE legacy;\n"
+        new_text = sql
         old_sql = MIG + "/0848_feature.sql"
         new_sql = MIG + "/0847_feature.sql"
         old_restore = "src/ameesh/rollback/0848_restore.sql"
@@ -356,6 +356,34 @@ class RewriteDeclarationsTest(unittest.TestCase):
                                signed_decision=lambda *args: True)
         self.assertFalse(refused["allowed"])
         self.assertIn("frozen declaration", refused["files"][0]["reason"])
+
+    def test_unsigned_declaration_still_follows_the_comment_number(self):
+        # #10865 sans décision signée : le numéro du commentaire suit, le
+        # checksum de la déclaration suit les octets transformés
+        sql = "-- 848 feature\nDROP TABLE legacy;\n"
+        old_sql, new_sql = MIG + "/0848_feature.sql", MIG + "/0847_feature.sql"
+        old_restore = "src/ameesh/rollback/0848_restore.sql"
+        _frozen, head = self.merge("lot/5", {
+            old_sql: sql, old_restore: "-- restore 848\n",
+            POLICY: _policy({old_sql: _declaration(sql, 1, old_restore)}),
+        })
+        out = train_migrations.rewrite(self.repo, self.base, head, self.layout, self.row)
+        self.assertEqual(_git(self.repo, "show", out["tree"] + ":" + new_sql),
+                         "-- 847 feature\nDROP TABLE legacy;")
+        self.assertEqual(self.policy_at(out["tree"])["declarations"][new_sql]["checksum"],
+                         _sha("-- 847 feature\nDROP TABLE legacy;\n"))
+
+    def test_sign_at_freeze_project_keeps_every_migration_byte(self):
+        # #11840 : une signature au gel lie la somme au nom logique (#11421) ;
+        # le train renomme sans réécrire, même sans déclaration
+        sql = "-- 848 feature\nCREATE TABLE t (id int);\n"
+        old_sql, new_sql = MIG + "/0848_feature.sql", MIG + "/0847_feature.sql"
+        policy = json.dumps({"schema": "ameesh-staging-migrations/1", "declarations": {},
+                             sm.SIGN_AT_FREEZE: True}) + "\n"
+        _frozen, head = self.merge("lot/6", {old_sql: sql, POLICY: policy})
+        out = train_migrations.rewrite(self.repo, self.base, head, self.layout, self.row)
+        self.assertEqual(_git(self.repo, "show", out["tree"] + ":" + new_sql) + "\n", sql)
+        self.assertEqual(_git(self.repo, "ls-tree", "--name-only", out["tree"], old_sql), "")
 
     def test_two_migrations_one_lot_with_same_suffix_chained_restores(self):
         # ameesh convention rollback/NNNN_restore.sql: two migrations of one

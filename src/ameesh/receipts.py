@@ -114,6 +114,12 @@ DECISION_BINDING_FIELDS = ("decision_id", "digest", "option", "requested_by")
 DECISION_FACADE = "device-es256"
 #: #11667 : durée de vie maximale d'un reçu de décision (contrat N2↔A3, 15 min)
 DECISION_MAX_TTL = 900
+#: #11711 (A1 de #11706) : reçu `mandate` — le mandat de l'avatar délégué,
+#: signé par la clé d'appareil (device-es256, opération mandate-set)
+MANDATE_FACADE = DECISION_FACADE
+MANDATE_MAX_TTL = 900
+MANDATE_STATES = ("actif", "suspendu")
+MANDATE_DIGEST_FIELDS = ("approver", "state", "families", "not_after", "seq")
 ACTION_CLASSES = ("read", "reversible", "irreversible", "costly")
 ACTION_DIGEST_FIELDS = ("action_id", "project", "connector", "operation", "target",
                         "args", "amount", "currency", "policy_version")
@@ -217,6 +223,13 @@ _ATTACH_FIELDS = _COMMON_FIELDS | {"attach_id", "agent", "host", "tenant", "devi
 _DECISION_FIELDS = _COMMON_FIELDS | {"decision_id", "digest", "option"}
 _OPTION_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _STANDING_FIELDS = _COMMON_FIELDS | {"standing"}
+#: #11711 : mandat de l'avatar délégué — `state` actif|suspendu, `families`
+#: (familles de décisions déléguées, bornées par le canon à l'application),
+#: `not_after` (échéance epoch ou null), `seq` (monotone par approbateur) ;
+#: `decision` = approve, `requested_by` = l'approbateur lui-même,
+#: `summary_digest` = mandate_digest(request)
+_MANDATE_FIELDS = _COMMON_FIELDS | {"state", "families", "not_after", "seq"}
+_FAMILY_RE = re.compile(r"^[a-z][a-z0-9-]{0,63}$")
 #: #7629 : le bénéficiaire, les cibles et la charte sont OPTIONNELS dans le
 #: reçu ; c'est la politique du canon qui décide si leur absence est permise.
 #: #7865 : `spend` (facultatif) porte la dimension dépense signée —
@@ -358,6 +371,16 @@ def challenge(request: dict) -> bytes:
         return hashlib.sha256(APPROVAL_DOMAIN + jcs.canonicalize(request)).digest()
     except jcs.JcsError as exc:
         raise ReceiptError("request cannot be canonicalized: %s" % exc) from exc
+
+
+def mandate_digest(request: dict) -> str:
+    """#11711 : « sha256:<hex> » du JCS des champs de `MANDATE_DIGEST_FIELDS`
+    (ce que le mandat règle), porté par `summary_digest`."""
+    try:
+        data = {name: request[name] for name in MANDATE_DIGEST_FIELDS}
+        return "sha256:" + hashlib.sha256(jcs.canonicalize(data)).hexdigest()
+    except (KeyError, TypeError, jcs.JcsError) as exc:
+        raise ReceiptError("mandate cannot be digested: %s" % exc) from exc
 
 
 def action_digest(fields: dict | None = None, **kwargs) -> str:
@@ -631,7 +654,7 @@ def _check_standing(standing, iat: int) -> None:
 
 def check_request(request) -> str:
     """Valide la forme d'une demande ; renvoie sa nature
-    (`action` | `standing` | `login` | `attach` | `decision`)."""
+    (`action` | `standing` | `login` | `attach` | `decision` | `mandate`)."""
     if not isinstance(request, dict):
         raise ReceiptError("request: object expected")
     keys = set(request)
@@ -643,11 +666,13 @@ def check_request(request) -> str:
         kind = "attach"
     elif "decision_id" in keys:
         kind = "decision"
+    elif "seq" in keys:
+        kind = "mandate"
     else:
         kind = "action"
     expected = {"standing": _STANDING_FIELDS, "login": _LOGIN_FIELDS,
                 "attach": _ATTACH_FIELDS, "decision": _DECISION_FIELDS,
-                "action": _ACTION_FIELDS}[kind]
+                "mandate": _MANDATE_FIELDS, "action": _ACTION_FIELDS}[kind]
     if "accord" in keys and kind in _ACCORD_KINDS:
         expected = expected | {"accord"}
     if keys != expected:
@@ -660,12 +685,12 @@ def check_request(request) -> str:
     if kind == "login":
         if request["decision"] not in LOGIN_DECISIONS:
             raise ReceiptError("request.decision (login): view, done or cancel expected")
-    elif kind == "decision":
+    elif kind in ("decision", "mandate"):
         # #11667 : le choix est dans `option` et dans l'empreinte ; le reçu
         # dit seulement que l'owner approuve CETTE réponse
         if request["decision"] != "approve":
-            raise ReceiptError("request.decision (decision): approve expected (the choice "
-                               "is the signed option)")
+            raise ReceiptError("request.decision (%s): approve expected (the choice "
+                               "is signed in the request)" % kind)
     elif request["decision"] not in DECISIONS:
         raise ReceiptError("request.decision: approve or deny")
     if not isinstance(request["summary_digest"], str) or not _DIGEST_RE.fullmatch(request["summary_digest"]):
@@ -727,11 +752,38 @@ def check_request(request) -> str:
         if exp - iat > DECISION_MAX_TTL:
             raise ReceiptError("request (decision): validity of at most %d s"
                                % DECISION_MAX_TTL)
+    elif kind == "mandate":
+        _check_mandate(request, iat, exp)
     else:
         _check_standing(request["standing"], iat)
     if "accord" in request:
         _check_accord(request["accord"])
     return kind
+
+
+def _check_mandate(request: dict, iat: int, exp: int) -> None:
+    """#11711 : forme d'un mandat (les familles sont bornées par le canon à
+    l'application, `mandates.apply`, pas ici)."""
+    if request["state"] not in MANDATE_STATES:
+        raise ReceiptError("request.state: %s expected" % " or ".join(MANDATE_STATES))
+    families = request["families"]
+    if (not isinstance(families, list) or len(families) > 32
+            or any(not isinstance(f, str) or not _FAMILY_RE.fullmatch(f) for f in families)
+            or len(set(families)) != len(families)):
+        raise ReceiptError("request.families: list of distinct family names expected")
+    seq = request["seq"]
+    if type(seq) is not int or not 0 < seq < 2 ** 62:
+        raise ReceiptError("request.seq: positive sequence expected")
+    not_after = request["not_after"]
+    if not_after is not None and (type(not_after) is not int or not_after <= iat):
+        raise ReceiptError("request.not_after: epoch after iat, or null expected")
+    if request["requested_by"] != request["approver"]:
+        raise ReceiptError("request.requested_by: the approver himself expected (a mandate "
+                           "is set by its approver only)")
+    if not _same(request["summary_digest"], mandate_digest(request)):
+        raise ReceiptError("request.summary_digest: mandate_digest(request) expected")
+    if exp - iat > MANDATE_MAX_TTL:
+        raise ReceiptError("request (mandate): validity of at most %d s" % MANDATE_MAX_TTL)
 
 
 def _check_accord(accord) -> None:
@@ -1020,6 +1072,19 @@ def _verify(db: Db, receipt, policy: Policy | None, *, kind: str | None,
         # par `ameesh decide --key` (mesh_approvals), jamais par un reçu
         return refuse(FACADE, "a decision receipt is signed by a %s device key only, not %s"
                       % (DECISION_FACADE, parsed.facade))
+    if parsed.kind == "mandate":
+        # #11711 : un mandat n'est signé que par la clé d'appareil, et ne lie
+        # rien d'autre que son propre contenu (seq, état, familles)
+        if parsed.facade != MANDATE_FACADE:
+            return refuse(FACADE, "a mandate receipt is signed by a %s device key only, "
+                          "not %s" % (MANDATE_FACADE, parsed.facade))
+        if (expected_decision is not None or expected_digest is not None
+                or expected_action_id is not None or expected_login is not None
+                or expected_attach is not None):
+            return refuse(KIND, "a mandate receipt binds only its own content")
+        if expected_operation not in (None, _decision_device.OPERATION_MANDATE):
+            return refuse(OPERATION, "a mandate receipt is checked against %s only"
+                          % _decision_device.OPERATION_MANDATE)
     if expected_decision is not None:
         if parsed.kind != "decision":
             return refuse(KIND, "expected_decision given for a receipt of kind %s"
@@ -1098,7 +1163,9 @@ def _verify(db: Db, receipt, policy: Policy | None, *, kind: str | None,
         return refuse(KIND, "an attach receipt is bound by expected_attach (agent, host, "
                             "tenant, device), not by an action or a login challenge")
     if consume_by:
-        if parsed.kind == "decision":
+        if parsed.kind == "mandate":
+            pass  # #11711 : le contenu signé EST ce qui est appliqué
+        elif parsed.kind == "decision":
             if expected_decision is None:
                 return refuse(UNBOUND, "consuming a decision receipt requires "
                                        "expected_decision recomputed from the current "
@@ -1165,6 +1232,10 @@ def _verify(db: Db, receipt, policy: Policy | None, *, kind: str | None,
             row, expected_operation or _decision_device.OPERATION)
         if refusal:
             return refuse(OPERATION, "device decision signature refused: %s" % refusal)
+    elif parsed.kind == "mandate":
+        refusal = _decision_device.signer_refusal(row, _decision_device.OPERATION_MANDATE)
+        if refusal:
+            return refuse(OPERATION, "device mandate signature refused: %s" % refusal)
 
     # 3 bis. #7631 : opérations nommées par le canon pour la clé fichier
     if file_key:
@@ -2342,9 +2413,10 @@ def _apply_authenticators(lock: RegistryLock, members: list, *, revoke_absent: b
                                   % (where, _label(approver, *identity), revoked))
                     protected.add(identity)
                     continue
-            if _decision_device.OPERATION in record["accord_operations"] \
+            if (set(record["accord_operations"] or ()) & _decision_device.DEVICE_OPERATIONS) \
                     and facade == _decision_device.FACADE:
                 # #11666 : refus en dur sans décision owner signée qui cite
+                # (#11711 : pour toute opération d'appareil, mandate-set compris)
                 # exactement cette empreinte ; l'entrée n'est pas appliquée
                 # (ni ajout, ni modification, ni révocation), le reste du
                 # membre l'est — une révocation n'attend jamais la preuve.

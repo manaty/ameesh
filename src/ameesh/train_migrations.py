@@ -316,6 +316,47 @@ def _rebind_declaration_file(text: bytes, old_path: str, old_data: bytes,
     return (json.dumps(entry, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
+def _signed_migrations(path: str, head: str, renames: dict[str, str],
+                       target: Layout, policy_path: str) -> set[str]:
+    """#11840 : renamed migrations whose bytes an owner signature binds.
+
+    A migration whose staging declaration (own file or common policy) binds
+    its exact checksum to a signed decision (`decision`), or any migration of
+    a project that signs at freeze (`sign_at_freeze`, sums by logical name,
+    #11421), is renamed with its bytes unchanged: rewriting its own number in
+    a comment would change the sum the owner signed (`approved_sha256`). Its
+    declaration keeps that checksum and follows the new path."""
+    candidates = [name for name in renames if target.under(name)
+                  and MIGRATION.match(os.path.basename(name))]
+    if not candidates:
+        return set()
+    policy = {}
+    data = _optional_read(path, head, policy_path)
+    if data is not None:
+        with contextlib.suppress(UnicodeDecodeError, ValueError):
+            value = json.loads(data.decode("utf-8"))
+            if isinstance(value, dict):
+                policy = value
+    declarations = policy.get("declarations")
+    declarations = declarations if isinstance(declarations, dict) else {}
+    at_freeze = policy.get(staging_migrations.SIGN_AT_FREEZE) is True
+    signed = set()
+    for name in candidates:
+        if at_freeze:
+            signed.add(name)
+            continue
+        entry = declarations.get(name)
+        own = _optional_read(path, head, staging_migrations.declaration_file(name))
+        if own is not None:
+            with contextlib.suppress(UnicodeDecodeError, ValueError):
+                entry = json.loads(own.decode("utf-8"))
+        if not isinstance(entry, dict) or type(entry.get("decision")) is not int:
+            continue
+        if entry.get("checksum") == hashlib.sha256(_read(path, head, name)).hexdigest():
+            signed.add(name)
+    return signed
+
+
 def commit_present(path: str, sha: str) -> bool:
     """#10879 : le commit exact est-il lisible dans le clone ?"""
     if not sha or not isinstance(sha, str):
@@ -515,8 +556,9 @@ def rewrite(path: str, base: str, head: str, target: Layout, row: dict, *,
     names = migrations.renumber_basenames(sorted(renames.items()))
     rewritten: dict[str, bytes] = {}
     policy_path = staging_migrations.POLICY_PATH
+    signed = _signed_migrations(path, head, renames, target, policy_path)
     for status, name in changes:
-        if status not in ("A", "M") or name == policy_path:
+        if status not in ("A", "M") or name == policy_path or name in signed:
             continue
         data = _read(path, head, name)
         try:

@@ -2644,6 +2644,18 @@ def _wake_journal_error(path: str, host: str) -> str:
     return reason
 
 
+def _readiness_heartbeat(db, cfg, options, problem, descriptor,
+                         stop: threading.Event,
+                         period: float | None = None) -> None:
+    """#11716: republish the readiness every report period until `stop`.
+
+    `publish_sequence_readiness` already rate-limits an unchanged verdict to
+    one event per SEQUENCE_REPORT_S and never raises."""
+    period = SEQUENCE_REPORT_S if period is None else period
+    while not stop.wait(max(1.0, period)):
+        publish_sequence_readiness(db, cfg, options, problem, descriptor)
+
+
 def tick(db, cfg, options) -> dict:
     """Attempt one shared request on the elected, credentialed candidate."""
     host = cfg.host
@@ -2687,12 +2699,24 @@ def tick(db, cfg, options) -> dict:
     # the same epoch would race this one for nothing.
     renewal_stop = threading.Event()
     renewal = None
+    heartbeat = None
     attempt_id = 0
     try:
         renewal = threading.Thread(target=role_run._watch_alerts_lease,
                                    args=(lease, execution, renewal_stop),
                                    name="staging-lease", daemon=True)
         renewal.start()
+        # #11716: a timer tick is a oneshot service; while this attempt runs
+        # (a rolling restart can wait a whole drain bound per runner), systemd
+        # starts no other tick, and the staging-components report read a
+        # stale tick although the executor was alive. The attempt keeps
+        # publishing its readiness, on the same stop event as the renewal.
+        heartbeat = threading.Thread(
+            target=_readiness_heartbeat,
+            args=(db, cfg, options, sequence_failure, sequence_settings,
+                  renewal_stop),
+            name="staging-readiness", daemon=True)
+        heartbeat.start()
         request = latest(db, options["key"])
         if not request or request["state"] not in ("pending", "running"):
             wake_result = _wake_tick(
@@ -3219,6 +3243,8 @@ def tick(db, cfg, options) -> dict:
         renewal_stop.set()
         if renewal is not None:
             renewal.join()
+        if heartbeat is not None:
+            heartbeat.join()
         execution.close()
         lease.release()
 

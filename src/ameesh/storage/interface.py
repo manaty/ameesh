@@ -1159,8 +1159,9 @@ class TurnCosts(Domain):
     def work_item_lines(self, work_item_ids: Sequence[int]) -> list[dict]:
         """#9773 : les lignes du grand livre attribuées à ces lots, pour le
         corpus du moteur d'estimation : `{id, work_item_id, agent, harness,
-        model, effort, usd, void_reason, at_ts}` (`at_ts` = `started_at`, sinon
-        l'écriture de la ligne), dans l'ordre du début. Lecture seule, bornée
+        model, effort, usd, void_reason, at_ts, last_ts}` (`at_ts` =
+        `started_at`, sinon l'écriture de la ligne ; `last_ts` = le plus récent
+        des deux, #11746), dans l'ordre du début. Lecture seule, bornée
         par la liste ; liste vide sans identifiant."""
         raise NotImplementedError
 
@@ -3708,7 +3709,8 @@ class WorkItems(Domain):
         d'attribution (`ASSIGN_NOTE_PREFIXES`), ``holder_ts`` la plus récente
         ligne dont l'auteur est l'assigné, vide ou ``UNKNOWN_ACTOR``, ou le
         dernier tour de l'assigné sur ce lot dans le grand livre
-        (`turn_costs.work_item_lines`, `at_ts`). Même règle que la projection
+        (`turn_costs.work_item_lines`, `last_ts` : le plus récent du début
+        et de l'écriture, #11746). Même règle que la projection
         agrégée PostgreSQL.
 
         Lecture DÉRIVÉE (pas une opération du contrat médié) : le repli lit
@@ -3744,7 +3746,7 @@ class WorkItems(Domain):
                 continue
             if str(line.get("agent") or "").strip() != assignees[ident]:
                 continue
-            at = line.get("at_ts")
+            at = line.get("last_ts", line.get("at_ts"))
             if at is None or isinstance(at, bool):
                 continue
             try:
@@ -6037,6 +6039,34 @@ class Decisions(Domain):
         raise NotImplementedError
 
     def proof_sweep_lock(self) -> None:
+        raise NotImplementedError
+
+    # #11711 : journal des mandats signés de l'avatar délégué
+    # (`avatar_mandates`, 0679). Opérations serveur seules (domaine refusé au
+    # contrat médié) ; l'état courant d'un approbateur = la ligne de plus
+    # grand seq.
+    def mandate_lock(self, approver: str) -> None:
+        """Sérialise, dans la transaction courante, l'application des mandats
+        de `approver` (verrou consultatif transactionnel)."""
+        raise NotImplementedError
+
+    def mandate_lock_shared(self, approver: str) -> None:
+        """Le même verrou, partagé : une signature déléguée relit le mandat
+        sous lui, si bien qu'une application en cours est attendue puis vue
+        (et qu'une application attend les signatures en cours)."""
+        raise NotImplementedError
+
+    def mandate_current(self, approver: str) -> dict | None:
+        raise NotImplementedError
+
+    def mandate_by_id(self, mandate_id: str) -> dict | None:
+        raise NotImplementedError
+
+    def mandate_record(self, *, approver: str, seq: int, state: str, families: list,
+                       not_after: float | None, nonce: str, fingerprint: str,
+                       credential_id: str, mandate_id: str | None,
+                       applied_by: str) -> bool:
+        """Inscrit le mandat ; faux si (approver, seq) ou mandate_id l'est déjà."""
         raise NotImplementedError
 
     @abc.abstractmethod

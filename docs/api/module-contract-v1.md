@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.38, 14 December 2026**. Scope: an
+Contract revision: **1.39, 2 January 2027**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -191,6 +191,7 @@ already catching the database class keeps working; it is additive to
 1.36.
 Revision 1.38 adds per-host action availability (#10518, manaty/ameesh#7634). A newer canon
 can name actions that an older installation does not yet serve.
+Revision 1.39 adds `ameesh capabilities --json` (#11795, manaty/ameesh#8733): the read-only `ameesh-capabilities/1` document of the installed package (version, installed commit SHA, named capabilities and published schemas), and the canon requirement `extensions.ameesh.requires_ameesh` (a PEP 440 specifier; an executor whose installed ameesh does not satisfy it refuses every attribution before assigning any lot, review proposal or backlog item, with a visible reason); additive to 1.38.
 
 The [Contoso mapping](../design/contoso-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
@@ -276,6 +277,7 @@ release's `--help`. These entry points cover the module integration:
 | `ameesh reservations [--json] [--limit N] [--account A] [--agent A] [--state S]` | Read-only `ameesh-reservations/1` (revision 1.11, #8343): the fleet's account reservations still counted against a billing envelope — `open` (a turn is in flight, returned whatever its period) and `kept` (a turn never settled; still counted until a human release or the end of its calendar day, so only a `kept` whose period is the envelope's current calendar day is returned, with the same timezone and instant as the envelope usage) — oldest first, at most `--limit` rows (default 100, maximum 500; `truncated` says older ones were not returned). Each row carries `id`, `agent`, `agent_known` (`false` when the agent no longer exists; the row is still listed because it occupies the envelope), `account_profile` (the profile name recorded for the agent, or `null`; never a key), `billing_account`, `usd`, `state`, `period`, `created_ts`, `age_s`, `account_envelope` and `period_reset_ts` (the end of the envelope's calendar day, `null` without an envelope). `observed_ts` is one instant and every age derives from it. The read opens one `REPEATABLE READ, READ ONLY` transaction and never opens, settles or releases a reservation. A row that cannot be rendered faithfully (non-finite amount, unreadable timestamp, unknown state or period) is listed under `unreadable` with `id`, `agent`, `billing_account`, `state` and a closed `reason` (`invalid_id`, `invalid_identity`, `invalid_state`, `invalid_amount`, `invalid_timestamp`, `invalid_period`); it never hides the other rows and never becomes a zero reservation. No `spend_key`, credential, path or DSN is selected. `--state` is `all` (default), `open` or `kept`; `--account` and `--agent` are exact filters. The same document is `GET /api/v1/reservations`. |
 | `ameesh budget account BILLING_ACCOUNT [--json]` | Read-only `ameesh-account-budget/1` (#10249, manaty/ameesh#7345): one billing account's daily envelope. `billing_account`, `observed_ts` (one instant, also the instant the calendar day is read at), `available`, the closed `reason` (`no_envelope`, `invalid_envelope`, or `null` when available), `usd` (the calendar-day cap), `tz` (the envelope's zone, never the host's), `period`, `reset_ts` (the end of that day in the envelope's zone; a DST day keeps its 23 or 25 h), `settled_usd`, `reserved_usd` (open reservations, whatever their period), `kept_usd` (kept reservations of that period) and `remaining_usd` (`max(0, usd - settled - reserved - kept)`). An unknown account and an account without an envelope are `available: false` + `no_envelope`, and every amount, the zone, the period and the reset are `null` — never a zero. A row that cannot be rendered faithfully is `invalid_envelope`, the same closed shape. One `REPEATABLE READ, READ ONLY` transaction carries the whole document; the read never opens, settles or releases a reservation and selects no `spend_key`, key, path or DSN. `available` says the envelope is readable, not that a turn is admitted: the consumer compares `remaining_usd` with its own bound. The per-account read is preferred to an additive `envelopes` block on `ameesh reservations`: it answers for an account without a reservation, leaves the frozen `ameesh-reservations/1` and its boolean `account_envelope` untouched, and does not turn the reservations view into an envelope view. The same document is `GET /api/v1/budget/accounts/{account}`. |
 | `ameesh prices [--json]` | Read-only `ameesh-prices/1` (revision 1.13, #8338): the price schedule the accounting reads now, in USD per million tokens. `source` says where it comes from: `path` and `path_origin` (`AMEESH_PRICES` or `default`, i.e. `~/.config/ameesh/prices.json`), `status` (`absent`, `loaded`, `unreadable`, `malformed`), `kind` (`file` when at least one local entry is in force, else `defaults`), `entries` and `rejected_entries` (counts only: an invalid entry's key and value are never copied), and `sha256`/`mtime` of the content read — the schedule is re-read on every turn, so these date the version observed at `observed_ts`. `models[]`, sorted by `model`: `input`, `cached_input`, `output`, `harness` (the price family, or `null`), `origin` (`default` or `file`), `overrides_default`, and `prompt_tier`/`off_peak` (`null` unless that model is billed by prompt length or by hour at the official price). `harnesses[]`: `max_price` (component-wise maximum of the family's known prices, the reservation and accounting ceiling of a model absent from the schedule, `null` if the family has none), `unknown_model_price` with `unknown_model_basis` (`family_max`, or `schedule_max` with `fallback: true` when the family has no price — never a zero price), `default_entry` and, for `codex`, `service_tier_multipliers`. `schedule_max` is the whole schedule's maximum. An unreadable or malformed file is reported, never fatal: the defaults stay in force. No database read, no credential; exit 0 whenever the document is printed. |
+| `ameesh capabilities [--json]` | Read-only `ameesh-capabilities/1` (#11795): the installed package's `version` (the value compared with `requires_ameesh`), `sha` (the installed commit, `""` when unknown), sorted `capabilities` and sorted published `schemas`; deterministic, no database, no credential, exit 0 whenever the document is printed. |
 | `ameesh list --json`, `ameesh show --json` | `ameesh-agents/1`: the same bounded `deferral` block (revision 1.2, #7675), closed reasons; its absence or `null` is not permission to run. |
 | `agent-mail send`, `agent-mail show` | Ordinary governed mail. The help documents flags and stdin. These commands alone do not provide Contoso's atomic request/reply/deduplication protocol (E2). |
 | `ameesh migrate --dry-run [--additive-only] [--json]` | Core and module migration classification; `--json` returns the read-only `ameesh-migrate-dry-run/1` report, the text forms stay diagnostic. The module does not import or invoke the migration implementation; actual application retains its operator and staging gates. |
@@ -1432,6 +1434,29 @@ identifiers, classes and policy structures still fail validation.
 Check the local installation with `ameesh doctor` or `ameesh canon check --json`.
 Use `ameesh canon check --strict` to require all declared actions before rollout.
 The component report lists fresh host diagnostics under `action_warnings`.
+
+## Capabilities and required ameesh version (#11795)
+
+`ameesh capabilities --json` prints one deterministic JSON object with schema
+`ameesh-capabilities/1`: `version` is the installed package version (the same
+value `ameesh --version` reports and `requires_ameesh` is compared against),
+`sha` is the installed commit when the installation records one and `""` when
+unknown (never guessed), `capabilities` lists the named capabilities this
+version provides in sorted order, and `schemas` lists the identifiers of the
+versioned JSON schemas published by its public surfaces in sorted order. The
+read opens no database and reads no credential; exit 0 whenever the document
+is printed.
+
+A mesh's canon may require a minimum package version in
+`extensions.ameesh.requires_ameesh` of `federation.yaml`: a non-empty PEP 440
+specifier (`>=2.66`, `>=2.66,<3`, `~=2.66`, `==2.66.*`). The key is optional:
+when absent, behaviour is unchanged. A malformed value is a canon validation
+error (`requires-ameesh-invalid`) and can never be satisfied. An executor
+whose installed package does not satisfy the requirement refuses every
+attribution — team lots, review/correction proposals and backlog items —
+before assigning anything, and records the visible reason (its runner log and
+the L165 refusal journal on unassigned items, reason `version`). A compliant
+version is taken normally; the requirement changes no other workflow.
 
 <!-- contract-revision-sections: the packet composer folds the sections of the
 pending revision fragments here, in manifest order. Do not remove this anchor

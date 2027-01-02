@@ -190,6 +190,20 @@ def cmd_prices(cfg: Config, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_capabilities(cfg: Config, args: argparse.Namespace) -> int:
+    """#11795 : identité et capacités publiées du paquet, sans base."""
+    from . import capabilities
+    document = capabilities.document()
+    if args.json:
+        print(json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False))
+        return 0
+    print("CAPABILITIES  ameesh %s  sha %s" % (
+        document["version"], document["sha"] or "unknown"))
+    print("  capabilities: %s" % ", ".join(document["capabilities"]))
+    print("  schemas: %s" % ", ".join(document["schemas"]))
+    return 0
+
+
 def _fmt_age(seconds: float) -> str:
     seconds = max(0, int(seconds))
     if seconds < 60:
@@ -2423,6 +2437,98 @@ def _show_unique_refs(db, args) -> int:
     return 0
 
 
+def _designate_after_freeze(cfg, db, args, row, sha: str, outcome: dict) -> dict:
+    """#11812 : le report puis la désignation différée d'un gel déjà écrit.
+
+    Le gel partage l'échéance d'auteurs de la commande (#11264) ; sur un hôte
+    chargé, les contrôles du gel peuvent l'épuiser avant la désignation, qui
+    restait alors `deferred` sans relecteur. Les balayages faits sont au cache
+    de l'hôte : la désignation est rejouée une fois sous une échéance neuve,
+    puis, si elle ne conclut toujours pas, confiée à la reprise de l'exécuteur
+    (`finish_deferred`, #5481), et la sortie le dit."""
+    from . import merge_queue, review_authors
+    initial = dict(outcome)
+    try:
+        result = _designate_after_freeze_once(cfg, db, args, row, sha, dict(initial))
+        sweep = review_authors.active_sweep()
+        if not (sweep is not None and sweep.tripped
+                and str(result.get("state") or "") in ("", "deferred", "unavailable")):
+            return result
+        tripped = "budget exhausted at %s" % sweep.tripped
+    except review_authors.SweepDeadline as exc:
+        tripped = str(exc)
+    print("review designation: %s; retried once on a fresh budget "
+          "(sweeps already done are cached)" % tripped, flush=True)
+    try:
+        with review_authors.sweep_deadline(
+                merge_queue.AUTHORS_SWEEP_BUDGET_S,
+                "work milestone #%s (designation)" % args.id) as sweep:
+            result = _designate_after_freeze_once(cfg, db, args, row, sha,
+                                                  dict(initial))
+            if not (sweep.tripped and str(result.get("state") or "")
+                    in ("", "deferred", "unavailable")):
+                return result
+            tripped = "budget exhausted at %s" % sweep.tripped
+    except review_authors.SweepDeadline as exc:
+        tripped = str(exc)
+    print("review pending: %s; the freeze is recorded and the runner resumes "
+          "the deferred designation (#5481)" % tripped, flush=True)
+    return {"state": "deferred", "deferred": True, "reviewers": [],
+            "freeze": {"id": int(row.get("id") or 0),
+                       "sha": str(row.get("sha") or "")}}
+
+
+def _designate_after_freeze_once(cfg, db, args, row, sha: str, outcome: dict) -> dict:
+    from . import review_designation_activation as activation
+    from . import verdict_carry
+    deferred = bool(outcome.get("deferred"))
+    carried = outcome.get("carry")
+    # #10579 : sans `--repo`, le dépôt où le gel a résolu sa tête.
+    carry_repo = verdict_carry._repo_path(
+        args.repo or outcome.get("carry_repo") or "") or None
+    if deferred or carried is None:
+        carried = verdict_carry.carry(cfg, db, args.id, repo=carry_repo)
+        outcome["carry"] = carried
+    if carried["result"] == "carried" and not outcome.get("reviewers"):
+        try:
+            shown = (activation.reviewers(cfg, db, args.id)
+                     .get("designation") or {})
+        except Exception:  # noqa: BLE001 - le gel est écrit
+            shown = {}
+        if shown:
+            outcome.clear()
+            outcome.update(shown)
+    if carried["result"] != "idle":
+        print(verdict_carry.describe(carried))
+    # #2487/#5481 : si le report refuse finalement, les sièges
+    # manquants sont désignés maintenant. Un plan de report encore
+    # complet (le report a échoué pour une autre raison) force la
+    # désignation réelle ; un plan partiel laisse `designate`
+    # écarter les verdicts déjà reportés. `busy`/`moved` ne sont
+    # pas des refus : un autre hôte porte le report ou le gel a
+    # bougé, la désignation attend.
+    failures = ("not-carried", "no-repository", "error", "idle")
+    partial = bool(carried.get("refused"))
+    if not outcome.get("same_head") and (
+            (deferred and (carried["result"] in failures or partial))
+            or (outcome.get("state") == "carried"
+                and (carried["result"] in failures or partial))):
+        plan = activation.carried_plan(cfg, db, args.id, sha,
+                                       repo=carry_repo)
+        force = bool(plan and not plan.get("refused"))
+        # #5481 : la reprise de l'exécuteur peut constater le même
+        # report refusé ; le bail du lot sérialise les deux gestes.
+        outcome = activation.designate_deferred(
+            cfg, db, args.id,
+            {"id": int(row.get("id") or 0),
+             "sha": str(row.get("sha") or ""),
+             "at_ts": row.get("at_ts")},
+            force=force)
+        print("review designation after the carry refused: %s"
+              % (outcome.get("state") or "?"))
+    return outcome
+
+
 def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
     # #11264 : le gel CLI relit le canon une fois par contrôle et refait des
     # lecteurs d'objets isolés à chaque porte ; borné à la commande, le canon
@@ -2433,12 +2539,19 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
 
         from . import canon as canon_mod
         from . import merge_queue, review_authors
+        from . import prevalidation_calls
         outer = review_authors.active_sweep()
+        # #11812 : les contrôles statiques du gel ne sont pas des lectures
+        # d'auteurs ; leur temps (borné par l'échéance du gel) est rendu au
+        # balayage, qui garde ses 300 s pour la désignation.
+        pausable = (prevalidation_calls.FREEZE_BUDGET_S
+                    if args.work_command == "milestone" else 0.0)
         scope = (contextlib.nullcontext(outer) if outer is not None else
                  review_authors.sweep_deadline(
                      merge_queue.AUTHORS_SWEEP_BUDGET_S,
                      "work %s #%s" % (args.work_command,
-                                      getattr(args, "id", "?"))))
+                                      getattr(args, "id", "?")),
+                     pausable=pausable))
         with canon_mod.configured_cache(), canon_mod.command_cache(), scope:
             return _cmd_work(cfg, args)
     return _cmd_work(cfg, args)
@@ -4086,11 +4199,12 @@ def _cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                     raise work.WorkError("%s %s not found" % (v.noun, args.id))
                 sha = work.freeze_head(db, item, sha, repo=args.repo)
                 # #2542 : un contrôle statique rouge refuse le gel, avant le paquet
-                from . import freeze_checks
-                note = freeze_checks.before_freeze(
-                    cfg, db, args.id, sha, repo=args.repo,
-                    skip=args.no_static_checks, note=note,
-                    deadline=freeze_deadline)
+                from . import freeze_checks, review_authors
+                with review_authors.sweep_paused():
+                    note = freeze_checks.before_freeze(
+                        cfg, db, args.id, sha, repo=args.repo,
+                        skip=args.no_static_checks, note=note,
+                        deadline=freeze_deadline)
             elif args.no_static_checks is not None or args.prevalidation_map:
                 raise work.WorkError("--no-static-checks and --prevalidation-map "
                                      "only apply to a freeze")
@@ -4160,52 +4274,7 @@ def _cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                 # désignation seulement s'il refuse. Le report immédiat évite
                 # le `no-repository` d'un hôte sans réglage radar (branche
                 # `review/...` publiée) et les courriers avant preuve.
-                from . import verdict_carry
-                deferred = bool(outcome.get("deferred"))
-                carried = outcome.get("carry")
-                # #10579 : sans `--repo`, le dépôt où le gel a résolu sa tête.
-                carry_repo = verdict_carry._repo_path(
-                    args.repo or outcome.get("carry_repo") or "") or None
-                if deferred or carried is None:
-                    carried = verdict_carry.carry(cfg, db, args.id, repo=carry_repo)
-                    outcome["carry"] = carried
-                if carried["result"] == "carried" and not outcome.get("reviewers"):
-                    try:
-                        shown = (activation.reviewers(cfg, db, args.id)
-                                 .get("designation") or {})
-                    except Exception:  # noqa: BLE001 - le gel est écrit
-                        shown = {}
-                    if shown:
-                        outcome.clear()
-                        outcome.update(shown)
-                if carried["result"] != "idle":
-                    print(verdict_carry.describe(carried))
-                # #2487/#5481 : si le report refuse finalement, les sièges
-                # manquants sont désignés maintenant. Un plan de report encore
-                # complet (le report a échoué pour une autre raison) force la
-                # désignation réelle ; un plan partiel laisse `designate`
-                # écarter les verdicts déjà reportés. `busy`/`moved` ne sont
-                # pas des refus : un autre hôte porte le report ou le gel a
-                # bougé, la désignation attend.
-                failures = ("not-carried", "no-repository", "error", "idle")
-                partial = bool(carried.get("refused"))
-                if not outcome.get("same_head") and (
-                        (deferred and (carried["result"] in failures or partial))
-                        or (outcome.get("state") == "carried"
-                            and (carried["result"] in failures or partial))):
-                    plan = activation.carried_plan(cfg, db, args.id, sha,
-                                                   repo=carry_repo)
-                    force = bool(plan and not plan.get("refused"))
-                    # #5481 : la reprise de l'exécuteur peut constater le même
-                    # report refusé ; le bail du lot sérialise les deux gestes.
-                    outcome = activation.designate_deferred(
-                        cfg, db, args.id,
-                        {"id": int(row.get("id") or 0),
-                         "sha": str(row.get("sha") or ""),
-                         "at_ts": row.get("at_ts")},
-                        force=force)
-                    print("review designation after the carry refused: %s"
-                          % (outcome.get("state") or "?"))
+                outcome = _designate_after_freeze(cfg, db, args, row, sha, outcome)
             state = str(outcome.get("state") or "")
             if state == "designated":
                 print("reviewers: %s" % ", ".join(
@@ -6169,6 +6238,14 @@ def build_parser(vocabulary=None, only: str | None = None) -> argparse.ArgumentP
     p_prices.add_argument("--json", action="store_true",
                           help="ameesh-prices/1 document")
     p_prices.set_defaults(func=cmd_prices)
+    # #11795 : identité et capacités publiées du paquet, sans base
+    p_capabilities = sub.add_parser(
+        "capabilities",
+        help="installed package version, commit, capabilities and published "
+             "schemas (read-only; #11795)")
+    p_capabilities.add_argument("--json", action="store_true",
+                                help="ameesh-capabilities/1 document")
+    p_capabilities.set_defaults(func=cmd_capabilities)
     # L131 : suites lourdes plafonnées par hôte
     from . import heavy as heavy_mod
     heavy_mod.add_parser(sub)

@@ -188,6 +188,60 @@ class HostIdleDormantTest(unittest.TestCase):
             self.project(agents=[self.agent()], lots=[recent])["state"], "busy")
 
 
+class SnapshotDormantWaitsTest(unittest.TestCase):
+    """#11746 : `host_idle.snapshot` relit les attentes déclarées des lots
+    dormants, comme le balayage ; une lecture en échec garde l'hôte."""
+
+    NOW = 10000
+
+    def snapshot(self, **waits_patch):
+        from ameesh import config
+        lot = {"id": 42, "state": "intake", "assignee": "worker",
+               "type": "evolution", "planned_start": None, "wake_ts": None,
+               "wake_claim_ts": None, "external_claim_session": None,
+               "branch": None, "started_ts": None, "assigned_ts": 1000.0,
+               "holder_ts": None, "updated_ts": 1000.0, "activity_ts": 1000.0}
+        agent = dict(name="worker", host="vm", status="idle", lease_live=True,
+                     session_work_item="42", session_lot_state="intake",
+                     actionable_lots=1, unread=0, passive_unread=0,
+                     status_since_ts=7000, last_turn_ts=7000,
+                     turn_started_ts=None, has_pending_prompt=False)
+        reading = lambda t=self.NOW: dict(  # noqa: E731
+            sampled_ts=t, turns_in_progress=0, cpu_count=8,
+            mem_total_bytes=16000, mem_available_bytes=12000, app_cpu=0.25,
+            cgroup={"container": False, "limits_readable": True})
+        store = mock.MagicMock()
+        store.operations.listing.return_value = [agent]
+        store.work.activity.side_effect = lambda names, limit=1000: {
+            name: {"latest_updated_ts": 1000.0, "open": [dict(lot)]}
+            for name in names}
+        store.progress.lot_hold_events.return_value = []
+        store.hosts.since.return_value = [reading(t) for t in
+                                          range(7600, self.NOW + 1, 60)]
+        cfg = config.Config(resource_interval=60)
+        with mock.patch.object(storage, "of", return_value=store), \
+                mock.patch("ameesh.host_lifecycle.critical_names",
+                           return_value=set()), \
+                mock.patch("ameesh.planned_waits.active_holds",
+                           return_value={}), \
+                mock.patch("ameesh.planned_waits.read", **waits_patch) as read:
+            out = host_idle.snapshot(cfg, "db", [], {"vm": reading()},
+                                     now=self.NOW)["vm"]
+        return out, read
+
+    def test_declared_wait_keeps_the_dormant_lot_holding_its_host(self):
+        out, read = self.snapshot(return_value={})
+        self.assertEqual(out["dormant_lots"], [42])
+        self.assertEqual(out["state"], "idle")
+        self.assertEqual([int(r["id"]) for r in read.call_args.args[1]], [42])
+        out, _ = self.snapshot(return_value={42: {"kind": "dependency"}})
+        self.assertEqual(out["dormant_lots"], [])
+        self.assertEqual(out["state"], "busy")
+        out, _ = self.snapshot(side_effect=RuntimeError("down"))
+        self.assertEqual(out["dormant_lots"], [])
+        self.assertEqual(out["state"], "busy")
+
+
 class UnstartedStorageTest(PgTestCase):
     def setUp(self):
         super().setUp()
@@ -259,7 +313,9 @@ class UnstartedStorageTest(PgTestCase):
         row = aggregate["a1"]["open"][0]
         self.assertEqual(row["started_ts"], 450.0)
         self.assertEqual(row["assigned_ts"], 500.0)
-        self.assertEqual(row["holder_ts"], 700.0)
+        # #11746 : le tour (550 -> 900) est daté par son instant le plus
+        # récent, pas par son début.
+        self.assertEqual(row["holder_ts"], 900.0)
         self.assertIsNone(row["branch"])
 
         # The dedicated read returns the same evidence and honours the age.
@@ -267,7 +323,7 @@ class UnstartedStorageTest(PgTestCase):
         found = next(r for r in rows if int(r["id"]) == ident)
         self.assertEqual(found["started_ts"], 450.0)
         self.assertEqual(found["assigned_ts"], 500.0)
-        self.assertEqual(found["holder_ts"], 700.0)
+        self.assertEqual(found["holder_ts"], 900.0)
         self.assertIsNone(found["branch"])
         self.assertEqual(
             [r for r in self.store.unstarted_lots(
@@ -407,6 +463,23 @@ class UnstartedStorageTest(PgTestCase):
         self.assertEqual(row["state"], "intake")
         notes = [e["note"] for e in work.events(self.db, ident)]
         self.assertIn(note, notes)
+
+    def test_long_turn_is_dated_by_its_latest_instant(self):
+        """#11746 : un tour commencé il y a 3 h et écrit il y a une minute est
+        une preuve récente, dans les deux lectures et sous le verrou."""
+        self.agent("a1")
+        ident = self.lot("tour-long")
+        self.db.execute(
+            "INSERT INTO turn_costs (agent, harness, work_item_id, started_at,"
+            " recorded_at) VALUES ('a1', 'deepseek', %s, to_timestamp(%s),"
+            " to_timestamp(%s))", (ident, self.now - 3 * 3600, self.now - 60))
+        self.assertEqual(
+            [r for r in self.store.unstarted_lots(now=self.now, threshold_s=7200)
+             if int(r["id"]) == ident], [])
+        self.assertIsNone(self.store.unassign_unstarted(
+            ident, current="a1", note="x", actor="ameesh", now=self.now,
+            threshold_s=7200))
+        self.assertEqual(unstarted.sweep(self.cfg, self.db, now=self.now), [])
 
     def test_unassign_unstarted_keeps_started_lot_and_returns_it_after_reassignment(self):
         """#11709 B impl-11 : la revalidation sous verrou distingue un début

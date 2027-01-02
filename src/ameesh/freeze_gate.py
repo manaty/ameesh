@@ -405,14 +405,24 @@ def _refuse_freeze_already_in_target(repo: str, item: dict, full: str,
     if not target:
         return
     try:
-        if plan_git._commit(repo, target) is None:
+        target_commit = plan_git._commit(repo, target)
+        if target_commit is None:
             return
         if plan_git._is_ancestor(repo, full, target):
+            lot = int((item or {}).get("id") or 0)
+            same = str(target_commit).strip().lower() == full.strip().lower()
+            reason = (
+                "the frozen head %s equals target %s: base == head, empty diff"
+                % (full, target) if same else
+                "the frozen head %s is already an ancestor of %s: no own commit, "
+                "base == head (empty range)" % (full, target))
             raise WorkError(
-                "freeze refused (already-in-target): %s is already an ancestor of %s "
-                "in %s — the freeze names no own commit; push the lot's commit and "
-                "freeze its head (#2784); for notes only, close the lot as done "
-                "instead of freezing" % (full[:12], target, repo))
+                "freeze refused (already-in-target, empty-diff): %s in %s — no "
+                "review is due; push the lot's commit and freeze its head (#2784), "
+                "or for a production/delivery lot close it with its delivery proof: "
+                "ameesh work close %s --delivered --sha %s; for notes only, close "
+                "the lot as done: ameesh work close %s --done (#11828)"
+                % (reason, repo, lot, full, lot))
     except WorkError:
         raise
     except Exception:  # noqa: BLE001 - cible illisible : le balayage tranchera
@@ -1095,7 +1105,10 @@ def milestone(
                     db.cfg, item, repo or str(freeze_info.get("repo") or ""), sha) == []:
                 raise WorkError(
                     "freeze refused (notes-only): no own branch and no delta; "
-                    "close lot #%s as done with its notes instead of freezing" % item_id)
+                    "close lot #%s as done with its notes instead of freezing; "
+                    "for a production/delivery lot close it with its delivery "
+                    "proof: ameesh work close %s --delivered --sha %s"
+                    % (item_id, item_id, sha))
         # #3589 : un lot empilé sur un parent ouvert ne gèle pas des copies
         # de la tête gelée de ce parent (même patch-id, tête absente) : le
         # refus donne le `git rebase --onto` exact. Lecture seule, avant

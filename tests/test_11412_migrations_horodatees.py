@@ -254,6 +254,8 @@ class OwnDeclarationFileTest(_Repo):
             tree.policy()
 
     def test_own_file_follows_the_stamp_and_needs_no_new_signature(self):
+        # #11840 : une déclaration liée à une décision signée garde les octets
+        # de sa migration (la somme signée reste exacte) et suit le chemin
         frozen = self.lot("lot/1", dict({self.OLD: self.SQL, self.OLD_RESTORE: "-- r\n"},
                                         **self.own(self.OLD, self.SQL, self.OLD_RESTORE)))
         _git(self.repo, "checkout", "-q", "-f", "-B", "main", self.base)
@@ -265,10 +267,10 @@ class OwnDeclarationFileTest(_Repo):
         self.assertIn({"from": old_file, "to": new_file}, out["migrations"][0]["files"])
         moved = json.loads(_git(self.repo, "show", out["tree"] + ":" + new_file))
         new_sql = _git(self.repo, "show", out["tree"] + ":" + self.NEW) + "\n"
-        # the own stamp in the comment followed: the checksum follows the bytes
-        self.assertIn("20261229123000", new_sql)
+        # #11840 : signed sum, so the bytes (and their comment) stay as frozen
+        self.assertEqual(new_sql, self.SQL)
         self.assertEqual((moved["path"], moved["restore"], moved["checksum"]),
-                         (self.NEW, self.NEW_RESTORE, _sha(new_sql)))
+                         (self.NEW, self.NEW_RESTORE, _sha(self.SQL)))
         traces = [(item["from"], item["to"], 1) for item in out["migrations"][0]["files"]]
         sha = _train_commit(self.repo, out["tree"], self.base, [_member(1, frozen)],
                             [(1, 20261229120000, 20261229123000)], traces)
@@ -277,6 +279,23 @@ class OwnDeclarationFileTest(_Repo):
                               signed_decision=lambda *args: calls.append(args) or True)
         self.assertTrue(report["allowed"], report)
         self.assertEqual([call[:3] for call in calls], [(42, 1, "a")])
+
+    def test_unsigned_own_file_follows_the_stamp_in_comments(self):
+        # #10865 unchanged without a signed decision: the own stamp in the
+        # comment follows and the checksum is re-bound to the new bytes
+        entry = dict(_declaration(self.SQL, 1, self.OLD_RESTORE), path=self.OLD)
+        frozen = self.lot("lot/1", {self.OLD: self.SQL, self.OLD_RESTORE: "-- r\n",
+                                    sm.declaration_file(self.OLD): json.dumps(entry) + "\n"})
+        _git(self.repo, "checkout", "-q", "-f", "-B", "main", self.base)
+        _git(self.repo, "merge", "-q", "--no-ff", "-m", "m", frozen)
+        merged = _git(self.repo, "rev-parse", "HEAD")
+        out = train_migrations.rewrite(self.repo, self.base, merged, self.layout,
+                                       dict(work_item_id=1, frozen_sha=frozen), now=NOW)
+        new_sql = _git(self.repo, "show", out["tree"] + ":" + self.NEW) + "\n"
+        self.assertIn("20261229123000", new_sql)
+        moved = json.loads(_git(self.repo, "show", "%s:%s" % (
+            out["tree"], sm.declaration_file(self.NEW))))
+        self.assertEqual(moved["checksum"], _sha(new_sql))
 
     def test_a_changed_sql_is_not_rebound(self):
         frozen = self.lot("lot/1", dict({self.OLD: self.SQL, self.OLD_RESTORE: "-- r\n"},

@@ -185,12 +185,13 @@ LECTURE_ECART=${LECTURE_ECART:-3}
 # second SIGTERM avant cette borne tue le tour que le runner était en train de
 # drainer (28/11 10:29Z : second signal à 301 s, deux tours perdus) ; le
 # défaut de 300 s de #6528/#6537 contredisait donc l'annonce. ARRET_BUDGET
-# (0 par défaut) est un plafond FACULTATIF de toute l'étape ; à 0 chaque
-# runner dispose de sa borne entière, et l'étape reste bornée par unités ×
-# (ARRET_BORNE + 2 × ARRET_FORCE_BORNE). Puis arrêt forcé (second SIGTERM,
-# puis SIGKILL), chacun attendu au plus ARRET_FORCE_BORNE s. État relu toutes
-# les ARRET_SONDE s. #6536/N2 : quand il est posé, le budget décompte aussi le
-# temps des phases forcées.
+# (0 par défaut) est un plafond FACULTATIF par runner ; à 0 chaque runner
+# dispose de sa borne entière, et #11716 les arrêts étant menés en parallèle,
+# l'étape reste bornée par la plus longue borne d'un runner plus ses phases
+# forcées (et non plus par la somme des tours). Puis arrêt forcé (second
+# SIGTERM, puis SIGKILL), chacun attendu au plus ARRET_FORCE_BORNE s. État relu
+# toutes les ARRET_SONDE s. #6536/N2 : quand il est posé, le budget décompte
+# aussi le temps des phases forcées.
 ARRET_BORNE=${ARRET_BORNE:-1800}
 ARRET_BUDGET=${ARRET_BUDGET:-0}
 ARRET_FORCE_BORNE=${ARRET_FORCE_BORNE:-60}
@@ -922,9 +923,9 @@ echec_agent() {
 # Attendre qu'un agent enchaînant les tours de continuation rende la main ne
 # finit jamais (16-17/10 : 57 min, puis de nouveau). Avec DRAIN_ATTENTE > 0, le
 # redémarrage pose d'abord les pauses de tous les agents en tour ou au repos
-# (#3114, #3120), puis arrête les unités une par une : les fins de tour se
-# chevauchent et une persona idle ne peut plus commencer un tour pendant le
-# balayage.
+# (#3114, #3120), puis arrête les unités en parallèle et attend chacune avec sa
+# borne (#11716) : les fins de tour se chevauchent, une persona idle ne peut
+# plus commencer un tour pendant le balayage, et l'étape dure le plus long tour.
 # L'arrêt prouvé prend ensuite la suite ; l'unité est redémarrée, puis la pause
 # est levée — jamais un tour interrompu. Le mesh journalise la pose et la levée
 # (operator_pause_events).
@@ -1585,6 +1586,9 @@ drains_non_leves_relus() {  # #2498 : passe du trap avant le verdict
       [ "${e%%$'\t'*}" = "$p" ] && { reste+=("$p"); break; }
     done
   done
+  if [ "${#reste[@]}" -gt 1 ]; then
+    mapfile -t reste < <(printf '%s\n' "${reste[@]}" | sort)
+  fi
   DRAINS_NON_LEVES=(${reste[@]+"${reste[@]}"})
 }
 
@@ -1616,13 +1620,96 @@ preparer_drain() {  # une seule persona, juste avant son arrêt
   esac
 }
 
+recharger_unite_arretee() {  # persona arrêtée au registre : recharge son unité active, sinon rien
+  local p=$1 u
+  u=$(unite_agents "$p")
+  if utilisateur_agents systemctl --user is-active --quiet "$u"; then
+    if utilisateur_agents systemctl --user restart "$u" \
+        && utilisateur_agents systemctl --user is-active --quiet "$u"; then
+      echo "$p : arrêté dans le registre — unité redémarrée pour charger le nouveau code, aucun tour"
+      return 0
+    fi
+    return 1
+  fi
+  echo "$p : arrêté dans le registre — unité déjà arrêtée, rien à recharger"
+  return 0
+}
+
+# #11716 : une séquence interrompue entre l'arrêt prouvé et le démarrage
+# laisse une unité runner ACTIVÉE mais inactive ; le registre peut encore
+# dire idle (aucun exécuteur). Après un redémarrage et à chaque contrôle,
+# cette unité est démarrée, sauf arrêt exprès : persona `stopped` au registre
+# (#1131), agent retiré, mode non execute, ou unité disabled/masked. Les
+# unités d'un agent sont cherchées sous son nom ET ses alias (identité
+# systemd d'avant renommage). Échec : l'agent est nommé et rendu dans
+# UNITES_NON_DEMARREES.
+UNITES_NON_DEMARREES=()
+reconcilier_unites_runner() {
+  local liste candidates nom_agent s u etat active rc=0
+  UNITES_NON_DEMARREES=()
+  liste=$(lire_liste) || return $?
+  candidates=$(python3 -c 'import json,re,sys
+rows = json.loads(sys.stdin.read())
+host = sys.argv[1]
+seen = set()
+out = []
+for r in rows:
+    if r.get("host") != host or (r.get("mode") or "execute") != "execute":
+        continue
+    if r.get("retired_ts"):
+        continue
+    if (r.get("status") or "") == "stopped":
+        continue
+    name = r.get("name")
+    spellings = [name] + [str(a) for a in (r.get("aliases") or ()) if isinstance(a, str)]
+    for s in spellings:
+        if not isinstance(s, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", s):
+            continue
+        if s in seen:
+            continue
+        seen.add(s)
+        out.append("%s\t%s" % (name, s))
+print("\n".join(out))' "$HOTE_AGENTS" <<<"$liste") || return 1
+  while IFS=$'\t' read -r nom_agent s; do
+    [ -n "$s" ] || continue
+    u=$(unite_agents "$s")
+    etat=$(etat_unite_agents "$s") || etat=
+    case "$etat" in
+      enabled|enabled-runtime) ;;
+      *) continue ;;
+    esac
+    # Lecture de périmètre, écrite `--property=` pour la distinguer des
+    # lectures d'arrêt prouvé (`show -p ActiveState`) dans les journaux.
+    active=$(unite_systemctl "$u" show --property=ActiveState --value) || continue
+    [ "$active" = inactive ] || continue
+    if utilisateur_agents systemctl --user start "$u" \
+        && utilisateur_agents systemctl --user is-active --quiet "$u"; then
+      if [ "$nom_agent" != "$s" ]; then
+        echo "$nom_agent : unité $u activée mais inactive (ancien nom) — démarrée"
+      else
+        echo "$nom_agent : unité activée mais inactive — démarrée"
+      fi
+    else
+      echec_agent "$nom_agent" "unité $u activée mais inactive : le démarrage échoue"
+      UNITES_NON_DEMARREES+=("$nom_agent")
+      rc=1
+    fi
+  done <<<"$candidates"
+  return "$rc"
+}
+
 redemarrer_agents() {
-  local noms p st avant ligne heure attendu tenu restantes i rc
+  local noms p st avant ligne heure attendu tenu restantes i rc total
   local etat deja_pause detail pause_budget pause_auto pause_etrangere hors etat_unite
-  local non_verifiees=() echecs=() echecs_hors=()
+  local non_verifiees=() echecs=() echecs_hors=() echecs_arret=()
   # #7717 : personas dont une pause lisible au registre interdit tout tour —
   # le bail n'est pas à reprendre, la preuve porte sur le venv (controler).
   local pauses_budget=() pauses_operateur=()
+  local -a taches_p=() taches_u=() taches_type=() taches_st=()
+  local -a taches_budget=() taches_auto=() taches_etrangere=()
+  local -a taches_tenu=() taches_avant=() taches_heure=()
+  local -A pid_vers_tache=()
+  local dossier idx fini u genre rc_arret demarrage_ok restants_taches
   DRAINS_INDISPONIBLES=()
   DRAINS_NON_LEVES=()
   ILLISIBLES_REPORTEES=()
@@ -1630,6 +1717,7 @@ redemarrer_agents() {
   # #1633 : inclure les personas arrêtées pour recharger leur unité active.
   noms=$(agents_du_registre avec-arretes) || return 1
   mapfile -t restantes <<<"$noms"
+  total=${#restantes[@]}
   # R1 B2 : ne jamais poser une pause qu'on ne saurait pas lever. Un CLI de
   # cible antérieur à #2152 ne connaît pas --expect-reason : on ne draine pas.
   if [ "$DRAIN_ATTENTE" -gt 0 ] && ! drain_supporte; then
@@ -1640,16 +1728,21 @@ redemarrer_agents() {
   # VM. Sans acteur lisible, mieux vaut arrêter sans drain que consigner faux.
   if [ "$DRAIN_ATTENTE" -gt 0 ]; then choisir_operateur_drain; fi
   etape "exécuteurs de $HOTE_AGENTS (${#restantes[@]}), arrêt prouvé avant chaque démarrage"
+  # #11716 : le drain est posé à TOUS les runners de l'hôte d'abord, puis les
+  # arrêts partent en parallèle et chacun est attendu avec sa borne : l'étape
+  # dure le plus long tour, et non plus la somme. Les unités spéciales (masquée
+  # active, désactivée active) suivent le même chemin d'arrêt prouvé.
   # #4358 : boucle indexée, `reporter_illisible` ajoute en fin de liste.
   for ((i = 0; i < ${#restantes[@]}; i++)); do
       p=${restantes[i]}
       signaler_progres "${#restantes[@]}"
-      # Ne jamais poser le drain suivant tant que le précédent reste suivi.
-      # Le trap réconcilie et rapporte toute pause restante, même sur échec.
-      exiger_drain_precedent_leve "$p" || return 1
       # #4437 : une seule classification pour redemarrer et controler.
       # Le statut et l'état de l'unité sont relus avant toute pause.
-      etat=$(etat_agent "$p") || return 1
+      if ! etat=$(etat_agent "$p"); then
+        echo "$p : registre en erreur — aucun restart" >&2
+        echecs_arret+=("$p")
+        continue
+      fi
       IFS='|' read -r st deja_pause detail pause_budget pause_auto <<<"$etat"
       if [ "$st" = illisible ]; then reporter_illisible "$p"; continue; fi
       if [ "$st" = skip ]; then
@@ -1663,9 +1756,11 @@ redemarrer_agents() {
       # le seul geste sûr est de l'arrêter (aucun exécuteur actif attendu).
       if [ "$etat_unite" = masked ]; then
         if utilisateur_agents systemctl --user is-active --quiet "$(unite_agents "$p")"; then
-          arreter_hors_tour "$(unite_agents "$p")" \
-            || { echec_agent "$p" "unité masquée encore active : ne s'arrête pas"; return 1; }
-          echo "$p : unité masquée encore active — arrêtée, aucun exécuteur actif exigé"
+          taches_p+=("$p"); taches_u+=("$(unite_agents "$p")")
+          taches_type+=(masked); taches_st+=("$st")
+          taches_budget+=("$pause_budget"); taches_auto+=("$pause_auto")
+          taches_etrangere+=(0); taches_tenu+=(0)
+          taches_avant+=(""); taches_heure+=("")
         else
           echo "$p : unité masquée, aucun exécuteur actif exigé — hors périmètre"
         fi
@@ -1677,13 +1772,9 @@ redemarrer_agents() {
       # pas relancée. #4437 : le statut arrêté prime sur l'unité désactivée,
       # sinon l'unité resterait sur l'ancien code et le contrôle la rejetterait.
       if [ "$st" = stopped ]; then
-        if utilisateur_agents systemctl --user is-active --quiet "$(unite_agents "$p")"; then
-          utilisateur_agents systemctl --user restart "$(unite_agents "$p")" \
-            && utilisateur_agents systemctl --user is-active --quiet "$(unite_agents "$p")" \
-            || { echec_agent "$p" "unité d'une persona arrêtée : ne redémarre pas"; return 1; }
-          echo "$p : arrêté dans le registre — unité redémarrée pour charger le nouveau code, aucun tour"
-        else
-          echo "$p : arrêté dans le registre — unité déjà arrêtée, rien à recharger"
+        if ! recharger_unite_arretee "$p"; then
+          echec_agent "$p" "unité d'une persona arrêtée : ne redémarre pas"
+          echecs_arret+=("$p")
         fi
         continue
       fi
@@ -1692,20 +1783,31 @@ redemarrer_agents() {
       # prouvé), sinon elle resterait sur l'ancien et le contrôle la rejetterait.
       if [ "$etat_unite" = disabled ]; then
         if utilisateur_agents systemctl --user is-active --quiet "$(unite_agents "$p")"; then
-          redemarrer_hors_tour "$(unite_agents "$p")" \
-            && unite_systemctl "$(unite_agents "$p")" is-active --quiet \
-            || { echec_agent "$p" "unité désactivée encore active : ne redémarre pas"; return 1; }
-          echo "$p : unité désactivée encore active — rechargée sur le nouveau code, bail non exigé"
+          taches_p+=("$p"); taches_u+=("$(unite_agents "$p")")
+          taches_type+=(disabled); taches_st+=("$st")
+          taches_budget+=("$pause_budget"); taches_auto+=("$pause_auto")
+          taches_etrangere+=(0); taches_tenu+=(0)
+          taches_avant+=(""); taches_heure+=("")
         else
           echo "$p : unité désactivée, aucun exécuteur actif exigé — hors périmètre"
         fi
         continue
       fi
-      preparer_drain "$p" || return 1
+      if ! preparer_drain "$p"; then
+        lever_drain_sans_arreter "$p" "registre illisible avant le drain" || true
+        echec_agent "$p" "registre illisible avant le drain : aucun arrêt"
+        echecs_arret+=("$p")
+        continue
+      fi
       drain_est_indisponible "$p" && continue
       # Le placement peut changer : relire avant de toucher une unité que cet
       # hôte ne doit plus mener.
-      etat=$(etat_agent "$p") || return 1
+      if ! etat=$(etat_agent "$p"); then
+        lever_drain_sans_arreter "$p" "registre en erreur après le drain" || true
+        echo "$p : registre en erreur après le drain — aucun restart" >&2
+        echecs_arret+=("$p")
+        continue
+      fi
       IFS='|' read -r st deja_pause detail pause_budget pause_auto <<<"$etat"
       if [ "$st" = illisible ]; then reporter_illisible "$p"; continue; fi
       if [ "$st" = skip ]; then
@@ -1727,13 +1829,9 @@ redemarrer_agents() {
       # pas relancée. #2152 : un drain posé par ce script est levé.
       if [ "$st" = stopped ]; then
         lever_drain_sans_arreter "$p" "persona arrêtée" || true
-        if utilisateur_agents systemctl --user is-active --quiet "$(unite_agents "$p")"; then
-          utilisateur_agents systemctl --user restart "$(unite_agents "$p")" \
-            && utilisateur_agents systemctl --user is-active --quiet "$(unite_agents "$p")" \
-            || { echec_agent "$p" "unité d'une persona arrêtée : ne redémarre pas"; return 1; }
-          echo "$p : arrêté dans le registre — unité redémarrée pour charger le nouveau code, aucun tour"
-        else
-          echo "$p : arrêté dans le registre — unité déjà arrêtée, rien à recharger"
+        if ! recharger_unite_arretee "$p"; then
+          echec_agent "$p" "unité d'une persona arrêtée : ne redémarre pas"
+          echecs_arret+=("$p")
         fi
         continue
       fi
@@ -1749,7 +1847,12 @@ redemarrer_agents() {
         # La pause prend effet en fin de tour ; relire l'état pour le journal
         # et tenir compte d'un déplacement ou d'un arrêt survenu entre-temps,
         # mais ne pas attendre : l'arrêt prouvé prend la suite.
-        etat=$(etat_agent "$p") || return 1
+        if ! etat=$(etat_agent "$p"); then
+          lever_drain_sans_arreter "$p" "registre en erreur après le drain" || true
+          echo "$p : registre en erreur après le drain — aucun restart" >&2
+          echecs_arret+=("$p")
+          continue
+        fi
         IFS='|' read -r st deja_pause detail pause_budget pause_auto <<<"$etat"
         if [ "$st" = illisible ]; then reporter_illisible "$p"; continue; fi
         if [ "$st" = skip ]; then
@@ -1758,13 +1861,9 @@ redemarrer_agents() {
         fi
         if [ "$st" = stopped ]; then
           lever_drain_sans_arreter "$p" "persona arrêtée" || true
-          if utilisateur_agents systemctl --user is-active --quiet "$(unite_agents "$p")"; then
-            utilisateur_agents systemctl --user restart "$(unite_agents "$p")" \
-              && utilisateur_agents systemctl --user is-active --quiet "$(unite_agents "$p")" \
-              || { echec_agent "$p" "unité d'une persona arrêtée : ne redémarre pas"; return 1; }
-            echo "$p : arrêté dans le registre — unité redémarrée pour charger le nouveau code, aucun tour"
-          else
-            echo "$p : arrêté dans le registre — unité déjà arrêtée, rien à recharger"
+          if ! recharger_unite_arretee "$p"; then
+            echec_agent "$p" "unité d'une persona arrêtée : ne redémarre pas"
+            echecs_arret+=("$p")
           fi
           continue
         fi
@@ -1772,17 +1871,97 @@ redemarrer_agents() {
       # #502: only a runner that held its lease must take it again (bail.sh)
       rc=0; ligne=$(lire_bail "$p") || rc=$?
       if [ "$rc" = 3 ]; then reporter_illisible "$p"; continue; fi
-      [ "$rc" = 0 ] && heure=$(heure_base) && attendu=$(proprietaire_de "$p") \
-        || { echec_agent "$p" "registre, heure de base ou ExecStart illisible, aucun restart"; return 1; }
+      if [ "$rc" != 0 ] || ! heure=$(heure_base) \
+          || ! attendu=$(proprietaire_de "$p"); then
+        echec_agent "$p" "registre, heure de base ou ExecStart illisible, aucun restart"
+        lever_drain_sans_arreter "$p" "métadonnées illisibles" || true
+        echecs_arret+=("$p")
+        continue
+      fi
       avant=$(bail_epoque <<<"$ligne")
       tenu=0
       bail_valide -1 "$attendu" "$heure" <<<"$ligne" && tenu=1
-      # #1152 : arrêt PROUVÉ (SIGTERM, drainage) avant le démarrage ; plus
-      # d'attente d'un créneau « idle » (starvation impl07, #1152/R1) — le
-      # statut `running` n'empêche plus l'arrêt, il draine.
-      redemarrer_hors_tour "$(unite_agents "$p")" \
-        && unite_systemctl "$(unite_agents "$p")" is-active --quiet \
-        || { echec_agent "$p" "arrêt non prouvé ou ne redémarre pas"; return 1; }
+      taches_p+=("$p"); taches_u+=("$(unite_agents "$p")")
+      taches_type+=(actif); taches_st+=("$st")
+      taches_budget+=("$pause_budget"); taches_auto+=("$pause_auto")
+      taches_etrangere+=("$pause_etrangere"); taches_tenu+=("$tenu")
+      taches_avant+=("$avant"); taches_heure+=("$heure")
+  done
+  # #11716 : tous les drains sont posés ; chaque arrêt part en parallèle et
+  # chacun est attendu avec SA borne (ARRET_BORNE, 1800 s par défaut, #8513).
+  # Un arrêt prouvé rend immédiatement la main pour démarrer l'unité et lever
+  # le drain de ce runner, sans attendre les tours des autres.
+  if [ "${#taches_p[@]}" -gt 0 ]; then
+    dossier="$TRAVAIL/redemarrer-$$"
+    mkdir -p "$dossier" || { echo "dossier de travail d'arrêt impossible : $dossier" >&2; return 1; }
+    for ((idx = 0; idx < ${#taches_p[@]}; idx++)); do
+      u=${taches_u[idx]}
+      (
+        trap - EXIT
+        rc=0
+        arreter_hors_tour "$u" || rc=$?
+        printf '%s\n' "$rc" > "$dossier/$idx.rc"
+        exit 0
+      ) >"$dossier/$idx.out" 2>"$dossier/$idx.err" &
+      pid_vers_tache[$!]=$idx
+    done
+    restants_taches=${#taches_p[@]}
+    while [ "$restants_taches" -gt 0 ]; do
+      fini=
+      wait -n -p fini || true
+      idx=${pid_vers_tache[$fini]:-}
+      if [ -z "$idx" ]; then
+        restants_taches=$((restants_taches - 1))
+        continue
+      fi
+      unset 'pid_vers_tache[$fini]'
+      restants_taches=$((restants_taches - 1))
+      if [ -f "$dossier/$idx.out" ]; then cat "$dossier/$idx.out"; fi
+      if [ -f "$dossier/$idx.err" ]; then cat "$dossier/$idx.err" >&2; fi
+      if [ -r "$dossier/$idx.rc" ]; then read -r rc_arret < "$dossier/$idx.rc"
+      else rc_arret=1; fi
+      p=${taches_p[idx]}
+      u=${taches_u[idx]}
+      genre=${taches_type[idx]}
+      st=${taches_st[idx]}
+      if [ "$rc_arret" != 0 ]; then
+        case "$genre" in
+          masked) echec_agent "$p" "unité masquée encore active : ne s'arrête pas" ;;
+          disabled) echec_agent "$p" "unité désactivée encore active : ne redémarre pas" ;;
+          *) echec_agent "$p" "arrêt non prouvé ou ne redémarre pas" ;;
+        esac
+        lever_drain_sans_arreter "$p" "arrêt non prouvé" || true
+        echecs_arret+=("$p")
+        continue
+      fi
+      etape "progression : $p arrêté"
+      signaler_progres "$total"
+      if [ "$genre" = masked ]; then
+        echo "$p : unité masquée encore active — arrêtée, aucun exécuteur actif exigé"
+        continue
+      fi
+      demarrage_ok=1
+      if ! unite_systemctl "$u" start; then
+        echo "$u : le démarrage échoue" >&2
+        demarrage_ok=0
+      elif ! unite_systemctl "$u" is-active --quiet; then
+        demarrage_ok=0
+      fi
+      if [ "$demarrage_ok" != 1 ]; then
+        case "$genre" in
+          disabled) echec_agent "$p" "unité désactivée encore active : ne redémarre pas" ;;
+          *) echec_agent "$p" "arrêt non prouvé ou ne redémarre pas" ;;
+        esac
+        lever_drain_sans_arreter "$p" "démarrage échoué" || true
+        echecs_arret+=("$p")
+        continue
+      fi
+      etape "progression : $p redémarré"
+      signaler_progres "$total"
+      if [ "$genre" = disabled ]; then
+        echo "$p : unité désactivée encore active — rechargée sur le nouveau code, bail non exigé"
+        continue
+      fi
       # #2152 : l'unité tourne sur le nouveau code — la pause du drain est
       # levée ici, avant la preuve de reprise du bail.
       lever_drain_sans_arreter "$p" "redémarrage hors tour" || true
@@ -1792,30 +1971,31 @@ redemarrer_agents() {
       # le code installé, et `controler` prouve son venv (jamais le bail).
       # #9573 : le sommeil automatique du découpage est un état sain, pas une
       # pause opérateur : il ne rend pas l'hôte « non vérifié ».
-      if [ "$pause_budget" = 1 ]; then
+      if [ "${taches_budget[idx]}" = 1 ]; then
         pauses_budget+=("$p")
         echo "$p : redémarré (était $st) — non vérifiée : pause budget (aucun tour, aucun bail à reprendre)"
         continue
-      elif [ "$pause_auto" = sommeil ]; then
+      elif [ "${taches_auto[idx]}" = sommeil ]; then
         echo "$p : redémarré (était $st) — sommeil automatique (feuille de route épuisée), aucun tour à reprendre"
         continue
-      elif [ "$pause_etrangere" = 1 ]; then
+      elif [ "${taches_etrangere[idx]}" = 1 ]; then
         pauses_operateur+=("$p")
         echo "$p : redémarré (était $st) — non vérifiée : pause opérateur (aucun tour, aucun bail à reprendre)"
         continue
-      elif [ "$tenu" = 0 ]; then
+      elif [ "${taches_tenu[idx]}" = 0 ]; then
         echo "WARNING $p: not checked: no lease before the restart, no sign of life"
         non_verifiees+=("$p")
-      elif ! attendu=$(proprietaire_de "$p") || ! attendre_bail "$avant" "$attendu" "$p"; then
+      elif ! attendu=$(proprietaire_de "$p") \
+          || ! attendre_bail "${taches_avant[idx]}" "$attendu" "$p"; then
         # #3412/#4239 : un rôle élu repris par un autre hôte candidat est une
         # issue normale ; un vrai échec ne stoppe que cet agent, le balayage
         # continue (#2184/N2) et la sortie nomme les échecs à la fin.
-        if detail=$(role_elu_repris_ailleurs "$p" "$avant"); then
+        if detail=$(role_elu_repris_ailleurs "$p" "${taches_avant[idx]}"); then
           # #4112 : l'exécuteur arrêté avait pu réserver le rôle à cet hôte,
           # mais #4239 : un hôte encore sur l'ancien code l'ignore et elle
           # expire en 90 s — la relève ailleurs reste légitime (§11). C'est
           # une reprise locale non concluante, jamais un retour arrière.
-          if reservation_ecrite "$p" "$(( ${heure%.*} - 5 ))"; then
+          if reservation_ecrite "$p" "$(( ${taches_heure[idx]%.*} - 5 ))"; then
             echo "WARNING $p: $detail — réservation @restart écrite puis non honorée (relève légitime §11, sans retour)"
           else
             echo "WARNING $p: $detail"
@@ -1827,7 +2007,10 @@ redemarrer_agents() {
         fi
       fi
       echo "$p : redémarré (était $st)"
-  done
+    done
+    rm -f "$dossier"/*.rc "$dossier"/*.out "$dossier"/*.err
+    rmdir "$dossier" 2>/dev/null || true
+  fi
   # #4248 : candidats d'un rôle élu dont le bail est sur un autre hôte (ou
   # unités que le registre ne place plus ici) : arrêt prouvé puis démarrage,
   # sans drain (la pause viserait la persona sur l'hôte du bail) ni preuve de
@@ -1849,26 +2032,45 @@ redemarrer_agents() {
       fi
     done <<<"$hors"
   fi
+  # #11716 : aucune unité runner activée ne reste inactive sans arrêt exprès
+  # (séquence interrompue entre stop et start, ou unité d'un agent renommé
+  # restée sous son ancien nom, que la boucle ci-dessus n'a pas menée).
+  if ! reconcilier_unites_runner; then
+    for p in ${UNITES_NON_DEMARREES[@]+"${UNITES_NON_DEMARREES[@]}"}; do
+      echecs_arret+=("$p")
+    done
+  fi
   if [ "${#non_verifiees[@]}" -gt 0 ]; then
+    mapfile -t non_verifiees < <(printf '%s\n' "${non_verifiees[@]}" | sort)
     etape "WARNING: ${#non_verifiees[@]} persona(s) not checked (no lease before the restart, no sign of life): ${non_verifiees[*]}"
   fi
   if [ "${#pauses_budget[@]}" -gt 0 ]; then
+    mapfile -t pauses_budget < <(printf '%s\n' "${pauses_budget[@]}" | sort)
     etape "WARNING: ${#pauses_budget[@]} persona(s) non vérifiée(s) : pause budget (aucun tour, aucun bail à reprendre) : ${pauses_budget[*]}"
   fi
   if [ "${#pauses_operateur[@]}" -gt 0 ]; then
+    mapfile -t pauses_operateur < <(printf '%s\n' "${pauses_operateur[@]}" | sort)
     etape "WARNING: ${#pauses_operateur[@]} persona(s) non vérifiée(s) : pause opérateur (aucun tour, aucun bail à reprendre) : ${pauses_operateur[*]}"
   fi
   if [ "${#ILLISIBLES[@]}" -gt 0 ]; then
+    mapfile -t ILLISIBLES < <(printf '%s\n' "${ILLISIBLES[@]}" | sort)
     etape "WARNING: ${#ILLISIBLES[@]} persona(s) au registre illisible, laissée(s) en l'état (non concluant) : ${ILLISIBLES[*]}"
   fi
   if [ "${#echecs_hors[@]}" -gt 0 ]; then
+    mapfile -t echecs_hors < <(printf '%s\n' "${echecs_hors[@]}" | sort)
     etape "ERREUR: unité(s) active(s) hors registre non redémarrée(s) : ${echecs_hors[*]} — elles restent sur l'ancien code"
   fi
+  if [ "${#echecs_arret[@]}" -gt 0 ]; then
+    mapfile -t echecs_arret < <(printf '%s\n' "${echecs_arret[@]}" | sort -u)
+    etape "ERREUR: ${#echecs_arret[@]} agent(s) non redémarré(s) : ${echecs_arret[*]} — balayage poursuivi, les autres redémarrés"
+  fi
   if [ "${#echecs[@]}" -gt 0 ]; then
+    mapfile -t echecs < <(printf '%s\n' "${echecs[@]}" | sort)
     etape "ERREUR: ${#echecs[@]} agent(s) sans bail repris : ${echecs[*]} — balayage poursuivi, les autres redémarrés"
     return 1
   fi
   [ "${#echecs_hors[@]}" = 0 ] || return 1
+  [ "${#echecs_arret[@]}" = 0 ] || return 1
   if [ "${#DRAINS_INDISPONIBLES[@]}" -gt 0 ]; then
     etape "ERREUR: drain(s) indisponible(s) : ${DRAINS_INDISPONIBLES[*]} — agents laissés en l'état, balayage poursuivi"
     return 1
@@ -2406,6 +2608,9 @@ verifier_fenetre_agents() {
 controler_agents() {
   local noms p ligne heure attendu detail pause hors echec=0 etat_unite st rc
   local menes=()
+  # #11716 : une unité activée mais inactive (séquence interrompue entre
+  # l'arrêt et le démarrage) est démarrée avant le contrôle, sauf arrêt exprès.
+  if ! reconcilier_unites_runner; then echec=1; fi
   etape "code installé sur $HOTE_AGENTS"
   releve_agents || { echo "relevé du code impossible" >&2; echec=1; }
   local runtime_sha

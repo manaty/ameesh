@@ -71,6 +71,12 @@ mécanique, ce que l'outillage exécute sans agent :
   `packet_tests.contracts_timeout_seconds` (#6182, clé optionnelle) : budget
   de la passe de contrats avant publication, plan et attente compris ;
   absente : le consommateur conserve le budget unitaire déclaré N-1.
+- `packet_stages.ready_without_packet_seconds`,
+  `packet_stages.composed_without_executor_seconds`,
+  `packet_stages.freeze_not_head_seconds`,
+  `packet_stages.green_without_merge_seconds` (#11805, bloc optionnel) : les
+  quatre seuils d'âge (secondes) des étapes de paquet ; bloc absent : `None`,
+  la veille d'âge est désactivée, aucun seuil n'est supposé.
 - `projects.<projet>.repair_policy` (#6636, A5) : schéma `repair-policy/1`,
   interrupteur durable `paused` et règles explicites ; absent, inconnu ou
   invalide : observation seule. Aucune politique globale ni héritage.
@@ -174,7 +180,7 @@ _SHA = re.compile(r"^([0-9a-f]{40}|[0-9a-f]{64})$")
 
 _DOCUMENT_KEYS = ("schema", "timezone", "cutoffs", "packets", "build", "ci", "reviews",
                   "merge", "prevalidation", "backlog", "staging", "accounts",
-                  "paquet", "packet_tests", "file", "session", "auto_take", "projects", "prod_go_max_hours",
+                  "paquet", "packet_tests", "packet_stages", "file", "session", "auto_take", "projects", "prod_go_max_hours",
                   "post_incident_bounds", "release", "veille", "deployed", "train")
 _OVERRIDE_KEYS = ("timezone", "cutoffs", "packets", "build", "ci", "production",
                   "contract_selection", "repair_policy", "prevalidation",
@@ -207,6 +213,11 @@ _PAQUET_KEYS = ("attente_mediane_s", "max_paquets")
 #: #4271 : clés du bloc optionnel `packet_tests` (tests ciblés du paquet)
 _PACKET_TESTS_KEYS = ("unit_timeout_seconds", "parallel", "total_timeout_seconds",
                       "contracts_timeout_seconds")
+#: #11805 : clés du bloc optionnel `packet_stages` (âge des étapes de paquet)
+_PACKET_STAGES_KEYS = ("ready_without_packet_seconds",
+                       "composed_without_executor_seconds",
+                       "freeze_not_head_seconds",
+                       "green_without_merge_seconds")
 #: #4463 : clés du bloc `packet_tests` qui peuvent manquer
 _PACKET_TESTS_OPTIONAL = ("total_timeout_seconds", "contracts_timeout_seconds")
 #: #3256 A : clés du bloc optionnel `file` (déclencheur du lot de découpage)
@@ -439,6 +450,22 @@ class PacketTests:
 
 
 @dataclass(frozen=True)
+class PacketStages:
+    """#11805: optional canon thresholds (seconds) for packet stage ages.
+
+    Absent block (`None`) disables the age watch; when present, every threshold
+    is required and strictly positive — no value is invented."""
+
+    ready_without_packet_seconds: int
+    composed_without_executor_seconds: int
+    freeze_not_head_seconds: int
+    green_without_merge_seconds: int
+
+    def to_dict(self) -> dict:
+        return {key: getattr(self, key) for key in _PACKET_STAGES_KEYS}
+
+
+@dataclass(frozen=True)
 class Session:
     """#4448 : le seuil de rotation de session, par harnais (canon §7).
 
@@ -619,6 +646,8 @@ class Document:
     paquet: PaquetParallel | None = None
     #: #4271 : tests ciblés du paquet horaire ; None = bloc absent
     packet_tests: PacketTests | None = None
+    #: #11805 : seuils d'âge des étapes de paquet ; None = bloc absent
+    packet_stages: PacketStages | None = None
     #: #3256 A : déclencheur du lot de découpage ; None = bloc absent
     queue_fill: QueueFill | None = None
     #: #4448 : seuil de rotation de session par harnais ; None = bloc absent
@@ -751,6 +780,8 @@ class Document:
             payload["paquet"] = self.paquet.to_dict()
         if self.packet_tests is not None:
             payload["packet_tests"] = self.packet_tests.to_dict()
+        if self.packet_stages is not None:
+            payload["packet_stages"] = self.packet_stages.to_dict()
         if self.queue_fill is not None:
             payload["file"] = self.queue_fill.to_dict()
         if self.session is not None:
@@ -827,6 +858,8 @@ class Mechanics:
     paquet: PaquetParallel | None = None
     #: #4448 : seuil de rotation de session par harnais ; None = bloc absent
     session: Session | None = None
+    #: #11805 : seuils d'âge des étapes de paquet ; None = bloc absent
+    packet_stages: PacketStages | None = None
 
     post_incident_bounds: object | None = None
     contract_selection: ContractSelection | None = None
@@ -1424,6 +1457,13 @@ def _packet_tests(value, where: str) -> PacketTests:
                           if key in data or key not in _PACKET_TESTS_OPTIONAL})
 
 
+def _packet_stages(value, where: str) -> PacketStages:
+    """#11805 : les quatre seuils d'âge des étapes de paquet, tous requis."""
+    data = _mapping(value, where, _PACKET_STAGES_KEYS)
+    return PacketStages(**{key: _positive_int(data.get(key), where + "." + key)
+                           for key in _PACKET_STAGES_KEYS})
+
+
 def _session(value, where: str, families: tuple[str, ...]) -> Session:
     """#4448 : le bloc `session` (seuil de rotation par harnais).
 
@@ -1717,6 +1757,9 @@ def compile_document(text: str, *, source: str = PATH) -> Document:
                 if "paquet" in parsed else None),
         packet_tests=(_packet_tests(parsed["packet_tests"], source + ".packet_tests")
                       if "packet_tests" in parsed else None),
+        packet_stages=(_packet_stages(parsed["packet_stages"],
+                                      source + ".packet_stages")
+                       if "packet_stages" in parsed else None),
         queue_fill=(_queue_fill(parsed["file"], source + ".file")
                     if "file" in parsed else None),
         auto_take=(_auto_take(parsed["auto_take"], source + ".auto_take", families)
@@ -2184,6 +2227,7 @@ def load(repo: str, commit: str, project: str, *,
         staging=document.staging,
         paquet=document.paquet,
         session=document.session,
+        packet_stages=document.packet_stages,
         post_incident_bounds=document.post_incident_bounds,
         contract_selection=override.contract_selection if override else None,
         repair_policy=(replace(override.repair_policy, commit=commit)

@@ -680,7 +680,7 @@ Un porteur se crée donc par la même commande que le tic :
 ```sh
 ameesh work add --title "Paquet horaire h-20261027-01 — composition" \
     --app ameesh --assignee mesh-design --branch integration/paquet-h-20261027-01 \
-    --target main --estimate 165m --source "paquet-horaire (#3845)"
+    --target main --estimate 50m --source "paquet-horaire (#3845)"
 ```
 
 ```sh
@@ -1188,8 +1188,13 @@ restée 4 h fusionnée sans être déployée, actualisées selon le
    (chemins `restore` compris) quand le checksum SQL déclaré est inchangé, ou
    quand les octets subissent seulement la transformation déterministe de
    renumérotation (#10865 : noms de fichiers renommés, numéro propre en
-   commentaire), le checksum déclaré suivant alors les nouveaux octets ;
-   toute autre modification laisse la déclaration sur l'ancien chemin et la
+   commentaire), le checksum déclaré suivant alors les nouveaux octets.
+   Depuis #11840, une migration dont la déclaration (fichier propre ou
+   commun) lie sa somme exacte à une décision signée (`decision`), ou toute
+   migration d'un projet `sign_at_freeze`, est renommée sans qu'aucun de ses
+   octets soit réécrit : la somme signée par l'owner (`approved_sha256`)
+   reste exacte, la déclaration ne suit que par son chemin. Toute autre
+   modification laisse la déclaration sur l'ancien chemin et la
    porte staging la refuse. La porte staging reconnaît une déclaration restée
    sous l'ancien chemin grâce à cette trace, à condition que les octets SQL
    soient ceux de la migration gelée ou leur renumérotation déterministe
