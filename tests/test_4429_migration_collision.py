@@ -7,7 +7,8 @@ est rouge à `migrate` (« duplicate migration version: 0506 »). Le banc monte
 un dépôt jetable dont la cible porte déjà 0505, et des lots légers (le gel
 déclaré suffit) qui ajoutent des migrations : numéro sur la cible, numéro
 partagé entre deux candidats (le détenteur de la réservation reste), cas
-nominal, lot sans migration, projet sans `migrations` déclaré. Depuis #4430,
+nominal, lot sans migration, projet sans `migrations` déclaré (lu par sa
+disposition résolue depuis #11813). Depuis #4430,
 la couverture par une réservation active du lot passe avant : un candidat
 non couvert est écarté et ne départage personne (B1 de dev3, #160568).
 """
@@ -218,11 +219,16 @@ class MigrationCollisionTest(unittest.TestCase):
                           cause["detail"])
         self.assertIn(4401, payload["ready"])
 
-    def test_project_without_migrations_is_not_read(self):
-        payload = self.inventory(SimpleNamespace(name="ameesh", target="main"))
-        self.assertIn(4174, payload["ready"])
-        self.assertIn(4352, payload["ready"])
-        self.assertEqual(self.registry.asked, [])
+    def test_11813_undeclared_project_reads_the_resolved_layout(self):
+        # #11813 : ameesh ne déclare pas `migrations` ; le répertoire résolu
+        # (comme au gel) est lu, et 0505 sur une cible à 0505 est écarté.
+        with mock.patch.object(migrations, "layout_for", return_value=None), \
+                mock.patch.object(migrations, "inferred_layout",
+                                  return_value=migrations.Layout(
+                                      "manaty/ameesh", MIG, 4)):
+            payload = self.inventory(SimpleNamespace(name="ameesh", target="main"))
+        self.assertNotIn(4174, payload["ready"])
+        self.assertTrue(self.collision(self.by_id(payload)[4174]))
 
     def test_7007_a_gap_above_the_target_head_is_excluded(self):
         # #7007 : la cible s'arrête à 0505, aucun lot prêt n'apporte 0506 ;
