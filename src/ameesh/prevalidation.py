@@ -1887,7 +1887,9 @@ def add_parsers(work_sub, func) -> None:
     parser.add_argument("--base", default="")
     parser.add_argument("--repo", default="",
                         help="arbre du lot : contrats, tête vérifiée, plan embarqué")
-    parser.add_argument("--canon-repo", default="")
+    parser.add_argument("--canon-repo", default="",
+                        help="dépôt du canon relu ; absent, un canon configuré "
+                             "qui porte le commit exact")
     parser.add_argument("--canon-commit", default="", help="commit exact du canon relu")
     parser.add_argument("--project", default="",
                         help="projet du canon ; absent, l'application du lot")
@@ -1915,6 +1917,38 @@ def _command_project(cfg, db, args) -> str:
         item = work.get(db, int(args.lot))
         app = str((item or {}).get("app") or "").strip()
     return app or str(getattr(cfg, "project", "") or "").strip() or "ameesh"
+
+
+def _canon_repository(cfg, args, commit: str) -> str:
+    """Dépôt qui porte le commit exact du canon relu (#11851).
+
+    `--canon-repo` explicite reste prioritaire. Sans lui, le commit exact est
+    cherché dans les canons configurés (le canon par défaut d'abord), puis dans
+    le `--repo` ou le répertoire courant quand ils portent ce dépôt (usage
+    historique) ; le commit doit être complet, jamais un préfixe.
+    """
+    explicit = str(getattr(args, "canon_repo", "") or "").strip()
+    if explicit:
+        return explicit
+    from . import canon
+    candidates: list[str] = []
+    if cfg is not None:
+        for entry in canon.configured(cfg):
+            path = str(getattr(entry, "path", "") or "").strip()
+            if path and path not in candidates:
+                candidates.append(path)
+    for repo in (getattr(args, "repo", ""), "."):
+        repo = str(repo or "").strip()
+        if repo and repo not in candidates:
+            candidates.append(repo)
+    commit = str(commit or "").strip()
+    for repo in candidates:
+        try:
+            if canon.git_commit(repo, commit) == commit:
+                return repo
+        except (canon.GitError, OSError):
+            continue
+    return str(getattr(args, "repo", "") or "").strip() or "."
 
 
 def _prepare_plan(cfg, db, args, params, project: str = ""):
@@ -1956,10 +1990,12 @@ def run(cfg, db, args) -> int:
             raise PrevalidationError("selection-unsafe", "lot invalide: %r" % (args.lot,))
         params = None
         project = ""
+        canon_repo = (str(getattr(args, "canon_repo", "") or "").strip()
+                      or args.repo or ".")
         if args.canon_commit:
             project = _command_project(cfg, db, args)
-            _, params = load_parameters(args.canon_repo or args.repo or ".",
-                                        args.canon_commit, project)
+            canon_repo = _canon_repository(cfg, args, args.canon_commit)
+            _, params = load_parameters(canon_repo, args.canon_commit, project)
         if params is None:
             raise PrevalidationError("block-missing",
                                      "aucun canon relu fourni (--canon-commit)")
@@ -1981,8 +2017,7 @@ def run(cfg, db, args) -> int:
                               host=host, profile=getattr(args, "profile", ""),
                               params=params, base=base, repo=repo,
                               published_ref=args.published_ref, remote=args.remote,
-                              project=project,
-                              canon_repo=args.canon_repo or args.repo or ".",
+                              project=project, canon_repo=canon_repo,
                               canon_commit=args.canon_commit)
         finally:
             if prepared is not None:
