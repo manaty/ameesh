@@ -4544,7 +4544,10 @@ def sync_branches(db, *, host: str | None = None, agents=None, dry_run: bool = F
     results: list[dict] = []
     from ... import mechanics
     cfg = getattr(db, "cfg", None)
-    document = mechanics.configured(cfg) if cfg is not None else None
+    try:
+        document = mechanics.configured(cfg) if cfg is not None else None
+    except mechanics.MechanicsError:
+        document = None
     for row in rows:
         conventions = (document.conventions_for(row.get("app") or "")
                        if document else mechanics.Conventions())

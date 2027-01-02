@@ -1533,8 +1533,11 @@ def sync_github(db, gh, repo: str, *, limit: int = 200, dry_run: bool = False) -
     if cfg is not None:
         names = [name for name, value in settings_of(cfg).projects.items()
                  if value.casefold() == repo.casefold()]
-        if names:
-            document = mechanics.configured(cfg)
+        try:
+            document = mechanics.configured(cfg) if names else None
+        except mechanics.MechanicsError:
+            document = None
+        if document is not None:
             markers = {(document.conventions_for(name).work_trailer,
                         document.conventions_for(name).lot_branch_prefix) for name in names}
             if len(markers) != 1:

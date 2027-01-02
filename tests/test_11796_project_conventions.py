@@ -96,6 +96,21 @@ class ProjectConventionsTests(unittest.TestCase):
                 plan_github.sync_github(SimpleNamespace(cfg=object()), object(), 'owner/repo')
             read.assert_not_called()
 
+    def test_sweeps_continue_when_canon_is_unreadable(self):
+        settings = SimpleNamespace(projects={'alpha': 'owner/repo'})
+        with mock.patch.object(plan_github, 'settings_of', return_value=settings), \
+             mock.patch.object(mechanics, 'configured', side_effect=mechanics.MechanicsError('missing')), \
+             mock.patch.object(plan_github, '_json', side_effect=RuntimeError('PR read')):
+            with self.assertRaisesRegex(RuntimeError, 'PR read'):
+                plan_github.sync_github(SimpleNamespace(cfg=object()), object(), 'owner/repo')
+
+        store = mock.Mock()
+        store.work.open_for_sweep.return_value = []
+        store.progress.lot_milestones.return_value = []
+        with mock.patch.object(plan_git.storage, 'of', return_value=store), \
+             mock.patch.object(mechanics, 'configured', side_effect=mechanics.MechanicsError('missing')):
+            self.assertEqual(plan_git.sync_branches(SimpleNamespace(cfg=object()))['results'], [])
+
 
 if __name__ == '__main__':
     unittest.main()
