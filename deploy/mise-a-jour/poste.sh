@@ -1323,6 +1323,12 @@ controler() {
   verif "$AMEESH" alerts
   verif controler_notify
   verif controler_executeurs
+  # #11710 : repose les unités avec le CLI installé avant de les juger (un
+  # retour vers N-1 après les boucles résidentes de N), puis arrête les
+  # boucles résidentes restantes et prouve leur mort.
+  verif "$AMEESH" role timers --install
+  verif "$AMEESH" role timers --role auditeur --install
+  verif python3 "$ICI/boucles-residentes.py"
   verif "$AMEESH" role timers --check
   verif "$AMEESH" role timers --role auditeur --check
   etape "exécuteurs en échec"
@@ -1350,6 +1356,15 @@ retour() {
   ln -sfn "$precedent" "$PARTAGE/src-current"
   echo "bases inchangées : 0041 à 0047 n'ajoutent que des colonnes et des tables, que l'ancien code ignore"
   redemarrer
+  # #11710 : repose les unités de rôle avec le CLI installé (N-1) et arrête
+  # les boucles résidentes restées de N, comme le retour des VM d'agents.
+  etape "minuteries de rôle (EP5)"
+  "$AMEESH" role timers --install \
+    || echo "retour : pose des minuteries de rôle en échec (le contrôle nommera l'écart)" >&2
+  "$AMEESH" role timers --role auditeur --install \
+    || echo "retour : pose de la minuterie de l'auditeur en échec (le contrôle nommera l'écart)" >&2
+  python3 "$ICI/boucles-residentes.py" \
+    || echo "retour : arrêt des boucles résidentes en échec (le contrôle nommera l'écart)" >&2
 }
 
 # --- publication (L138) ----------------------------------------------------

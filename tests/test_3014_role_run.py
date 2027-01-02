@@ -268,9 +268,25 @@ class NotifyOnlyTest(unittest.TestCase):
         github.assert_not_called()
         issues.assert_not_called()
 
-    def test_only_requires_once(self):
-        args = Namespace(only=["ci"], once=False, dry_run=False)
-        self.assertEqual(notify.cmd_notify(self._cfg(), notify.NotifyConfig(), args), 2)
+    def test_only_without_once_is_a_resident_loop(self):
+        # #11710 : une passe d'observation seule peut être une boucle
+        # résidente portée par la minuterie de rôle ; `--once` reste le
+        # passage unique.
+        args = notify.build_parser().parse_args(
+            ["--only", "ci", "--interval", "0.05", "--dry-run"])
+        fake = mock.Mock()
+        fake.query.return_value = []
+        fake.run_pass = mock.Mock(return_value=[])
+        fake.run_local_pass = mock.Mock()
+        with mock.patch.object(notify, "Notifier", return_value=fake) as ctor, \
+                mock.patch.object(notify.db_mod, "connect", return_value=fake), \
+                mock.patch.object(notify.db_mod, "require_schema"), \
+                mock.patch.object(notify.migrations, "require_compatible_writer"), \
+                mock.patch.object(notify, "load_shared_state", return_value=None), \
+                mock.patch.object(notify.time, "sleep", side_effect=KeyboardInterrupt):
+            self.assertEqual(notify.cmd_notify(self._cfg(), notify.NotifyConfig(), args), 0)
+        self.assertEqual(ctor.call_args.kwargs["only"], frozenset({"ci"}))
+        fake.run_pass.assert_called_once()
 
     def test_skip_is_accepted_in_a_service_loop_and_keeps_other_passes(self):
         # #3327: the drop-in excludes the role-timer passes; the loop must

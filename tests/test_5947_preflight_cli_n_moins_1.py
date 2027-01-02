@@ -55,6 +55,7 @@ import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tarfile
@@ -67,6 +68,147 @@ from ameesh import canon
 
 from tests import test_940_agregat_bash as t940
 from tests.test_1252_vm_agents_install import AMEESH, DB_PYTHON, ROOT, SCRIPT, VmAgentsHarness
+
+# #11710 : les boucles résidentes de N sont des services `Type=simple`. Quand
+# le CLI N-1 repose ses unités oneshot, leurs processus N restent actifs et
+# empêchent la minuterie N-1 de démarrer les oneshots. Ce faux systemctl garde
+# les processus résidents réellement lancés (vrai /proc), les rend actifs,
+# refuse le démarrage d'un oneshot tant qu'ils vivent, et les arrête sur
+# `stop` ; le helper `boucles-residentes.py` de vm.sh doit les arrêter.
+SYSTEMCTL_BOUCLES = r"""#!/usr/bin/env python3
+import json, os, signal, subprocess, sys, time
+from pathlib import Path
+
+state = Path(os.environ['FAKE_STATE'])
+base = Path(__file__).with_name('systemctl-base')
+args = sys.argv[1:]
+unit = args[-1] if args else ''
+roles_path = state / 'role-units.json'
+home_units = Path(os.environ.get('HOME', '')) / '.config/systemd/user'
+
+def alive(pid):
+    if not pid or pid <= 0:
+        return False
+    try:
+        stat = Path('/proc/%d/stat' % pid).read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return False
+    clos = stat.rfind(')')
+    if clos >= 0 and stat[clos + 2:clos + 3] == 'Z':
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+def load():
+    if not roles_path.exists():
+        return {}
+    try:
+        return json.loads(roles_path.read_text())
+    except (OSError, ValueError):
+        return {}
+
+def save(data):
+    roles_path.write_text(json.dumps(data))
+
+def is_role_service(name):
+    return name.startswith('ameesh-role-') and name.endswith('.service')
+
+def unit_is_resident(name):
+    try:
+        lines = (home_units / name).read_text(encoding='utf-8').splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        if line.strip() == 'Type=simple':
+            return True
+        if line.startswith('ExecStart=') and '--loop' in line.split():
+            return True
+    return False
+
+def delegate():
+    os.execv(str(base), [str(base)] + args)
+
+if not args or args[0] != '--user':
+    delegate()
+
+if ('list-units' in args and args[-1].startswith('ameesh-role-')
+        and args[-1].endswith('.service')):
+    with (state / 'systemctl.log').open('a') as f:
+        f.write(' '.join(args) + '\n')
+    for name, rec in sorted(load().items()):
+        act = rec.get('active', True) and alive(rec.get('pid', 0))
+        print('%s loaded %s' % (name, 'active running' if act else 'inactive dead'))
+    sys.exit(0)
+
+if is_role_service(unit) and ('stop' in args or 'start' in args
+        or ('show' in args and 'MainPID' in args) or 'is-active' in args):
+    with (state / 'systemctl.log').open('a') as f:
+        f.write(' '.join(args) + '\n')
+    data = load()
+    if 'stop' in args:
+        rec = data.get(unit, {})
+        pid = rec.get('pid', 0)
+        if alive(pid):
+            os.kill(pid, signal.SIGTERM)
+            for _ in range(100):
+                if not alive(pid):
+                    break
+                time.sleep(0.02)
+            if alive(pid):
+                os.kill(pid, signal.SIGKILL)
+                for _ in range(100):
+                    if not alive(pid):
+                        break
+                    time.sleep(0.02)
+        if alive(pid):
+            print('%s: resident process %d survived stop' % (unit, pid),
+                  file=sys.stderr)
+            sys.exit(1)
+        rec['active'] = False
+        data[unit] = rec
+        save(data)
+        sys.exit(0)
+    if 'start' in args:
+        rec = data.get(unit, {})
+        pid = rec.get('pid', 0)
+        if alive(pid):
+            print('%s: resident loop %d still active, oneshot cannot start'
+                  % (unit, pid), file=sys.stderr)
+            sys.exit(1)
+        if unit_is_resident(unit):
+            child = subprocess.Popen(
+                [sys.executable, '-c', 'import time; time.sleep(3600)',
+                 'ameesh', 'role', 'run', unit, '--loop', '15'],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True)
+            data[unit] = {'pid': child.pid, 'active': True}
+            save(data)
+        else:
+            (state / ('oneshot-started-' + unit)).write_text('1')
+        sys.exit(0)
+    if 'show' in args and 'MainPID' in args:
+        rec = data.get(unit, {})
+        pid = rec.get('pid', 0)
+        print(pid if rec.get('active') and alive(pid) else 0)
+        sys.exit(0)
+    if 'is-active' in args:
+        rec = data.get(unit, {})
+        act = rec.get('active') and alive(rec.get('pid', 0))
+        if act:
+            if '--quiet' not in args:
+                print('active')
+            sys.exit(0)
+        if '--quiet' not in args:
+            print('inactive')
+        sys.exit(3)
+delegate()
+"""
+
 
 REQUIS = os.environ.get('AMEESH_TEST_N1_REQUIS') == '1'
 #: #7985 : la CI clone ce dont chaque job a besoin (le job « préflight N-1 »
@@ -263,6 +405,10 @@ class PreflightCliPrecedentTest(VmAgentsHarness):
         if not self.cli:
             self.fail('AMEESH_TEST_N1_REQUIS=1 : aucun tag v* atteignable depuis HEAD')
         super().setUp()
+        # #11710 : faux systemctl qui porte de vrais processus résidents et
+        # garde leur état jusqu'à leur arrêt ; le reste délègue au banc 1252.
+        self._installer_systemctl_boucles()
+        self.addCleanup(self._arreter_boucles_simulees)
         self.n1 = self.extraire(self.cli, 'n1')
         (self.state / 'boot.py').write_text(BOOT)
         self.canon = self.root / 'canon'
@@ -317,6 +463,45 @@ class PreflightCliPrecedentTest(VmAgentsHarness):
     def installer_cli(self, src: Path):
         (self.state / 'cli-src').write_text(str(src) + '\n')
 
+    def _installer_systemctl_boucles(self):
+        base = self.bin / 'systemctl-base'
+        (self.bin / 'systemctl').rename(base)
+        (self.bin / 'systemctl').write_text(SYSTEMCTL_BOUCLES, encoding='utf-8')
+        (self.bin / 'systemctl').chmod(0o755)
+
+    @staticmethod
+    def _vivant(pid: int) -> bool:
+        try:
+            stat = Path('/proc/%d/stat' % pid).read_text(encoding='utf-8',
+                                                         errors='replace')
+        except OSError:
+            return False
+        clos = stat.rfind(')')
+        return clos < 0 or stat[clos + 2:clos + 3] != 'Z'
+
+    def _arreter_boucles_simulees(self):
+        chemin = self.state / 'role-units.json'
+        if not chemin.exists():
+            return
+        try:
+            data = json.loads(chemin.read_text())
+        except (OSError, ValueError):
+            return
+        for rec in data.values():
+            pid = rec.get('pid') or 0
+            if not pid:
+                continue
+            try:
+                cmdline = Path('/proc/%d/cmdline' % pid).read_bytes()
+            except OSError:
+                continue
+            if b'--loop' not in cmdline:
+                continue
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
     def run_vm_de(self, script: Path, action: str):
         return subprocess.run(['bash', str(script), 'agents', action],
                               env=self.env, capture_output=True, text=True, timeout=300)
@@ -367,12 +552,26 @@ class PreflightCliPrecedentTest(VmAgentsHarness):
         self.installer_cli(ROOT / 'src')
         pose = self.run_vm_de(SCRIPT, 'timers')
         self.assert_mesh_design_controle(pose)
+        # #11710 : N a lancé ses boucles résidentes (vrais processus, vus dans
+        # /proc) et les unités sur disque sont encore des services simples.
+        boucles = json.loads((self.state / 'role-units.json').read_text())
+        self.assertTrue(boucles)
+        unites_dir = self.vmhome / '.config/systemd/user'
+        pids = {}
+        for unite, rec in sorted(boucles.items()):
+            pid = rec['pid']
+            pids[unite] = pid
+            self.assertTrue(self._vivant(pid), 'boucle N %s absente' % unite)
+            self.assertIn(b'--loop',
+                          Path('/proc/%d/cmdline' % pid).read_bytes())
+            self.assertIn('Type=simple', (unites_dir / unite).read_text())
         self.installer_cli(self.n1 / 'src')
         # #11710 : ne garder que les appels du contrôle, pour prouver que le
         # CLI N-1 repose les unités de rôle avant de les juger (une unité de N
         # est une boucle résidente que N-1 dit périmée).
         (self.state / 'cli-n1.log').write_text('', encoding='utf-8')
-        self.assert_vert(self.run_vm('controler'))
+        p = self.run_vm('controler')
+        self.assert_vert(p)
         lignes = (self.state / 'cli-n1.log').read_text(encoding='utf-8').splitlines()
         self.assertIn('role timers --install', lignes)
         self.assertLess(lignes.index('role timers --install'),
@@ -381,6 +580,30 @@ class PreflightCliPrecedentTest(VmAgentsHarness):
         # de la contrôler (l'unité de N lance `ameesh auditor tick`).
         self.assertIn('role timers --role auditeur --install',
                       (self.state / 'cli-n1.log').read_text())
+        # #11710 : le contrôle a arrêté les processus résidents de N, prouvé
+        # par /proc, et les unités N-1 sont désormais des oneshots.
+        sortie = p.stdout + p.stderr
+        for unite, pid in sorted(pids.items()):
+            self.assertFalse(self._vivant(pid),
+                             'boucle résidente N encore vivante : %s (%d)'
+                             % (unite, pid))
+            self.assertIn('boucle résidente arrêtée : %s (pid %d)' % (unite, pid),
+                          sortie)
+            contenu = (unites_dir / unite).read_text()
+            self.assertIn('Type=oneshot', contenu)
+            self.assertIn('--once', contenu)
+            self.assertNotIn('--loop', contenu)
+        # #11710 : la minuterie N-1 peut de nouveau démarrer ses passages ; le
+        # faux systemctl refuse un oneshot tant qu'une boucle N vit pour cette
+        # unité (il n'aurait donc pas pu démarrer avant l'arrêt).
+        for unite in sorted(pids):
+            demarrage = subprocess.run(
+                [str(self.bin / 'systemctl'), '--user', 'start', unite],
+                env=dict(self.env, HOME=str(self.vmhome)),
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(demarrage.returncode, 0,
+                             '%s : %s' % (unite, demarrage.stderr))
+            self.assertTrue((self.state / ('oneshot-started-' + unite)).is_file())
 
 
 # #5946 : l'incident lui-même. Le dernier tag connaît déjà la passe courte de
@@ -446,8 +669,49 @@ class RetourFinitParLeControleTest(unittest.TestCase):
         # dernier geste, après le redémarrage et la pose.
         self.assertTrue(corps.rstrip().endswith('controler_agents'), corps[-200:])
         self.assertLess(corps.index('redemarrer_agents'), corps.index('controler_agents'))
+        # #11710 : le retour arrête aussi les boucles résidentes de N après
+        # avoir reposé les unités N-1, avant le contrôle qui juge les unités.
+        self.assertIn('arreter_boucles_residentes_agents', corps)
+        self.assertLess(corps.index('role timers --install'),
+                        corps.index('arreter_boucles_residentes_agents'))
         # #9909 : hors fenêtre non additive, `verifier` reste controler_agents.
         self.assertIn('      else controler_agents; fi ;;\n    controler) controler_agents ;;\n', texte)
+
+
+class BouclesResidentesAppeleesTest(unittest.TestCase):
+    """#11710 : les deux controler reposent avant de juger et arrêtent les
+    boucles résidentes restantes ; le retour du poste fait de même."""
+
+    def _corps(self, texte: str, fonction: str) -> str:
+        debut = texte.index(fonction + '() {')
+        return texte[debut:texte.index('\n}\n', debut)]
+
+    def test_vm_controler_repose_arrete_puis_controle(self):
+        corps = self._corps(SCRIPT.read_text(encoding='utf-8'), 'controler_agents')
+        self.assertIn('arreter_boucles_residentes_agents || echec=1', corps)
+        self.assertLess(corps.index('role timers --install || echec=1'),
+                        corps.index('arreter_boucles_residentes_agents || echec=1'))
+        self.assertLess(corps.index('arreter_boucles_residentes_agents || echec=1'),
+                        corps.index('role timers --check || echec=1'))
+
+    def test_poste_controler_et_retour_reposent_et_arretent(self):
+        texte = (ROOT / 'deploy/mise-a-jour/poste.sh').read_text(encoding='utf-8')
+        controler = self._corps(texte, 'controler')
+        self.assertIn('"$AMEESH" role timers --install', controler)
+        self.assertIn('"$AMEESH" role timers --role auditeur --install', controler)
+        self.assertIn('python3 "$ICI/boucles-residentes.py"', controler)
+        self.assertLess(controler.index('"$AMEESH" role timers --install'),
+                        controler.index('"$AMEESH" role timers --check'))
+        self.assertLess(controler.index('"$AMEESH" role timers --role auditeur --install'),
+                        controler.index('"$AMEESH" role timers --role auditeur --check'))
+        self.assertLess(controler.index('python3 "$ICI/boucles-residentes.py"'),
+                        controler.index('"$AMEESH" role timers --check'))
+        retour = self._corps(texte, 'retour')
+        self.assertIn('"$AMEESH" role timers --install', retour)
+        self.assertIn('"$AMEESH" role timers --role auditeur --install', retour)
+        self.assertIn('python3 "$ICI/boucles-residentes.py"', retour)
+        self.assertLess(retour.index('redemarrer'),
+                        retour.index('"$AMEESH" role timers --install'))
 
 
 

@@ -550,6 +550,10 @@ class VmAgentsHarness(unittest.TestCase):
         # #9573 : vm.sh classe les pauses avec ce helper local.
         shutil.copy2(ROOT / 'deploy/mise-a-jour/pause-type.py',
                      self.origin / 'deploy/mise-a-jour/pause-type.py')
+        # #11710 : vm.sh envoie ce helper par stdin au retour vers N-1 pour
+        # arrêter les boucles résidentes restantes.
+        shutil.copy2(ROOT / 'deploy/mise-a-jour/boucles-residentes.py',
+                     self.origin / 'deploy/mise-a-jour/boucles-residentes.py')
         # #6806 : pieces envoyees depuis le poste par `vm.sh agents installer`.
         for nom in ('garde-staging.py', 'staging-startup-guard.py',
                     'systemd/ameesh-staging-10-native-actor.conf'):

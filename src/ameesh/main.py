@@ -61,6 +61,11 @@
   ameesh capabilities [--json]          #11795 : version, SHA, capacités et
         schémas publiés du paquet ameesh installé (ameesh-capabilities/1,
         lecture seule sans base) ;
+  ameesh capacity target [--json] [--now EPOCH]
+        #11710: smallest declared capacity (hosts, agent places and CI
+        runners kept apart) holding the accepted delivery dates of the
+        configured Projects, their p80, reason and under-utilisation;
+        schema ameesh-capacity-target/1; read-only;
   ameesh carte dispatch [--repo R] [--project P] [--branch B] [--manuel]
         [--dry-run] [--json]
         dispatch carte.yml (planifie=true) to measure the impact map in its
@@ -218,11 +223,6 @@
         same output and exit code, local fallback;
   ameesh placement check [--agent A] [--capability C]
         allowed or refused placements, and eligible hosts (C: declared host capability);
-  ameesh capacity target [--json] [--now EPOCH]
-        #11710: smallest declared capacity (hosts, agent places and CI
-        runners kept apart) holding the accepted delivery dates of the
-        configured Projects, their p80, reason and under-utilisation;
-        schema ameesh-capacity-target/1; read-only;
   ameesh plan <accept|add|cancel|done|export|get|import|list|propose|show|update|validate>
         add "what" --due DATE [--proposed] [--key K]; update eN;
         import FILE [--apply] [--update]; export [--project P]; validate [FILE];

@@ -1002,10 +1002,12 @@ l’un des candidats routés l’exécute (#3568, `role run --pass alerts`), et
 `ameesh role status` le nomme.
 
 `controler` (`vm.sh agents controler`, `poste.sh controler`) repose d’abord
-les unités avec le CLI installé (`ameesh role timers --install`), puis exécute
-`ameesh role timers --check` et échoue sur une minuterie absente, désactivée,
-hors d’état (contenu différent) ou un drop-in manquant ; un retour vers N-1
-reste ainsi vert après les boucles résidentes de N (#11710). Voir
+les unités avec le CLI installé (`ameesh role timers --install`), arrête les
+boucles résidentes encore vivantes de N et prouve leur mort
+(`boucles-residentes.py`), puis exécute `ameesh role timers --check` et échoue
+sur une minuterie absente, désactivée, hors d’état (contenu différent) ou un
+drop-in manquant ; un retour vers N-1 reste ainsi vert après les boucles
+résidentes de N (#11710). Voir
 [EXPLOITATION.md, « Pose automatique »](EXPLOITATION.md#pose-automatique--ameesh-role-timers-3327).
 
 ## Release automatique aux coupures (#2448)

@@ -2605,6 +2605,15 @@ verifier_fenetre_agents() {
   echo "préflight de fenêtre vert : aucun exécuteur vivant sur $HOTE_AGENTS ; la preuve de vie est due au « controler » d'après installation"
 }
 
+# #11710 : au retour vers N-1, `role timers --install` réécrit les unités
+# résidentes de N en oneshot mais ne stoppe pas leurs processus actifs, qui
+# empêcheraient les minuteries N-1 de lancer leurs oneshots. Le helper
+# (envoyé par l'entrée standard, exécuté comme le compte ameesh) arrête les
+# boucles restantes et prouve leur mort ; il ne touche pas un oneshot N-1.
+arreter_boucles_residentes_agents() {
+  utilisateur_agents_stdin python3 - < "$ICI/boucles-residentes.py"
+}
+
 controler_agents() {
   local noms p ligne heure attendu detail pause hors echec=0 etat_unite st rc
   local menes=()
@@ -2729,6 +2738,7 @@ controler_agents() {
   # garde le contrôle vert après un retour vers N-1 (unités de N) et sous N
   # (pose idempotente). Un échec de pose est un échec du contrôle.
   ameesh_agents role timers --install || echec=1
+  arreter_boucles_residentes_agents || echec=1
   ameesh_agents role timers --check || echec=1
   # #5863 : le passage court de l'auditeur, posé jusqu'ici à la main (3 h).
   # #5937 : contrôlé seulement si le code INSTALLÉ connaît ce passage. Un CLI
@@ -3032,6 +3042,10 @@ retour_agents() {
   # échec de pose ne retient pas le retour : le contrôle nommera l'écart.
   ameesh_agents role timers --install \
     || echo "retour : pose des minuteries de rôle et de veille en échec (le contrôle nommera l'écart)" >&2
+  # #11710 : les boucles résidentes de N ne doivent pas survivre au retour ;
+  # le contrôle les arrête aussi de nouveau avant de juger les unités.
+  arreter_boucles_residentes_agents \
+    || echo "retour : arrêt des boucles résidentes en échec (le contrôle nommera l'écart)" >&2
   controler_agents
 }
 
