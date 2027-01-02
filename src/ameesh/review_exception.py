@@ -89,14 +89,48 @@ def validate_request(question, options, lot, *, now: float) -> dict | None:
     return rule
 
 
+def _reports_on_head(db, lot: int, frozen: str, *, freeze=None) -> list:
+    """#11818 : les reports machine portés par le gel de la tête `frozen`."""
+    from . import review_provenance_exit
+    if isinstance(freeze, dict):
+        payloads = review_provenance_exit.reports_in_note(freeze.get("note"))
+    else:
+        try:
+            from . import work
+            rows = work.milestones(db, int(lot)) or []
+        except Exception:  # noqa: BLE001 - lecture impossible : aucun report
+            return []
+        matches = []
+        for row in rows:
+            row = row or {}
+            if row.get("kind") != "frozen" or row.get("annulled"):
+                continue
+            sha = str(row.get("sha") or "").strip().lower()
+            if sha == frozen or (len(sha) >= 12 and frozen.startswith(sha)):
+                try:
+                    order = (int(row.get("id") or 0),
+                             float(row.get("at_ts") or 0.0))
+                except (TypeError, ValueError):
+                    order = (0, 0.0)
+                matches.append((order, row))
+        if not matches:
+            return []
+        payloads = review_provenance_exit.reports_in_note(
+            max(matches, key=lambda item: item[0])[1].get("note"))
+    return [payload for payload in payloads
+            if payload.get("kind") == review_provenance_exit.KIND_EXCEPTION
+            and payload.get("to") == frozen]
+
+
 def _evidence(db, lot: int, view: dict, frozen: str, *, now: float,
-              check_until: bool) -> dict | None:
+              check_until: bool, reports=()) -> dict | None:
     """La preuve d'une décision `view` pour la tête `frozen`, ou `None`.
 
     Décision du lot, répondue, signée (preuve revérifiée), non remplacée,
-    option accordée, tête exacte ; `check_until` ajoute l'échéance (à la
-    porte). Après fusion, l'échéance ne retire pas la relecture due."""
-    from . import decisions
+    option accordée, tête exacte (ou report #11818 d'une décision d'une tête
+    antérieure prouvée de contenu inchangé) ; `check_until` ajoute l'échéance
+    (à la porte). Après fusion, l'échéance ne retire pas la relecture due."""
+    from . import decisions, review_provenance_exit
     try:
         rule = parse(view.get("question"), view.get("options") or ())
     except ExceptionError:
@@ -107,7 +141,17 @@ def _evidence(db, lot: int, view: dict, frozen: str, *, now: float,
         return None
     if view.get("state") != "answered" or not view.get("needs_signature"):
         return None
-    if rule["sha"] != frozen or (check_until and rule["until"] <= now):
+    carried = False
+    if rule["sha"] != frozen:
+        carried = any(
+            payload.get("kind") == review_provenance_exit.KIND_EXCEPTION
+            and int(payload.get("decision") or 0) == int(view["id"])
+            and payload.get("from") == rule["sha"]
+            and payload.get("to") == frozen
+            for payload in reports or ())
+        if not carried:
+            return None
+    if check_until and rule["until"] <= now:
         return None
     option = (view.get("answer") or {}).get("option")
     if option not in rule["grant"]:
@@ -119,37 +163,48 @@ def _evidence(db, lot: int, view: dict, frozen: str, *, now: float,
     valid, _why = decisions.verify_proof(db, view)
     if not valid:
         return None
-    return {"schema": SCHEMA, "decision": int(view["id"]), "option": option,
-            "family": rule["after"], "until": rule["until"], "required": 2,
-            "admitted": 1}
+    out = {"schema": SCHEMA, "decision": int(view["id"]), "option": option,
+           "family": rule["after"], "until": rule["until"], "required": 2,
+           "admitted": 1}
+    if carried:
+        out["reported_from"] = rule["sha"]
+    return out
 
 
-def of_lot(db, lot: int, frozen: str, *, now: float) -> dict | None:
+def of_lot(db, lot: int, frozen: str, *, now: float, freeze=None,
+           reports=None) -> dict | None:
     """La preuve d'exception qui couvre la tête gelée `frozen`, ou `None`.
 
     Toute décision du lot portant une déclaration est relue ; une seule
     preuve valide suffit. Une déclaration illisible ou une preuve invalide est
-    écartée (jamais une exception), sans masquer une autre décision valide."""
-    from . import decisions
+    écartée (jamais une exception), sans masquer une autre décision valide.
+    #11818 : une décision signée sur une tête antérieure est reportée par la
+    note machine du gel courant quand le range-diff prouve le contenu inchangé."""
+    from . import decisions, review_provenance_exit
     frozen = str(frozen or "").strip().lower()
     if len(frozen) != 40:
         return None
+    if reports is None:
+        reports = _reports_on_head(db, lot, frozen, freeze=freeze)
     for row in storage.of(db).decisions.for_work_item(str(int(lot))):
         evidence = _evidence(db, lot, decisions.view_of(row, now), frozen,
-                             now=now, check_until=True)
+                             now=now, check_until=True, reports=reports)
         if evidence is not None:
             return evidence
     return None
 
 
-def verified(db, lot: int, payload: dict, *, now: float) -> dict | None:
+def verified(db, lot: int, payload: dict, *, now: float, freeze=None,
+             reports=None) -> dict | None:
     """B1 rel-01 : une marque du journal ne vaut que revérifiée.
 
     La marque est une note libre : n'importe quel agent peut en écrire une. Elle
     n'est qu'un index (décision, gel) ; la relecture après fusion relit la
     décision signée qu'elle nomme et rend la marque reconstruite depuis cette
     décision (famille `after` comprise), jamais depuis la note. Sans base, ou
-    si la décision ne couvre pas ce gel de ce lot, la marque ne vaut rien."""
+    si la décision ne couvre pas ce gel de ce lot, la marque ne vaut rien.
+    #11818 : la décision d'une tête antérieure reste valable si le gel de la
+    tête nommée porte un report valide qui la lie."""
     from . import decisions
     if db is None or not isinstance(payload, dict):
         return None
@@ -160,11 +215,14 @@ def verified(db, lot: int, payload: dict, *, now: float) -> dict | None:
         return None
     if len(frozen) != 40:
         return None
+    if reports is None:
+        reports = _reports_on_head(db, lot, frozen, freeze=freeze)
     for row in storage.of(db).decisions.for_work_item(str(int(lot))):
         view = decisions.view_of(row, now)
         if int(view.get("id") or 0) != decision:
             continue
-        evidence = _evidence(db, lot, view, frozen, now=now, check_until=False)
+        evidence = _evidence(db, lot, view, frozen, now=now, check_until=False,
+                             reports=reports)
         if evidence is None:
             return None
         return {"schema": SCHEMA, "freeze": frozen, "decision": decision,

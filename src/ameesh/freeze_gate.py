@@ -1273,6 +1273,20 @@ def milestone(
                 raise WorkError(refusal)
             note = ((note + "\n" if note else "")
                     + "%s %s" % (review_authors.FREEZE_REPO_MARK, slug))
+        # #11818 : une sortie signée sur une tête antérieure reste valable sur
+        # cette tête si le range-diff prouve le contenu inchangé (renumérotation
+        # pure ou conflit résolu des deux côtés près). Le report est journalisé
+        # dans la note du gel (ligne machine, avec décision, deux têtes, bases
+        # et empreinte du range-diff) ; une différence non admise refuse le gel
+        # avec la ligne exacte et demande une nouvelle signature sur cette tête.
+        from . import review_provenance_exit
+        carried_reports = review_provenance_exit.reports_at_freeze(
+            db, item, sha, repo=repo or str(freeze_info.get("repo") or ""),
+            cfg=getattr(db, "cfg", None))
+        if carried_reports:
+            note = ((note + "\n" if note else "")
+                    + "\n".join(review_provenance_exit.report_lines(
+                        carried_reports)))
     # #1465 : un gel ou un verdict déclaré dans un tour managé emporte la
     # preuve exacte de son origine (acteur, session, tour, harnais, sha
     # complet). Hors tour (orchestrateur, humain), le jalon s'écrit sans

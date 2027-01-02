@@ -2034,14 +2034,16 @@ def _effective_waiver(db, item: Mapping) -> bool:
 
 
 def _provenance_exit(cfg, db, lot: int, freeze: Mapping, frozen_sha: str,
-                     repo, authors, correctors, global_families):
+                     repo, authors, correctors, global_families, base: str = ""):
     """#10676 : la sortie de provenance sur le gel lu, ou None.
 
     Le gel lu est provisoire au gel (identifiant au-delà des jalons), sinon le
     jalon ; avec les jalons de gel du lot, il lie l'autorisation à un seul gel
     (B cx2). Une lecture illisible ne donne aucune sortie. #11677 : lue même
     sans famille reportée, car un delta écrit par plusieurs familles peut
-    aussi laisser moins de `required` familles éligibles (`short_families`)."""
+    aussi laisser moins de `required` familles éligibles (`short_families`).
+    #11818 : la base de la tête lue permet la preuve range-diff en direct sur
+    le gel provisoire (sans note de report)."""
     from . import review_provenance_exit
     try:
         freezes = [row for row in (work.milestones(db, int(lot)) or [])
@@ -2049,12 +2051,15 @@ def _provenance_exit(cfg, db, lot: int, freeze: Mapping, frozen_sha: str,
         this = {"id": freeze.get("id"),
                 "at_ts": freeze.get("at_ts") or time.time(),
                 "sha": frozen_sha, "kind": "frozen"}
+        if "note" in freeze:
+            this["note"] = freeze.get("note")
         if not any(int(row.get("id") or 0) == int(this["id"] or 0)
                    for row in freezes):
+            this["provisional"] = True
             freezes.append(this)
         return review_provenance_exit.of_head(
             db, int(lot), frozen_sha, freeze=this, freezes=freezes,
-            cfg=cfg, repo=repo,
+            cfg=cfg, repo=repo, base=base,
             authors=(rd.names_of(authors) | rd.names_of(correctors)),
             now=time.time())
     except Exception:  # noqa: BLE001 - preuve illisible : aucune sortie
@@ -2670,7 +2675,7 @@ def prepare(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
     # journal ou des décisions illisibles ne la supposent jamais (attente).
     provenance_exit = _provenance_exit(cfg, db, int(lot), freeze, frozen_sha,
                                        repo, authors, correctors,
-                                       global_families)
+                                       global_families, base=start)
     from . import review_lot
     names = {str(row.get("name") or "").strip().lower() for row in authors}
     own_families = {
@@ -4738,7 +4743,8 @@ def _fresh_prepared(cfg, tx, item: Mapping, freeze: Mapping,
         fresh_exit = _provenance_exit(
             cfg, tx, lot, freeze, str(freeze.get("sha") or "").strip(),
             inputs.repo, inputs.authors, inputs.correctors,
-            getattr(inputs, "global_families", ()))
+            getattr(inputs, "global_families", ()),
+            base=str(getattr(inputs, "base", "") or ""))
         if exit_applies(inputs) != bool((fresh_exit or {}).get("applies")):
             inputs = dataclasses.replace(inputs, provenance_exit=fresh_exit)
     manual = _manual(tx, item)

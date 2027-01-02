@@ -1380,10 +1380,31 @@ def _review_gate(db, marks, frozen, *, repo: str | None = None, klass=None,
         if klass.get("production_reviews_floor"):
             return None, None, refused
         from . import review_exception
+        # #11818 : un report machine de la note d'un gel de cette tête peut
+        # lier une décision signée d'une tête antérieure (contenu inchangé
+        # prouvé par range-diff). Les jalons lus de la porte le portent déjà ;
+        # sans report lisible, `of_lot` relit la note du gel en base.
+        reports = None
+        try:
+            from . import review_provenance_exit
+            collected = []
+            for mark in marks or ():
+                mark = mark or {}
+                if mark.get("kind") != "frozen" or mark.get("annulled"):
+                    continue
+                if not _same_sha(mark.get("sha"), frozen, repo):
+                    continue
+                collected.extend(review_provenance_exit.reports_in_note(
+                    mark.get("note")))
+            if collected:
+                reports = collected
+        except Exception:  # noqa: BLE001 - report illisible : jamais une exception
+            reports = None
         try:
             granted = review_exception.of_lot(
                 db, int(item.get("id") or 0), frozen,
-                now=time.time() if now is None else float(now))
+                now=time.time() if now is None else float(now),
+                reports=reports)
         except Exception:  # noqa: BLE001 - preuve illisible : jamais une exception
             granted = None
         if granted is None or granted["family"] in excluded_families:
@@ -2180,6 +2201,7 @@ GATE_CACHE_MAX_ENTRIES = 2000
 _GATE_CODE_FILES = (
     "merge_queue.py", "review_deltas.py", "review_authors.py",
     "review_designation_activation.py", "review_provenance_exit.py",
+    "review_exception.py",
     "lot_class.py", "plan_git.py", "modules/dev/plan_git.py", "canon.py",
     "review_lot.py", "review.py", "provenance_scope.py", "packet_reviews.py",
     "review_exclusion.py",
