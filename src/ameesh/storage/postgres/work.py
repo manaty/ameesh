@@ -1476,8 +1476,10 @@ class WorkItems(interface.WorkItems):
             if planned_waits.active_holds(
                     tx, events, cfg=cfg, strict=True).get(ident):
                 return None
-            waits = planned_waits.read(
-                tx, [row], now=now, holds={}, decisions=(), packets=False)
+            # #11748 : même lecture que le préfiltre de `unstarted.sweep`
+            # (décisions et paquet par défaut, ni tues ni interdites) : une
+            # attente qui écarte le lot avant le verrou l'écarte dessous.
+            waits = planned_waits.read(tx, [row], now=now, holds={})
             if waits.get(ident):
                 return None
             return WorkItems(tx)._unassign_locked(
