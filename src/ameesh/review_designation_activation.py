@@ -5720,6 +5720,18 @@ def _designate_impl(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
         # write: never clear or re-register the newer head's reviewers.
         del threads[checkpoint:]
         return _stale(freeze, str(exc))
+    except review_authors.SweepDeadline as exc:
+        # #11800 : l'échéance du balayage d'auctorialité n'est pas une panne
+        # définitive. Le gel est déjà écrit et garde sa marque de reprise
+        # (`review-designation-deferred` de la CLI, ou la marque provisoire
+        # d'un report) : on ne vide ni les sièges ni le journal d'attente,
+        # pour que la passe suivante rejoue la même tête et envoie enfin les
+        # courriers. La CLI sort proprement au lieu de s'arrêter sur
+        # l'exception.
+        del threads[checkpoint:]
+        return {"state": "unavailable", "reviewers": [], "freeze": freeze,
+                "why": "authorship sweep deadline: %s: %s"
+                       % (type(exc).__name__, str(exc)[:240])}
     except rd.DesignationError as exc:
         del threads[checkpoint:]
         if completion is not None:
