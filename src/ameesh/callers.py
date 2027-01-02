@@ -40,6 +40,8 @@ from dataclasses import dataclass, field
 PACKET_BUDGET_S = 60.0
 #: borne d'exécution des appelants au gel (par voie `ameesh heavy`)
 FREEZE_TIMEOUT_S = 900
+#: modules par appel `ameesh heavy` dans une voie (une coupure ne perd qu'eux)
+CHUNK_MODULES = 8
 #: voies parallèles au gel, chacune dans son créneau `ameesh heavy`
 FREEZE_LANES = 3
 #: durée d'un module absent de la table (même forfait que la prévalidation)
@@ -206,9 +208,11 @@ def changed_symbols(repo: str, base: str, head: str) -> dict[str, set[str]]:
             continue
         first, count = int(hunk.group(3)), int(hunk.group(4) or 1)
         old, gone = int(hunk.group(1)), int(hunk.group(2) or 1)
+        # B mty-amh-impl-11 (0d8704fae) : les deux côtés de chaque hunk ; un
+        # renommage `ancien` → `nouveau` dans un seul hunk nomme les deux.
         if count and _dotted(path):
             added.setdefault(path, []).append((first, first + count - 1))
-        elif gone and _dotted(old_path or path):
+        if gone and _dotted(old_path or path):
             removed.setdefault(old_path or path, []).append(
                 (old, old + gone - 1))
     out: dict[str, set[str]] = {}
@@ -240,17 +244,29 @@ def _import_lines(repo: str, head: str) -> dict[str, list[str]]:
 
 
 def _imports_directly(lines, module: str) -> bool:
-    """Une ligne `import a.b`, `from a.b import …` ou `from a import b`."""
+    """Une ligne `import a.b`, `from a.b import …` ou `from a import b`.
+
+    Un module `tests/test*.py` est dans le paquet `tests` : `from .support
+    import …` lit `tests.support`, `from . import support` lit `tests` +
+    `support` (B mty-amh-qa-01 sur 0d8704fae : 858 modules de test importent
+    ainsi leurs helpers)."""
     package, _, leaf = module.rpartition(".")
     for text in lines:
         text = text.split("#", 1)[0].strip()
         match = re.match(r"from\s+(\S+)\s+import\s+(.+)$", text)
         if match:
-            if match.group(1) == module:
+            source = match.group(1)
+            if source.startswith("."):
+                dots = len(source) - len(source.lstrip("."))
+                if dots != 1:
+                    continue
+                rest = source[1:]
+                source = "tests." + rest if rest else "tests"
+            if source == module:
                 return True
             names = {n.strip().split(" as ")[0].strip() for n in
                      match.group(2).replace("(", "").replace(")", "").split(",")}
-            if package and match.group(1) == package and leaf in names:
+            if package and source == package and leaf in names:
                 return True
             continue
         match = re.match(r"import\s+(.+)$", text)
@@ -424,20 +440,33 @@ def play(repo: str, sha: str, modules: list[str], *, python: str,
     lock = threading.Lock()
 
     def lane(shard: list[str]) -> None:
-        cmd = [python, "-m", "unittest", *("tests." + name for name in shard)]
-        if heavy:
-            cmd = [heavy, "heavy", "--max-duration", "%ds" % timeout, "--", *cmd]
-        try:
-            proc = (runner or subprocess.run)(
-                cmd, cwd=tree, env=env, capture_output=True, text=True,
-                timeout=timeout * 2 + 60)
-            code, text = proc.returncode, (proc.stdout or "") + (proc.stderr or "")
-        except subprocess.TimeoutExpired as exc:
-            code, text = None, "délai dépassé : %s" % exc
-        except OSError as exc:
-            code, text = None, "lancement impossible : %s" % exc
-        with lock:
-            results.append((shard, code, text))
+        # Par lots de `CHUNK_MODULES` sous la borne de la voie : une coupure
+        # ne perd que le lot en cours, les lots finis restent joués (un seul
+        # appel coupé à 900 s rendait 0/201 sur 0d8704fae).
+        end = time.monotonic() + timeout
+        for start in range(0, len(shard), CHUNK_MODULES):
+            chunk = shard[start:start + CHUNK_MODULES]
+            left = int(end - time.monotonic())
+            if left <= 0:
+                with lock:
+                    results.append((chunk, None, "non joué : borne de la voie "
+                                    "atteinte (%d s)" % timeout))
+                continue
+            cmd = [python, "-m", "unittest", *("tests." + name for name in chunk)]
+            if heavy:
+                cmd = [heavy, "heavy", "--max-duration", "%ds" % left, "--", *cmd]
+            try:
+                proc = (runner or subprocess.run)(
+                    cmd, cwd=tree, env=env, capture_output=True, text=True,
+                    timeout=left * 2 + 60)
+                code = proc.returncode
+                text = (proc.stdout or "") + (proc.stderr or "")
+            except subprocess.TimeoutExpired as exc:
+                code, text = None, "délai dépassé : %s" % exc
+            except OSError as exc:
+                code, text = None, "lancement impossible : %s" % exc
+            with lock:
+                results.append((chunk, code, text))
 
     try:
         threads = [threading.Thread(target=lane, args=(shard,))

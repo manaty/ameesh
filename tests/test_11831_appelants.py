@@ -254,6 +254,42 @@ class SelectTest(unittest.TestCase):
         self.assertEqual(len(chosen.symbols), 45)
         self.assertEqual(chosen.all, ["test_dernier"])
 
+    def test_helper_de_tests_importe_relativement(self) -> None:
+        # B mty-amh-qa-01 (0d8704fae) : `from .support import …` et
+        # `from . import support` n'étaient pas lus comme des imports.
+        repo = Repo(self)
+        repo.write("tests/__init__.py", "")
+        repo.write("tests/support.py", "def legacy_split(x):\n    return x\n")
+        repo.write("tests/test_relatif.py",
+                   "from .support import legacy_split\n\nlegacy_split(1)\n")
+        repo.write("tests/test_paquet.py",
+                   "from . import support\n\nsupport.legacy_split(1)\n")
+        repo.write("tests/test_absolu.py",
+                   "from tests.support import legacy_split\n\nlegacy_split(1)\n")
+        repo.write("tests/test_deux_points.py",
+                   "from ..support import legacy_split\n\nlegacy_split(1)\n")
+        base = repo.commit("support")
+        repo.write("tests/support.py", "def legacy_split(x):\n    return [x]\n")
+        head = repo.commit("support change")
+        chosen = callers.select(str(repo.path), base, head, budget=1000)
+        self.assertEqual(chosen.symbols, {"tests.support": ["legacy_split"]})
+        self.assertEqual(sorted(chosen.all),
+                         ["test_absolu", "test_paquet", "test_relatif"])
+
+    def test_renommage_dans_un_hunk_nomme_l_ancien_nom(self) -> None:
+        # B mty-amh-impl-11 (0d8704fae) : un hunk mixte ne lisait que le côté
+        # ajouté ; les appelants de l'ancien nom, qui cassent, étaient ignorés.
+        repo = Repo(self)
+        repo.write("src/pkg/nommage.py", "def ancien():\n    return 1\n")
+        repo.write("tests/test_ancien.py",
+                   "from pkg import nommage\n\nnommage.ancien()\n")
+        base = repo.commit("ancien")
+        repo.write("src/pkg/nommage.py", "def nouveau():\n    return 1\n")
+        head = repo.commit("renommage")
+        chosen = callers.select(str(repo.path), base, head, budget=1000)
+        self.assertEqual(chosen.symbols, {"pkg.nommage": ["ancien", "nouveau"]})
+        self.assertEqual(chosen.all, ["test_ancien"])
+
     def test_lecture_impossible_rend_une_selection_vide(self) -> None:
         chosen = callers.select("/nonexistent", "a", "b", budget=100)
         self.assertEqual((chosen.callers, chosen.over), ([], []))
@@ -265,6 +301,42 @@ class FailuresTest(unittest.TestCase):
                "FAIL: test_b (tests.test_y.U)\n")
         self.assertEqual(callers.failures(out),
                          ["tests.test_x.T.test_a", "tests.test_y.U.test_b"])
+
+
+class PlayTest(unittest.TestCase):
+    def test_une_voie_coupee_garde_les_lots_deja_joues(self) -> None:
+        # 0d8704fae : un seul appel par voie coupé à 900 s rendait 0/201 joué.
+        repo = Repo(self)
+        modules = ["test_%02d" % index for index in range(12)]
+        seen = []
+
+        def runner(cmd, **_kw):
+            chunk = [arg for arg in cmd if arg.startswith("tests.")]
+            seen.append(chunk)
+            if len(seen) == 1:
+                return subprocess.CompletedProcess(cmd, 0, "OK\n", "")
+            raise subprocess.TimeoutExpired(cmd, 1)
+
+        with mock.patch.object(callers, "CHUNK_MODULES", 8):
+            result = callers.play(str(repo.path), repo.base, modules,
+                                  python="py", lanes=1, runner=runner)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(result["state"], "unavailable")
+        self.assertEqual(result["played"],
+                         [name[len("tests."):] for name in seen[0]])
+        self.assertEqual(len(result["played"]), 8)
+
+    def test_un_rouge_d_un_lot_suffit(self) -> None:
+        repo = Repo(self)
+
+        def runner(cmd, **_kw):
+            return subprocess.CompletedProcess(
+                cmd, 1, "", "FAIL: test_x (tests.test_00.T.test_x)\n")
+
+        result = callers.play(str(repo.path), repo.base, ["test_00"],
+                              python="py", lanes=1, runner=runner)
+        self.assertEqual(result["state"], "red")
+        self.assertEqual(result["failed"], ["tests.test_00.T.test_x"])
 
 
 def _red(label, modules, test):
