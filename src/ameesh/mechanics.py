@@ -290,6 +290,9 @@ KEYS_SINCE = {
     "projects.*.prod_request": "2.55.0",
     "projects.*.chained_sublots": "2.56.1",
     "deployed.staging_catchup_age_seconds": "2.60.13",
+    # #11856 : clés arrivées en parallèle de #11850 (paquet h-20270102-04)
+    "packet_stages": "2.66.0",
+    "projects.*.open_lots_cap": "2.67.0",
 }
 
 
