@@ -1346,6 +1346,32 @@ def _prod_request(cfg, args, *, apply, quiet=False) -> int:
     return 0 if quiet or all(r.get("action") != "error" for r in results) else 1
 
 
+def _publication_watch(cfg, args, *, apply, quiet=False) -> int:
+    """#11827 : les composants publiables en retard ; dans le tic, jamais bloquant."""
+    from . import mechanics, publication_watch, release_cutoff
+    from .db import open_db
+    try:
+        if quiet:
+            # dans le tic : aucune lecture de base sans composant déclaré
+            doc = mechanics.configured(cfg)
+            if not any(doc.publishables(name) for name in release_cutoff.projects(cfg)):
+                return 0
+        db = open_db(cfg)
+        try:
+            results = publication_watch.run(
+                cfg, db, project=getattr(args, "project", None), apply_plan=apply,
+                every_s=publication_watch.TICK_EVERY_S if quiet else 0)
+        finally:
+            db.close()
+    except Exception as exc:  # noqa: BLE001 — le tic garde son statut
+        print("publication-watch: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
+        return 0 if quiet else 1
+    for line in publication_watch.render(
+            [r for r in results if not quiet or r.get("action") != "none"]):
+        print("publication-watch: " + line)
+    return 0 if quiet or all(r.get("action") != "error" for r in results) else 1
+
+
 def _elected_tick(cfg, args):
     """Return the elected wrapper status, or None inside its fenced child."""
     role = (getattr(cfg, "release", None) or {}).get("role")
@@ -1825,6 +1851,7 @@ def run(cfg, args) -> int:
         return _abandon(cfg, args)
     if (command in ("tick", "packet-watch", "cutoff")
             or command == "prod-request" and not getattr(args, "plan", False)
+            or command == "publication-watch" and not getattr(args, "plan", False)
             or command == "staging-needed" and getattr(args, "apply", False)):
         status = _elected_tick(cfg, args)
         if status is not None:
@@ -1882,6 +1909,8 @@ def run(cfg, args) -> int:
         return _packet_watch(cfg, args)
     if command == "prod-request":
         return _prod_request(cfg, args, apply=not args.plan)
+    if command == "publication-watch":
+        return _publication_watch(cfg, args, apply=not args.plan)
     if command in ("cutoff", "tick"):
         declared = release_cutoff.projects(cfg)
         if not declared:
@@ -1891,6 +1920,7 @@ def run(cfg, args) -> int:
             status = _release_tick(cfg, args, declared)
             status = max(status, _packet_watch(cfg, args))
             _prod_request(cfg, args, apply=True, quiet=True)
+            _publication_watch(cfg, args, apply=True, quiet=True)
             return status
         return _release_tick(cfg, args, declared)
     from .db import open_db
@@ -2020,6 +2050,15 @@ def add_parser(sub, func) -> None:
     prod_p.add_argument("--plan", action="store_true",
                         help="print the plan only: no lot, request nor record")
     prod_p.set_defaults(func=func)
+    pub_p = rel.add_parser(
+        "publication-watch", help="#11827: publishable components (projects.<p>."
+                                  "publishables) whose branch version is not published "
+                                  "after max_age_days: one lot to the pilot, with the "
+                                  "gap and the dated projects depending on it")
+    pub_p.add_argument("--project", default=None)
+    pub_p.add_argument("--plan", action="store_true",
+                       help="print the plan only: no lot, mail nor closure")
+    pub_p.set_defaults(func=func)
     attest_p = rel.add_parser(
         "attest", help="#6020: the staging agent attests a handed-over release staging "
                        "(migrations, then the staging dispatches) on the cutoff's "

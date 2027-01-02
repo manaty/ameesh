@@ -77,6 +77,13 @@ mécanique, ce que l'outillage exécute sans agent :
 - `projects.<projet>.prod_request` (#11406, canon §17) : `time` ("HH:MM")
   et `timezone` (IANA), l'heure locale de la demande de prod quotidienne.
   Absent : aucune demande automatique ; clé manquante ou inconnue : refus.
+- `projects.<projet>.publishables` (#11827) : les composants publiables du
+  projet (app mobile, app PC, paquet, service), chacun avec la lecture de sa
+  version sur la branche (`main.path` et `json` ou `regex`) et celle de sa
+  version publiée (`published.command` ou `published.url`, puis `json` ou
+  `regex`) ; `max_age_days` (défaut `PUBLISHABLE_MAX_AGE_DAYS`) borne l'âge
+  d'une version de la branche jamais publiée. Absent : aucune veille ; clé
+  inconnue ou lecture mal formée : refus. ameesh ne connaît aucun store.
 - `projects.<projet>.production.branch` (#3022, canon §5, décision owner
   #122895) : la branche de prod d'un projet, où un lot de porte de production
   (`prod_gate`) doit être présent pour se fermer. Absente : un tel lot n'est
@@ -178,7 +185,7 @@ _DOCUMENT_KEYS = ("schema", "timezone", "cutoffs", "packets", "build", "ci", "re
                   "post_incident_bounds", "release", "veille", "deployed", "train")
 _OVERRIDE_KEYS = ("timezone", "cutoffs", "packets", "build", "ci", "production",
                   "contract_selection", "repair_policy", "prevalidation",
-                  "prod_request", "chained_sublots")
+                  "prod_request", "chained_sublots", "publishables")
 _PRODUCTION_KEYS = ("branch", "workflows", "mode_marked_workflows")
 _CONTRACT_SELECTION_KEYS = ("registry", "publish", "attestation_max_age_seconds")
 #: un nom de branche Git simple (`main`, `release/prod`) : ni `..`, ni `@{`,
@@ -314,6 +321,64 @@ class ProjectOverride:
     prod_request: "ProdRequest | None" = None
     #: #11407 (§17) : sous-lots enchaînés sur un prérequis gelé du même agent
     chained_sublots: bool = False
+    #: #11827 : les composants publiables du projet ; None : aucune veille
+    publishables: "Publishables | None" = None
+
+
+#: #11827 : les sortes de composant publiable qu'un canon peut déclarer
+PUBLISHABLE_KINDS = ("mobile-app", "pc-app", "package", "service")
+#: #11827 : l'âge maximal par défaut d'une version de la branche non publiée
+PUBLISHABLE_MAX_AGE_DAYS = 7
+
+
+@dataclass(frozen=True)
+class VersionRead:
+    """#11827 : comment lire une version (fichier de la branche, commande ou
+    URL), puis la clé JSON pointée (`a.b.c`) ou le premier groupe d'une
+    expression ; ni l'une ni l'autre : le texte entier, sans blancs."""
+
+    path: str | None = None
+    command: tuple[str, ...] | None = None
+    url: str | None = None
+    json: str | None = None
+    regex: str | None = None
+
+    def to_dict(self) -> dict:
+        out = {"path": self.path, "command": list(self.command) if self.command else None,
+               "url": self.url, "json": self.json, "regex": self.regex}
+        return {key: value for key, value in out.items() if value is not None}
+
+
+@dataclass(frozen=True)
+class Publishable:
+    """#11827 : un composant publiable déclaré au canon du projet."""
+
+    name: str
+    kind: str
+    main: VersionRead
+    published: VersionRead
+    branch: str = "main"
+    #: le produit que nomment les `versions.targeted` des projets datés
+    product: str = ""
+    #: les projets de la feuille de route qui en dépendent, déclarés
+    projects: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict:
+        return {"name": self.name, "kind": self.kind, "main": self.main.to_dict(),
+                "published": self.published.to_dict(), "branch": self.branch,
+                "product": self.product, "projects": list(self.projects)}
+
+
+@dataclass(frozen=True)
+class Publishables:
+    """#11827 : `projects.<projet>.publishables`."""
+
+    max_age_days: int
+    components: tuple[Publishable, ...]
+
+    def to_dict(self) -> dict:
+        return {"max_age_days": self.max_age_days,
+                "components": [c.to_dict() for c in self.components]}
 
 
 @dataclass(frozen=True)
@@ -684,6 +749,11 @@ class Document:
         """#11406 : le réglage de demande de prod du projet ; absent : None."""
         override = self.override(project)
         return override.prod_request if override else None
+
+    def publishables(self, project: str) -> Publishables | None:
+        """#11827 : les composants publiables du projet ; absent : None."""
+        override = self.override(project)
+        return override.publishables if override else None
 
     def session_max_tokens(self, harness: str, fallback: float) -> float:
         """#4448 : le seuil de rotation du harnais, lu du bloc `session`.
@@ -1378,8 +1448,98 @@ def _overrides(value, where: str) -> tuple[ProjectOverride, ...]:
                                        if "prod_request" in data else None),
                                    chained_sublots=(_boolean(
                                        data["chained_sublots"], scope + ".chained_sublots")
-                                       if "chained_sublots" in data else False)))
+                                       if "chained_sublots" in data else False),
+                                   publishables=(_publishables(
+                                       data["publishables"], scope + ".publishables")
+                                       if "publishables" in data else None)))
     return tuple(out)
+
+
+_PUBLISHABLES_KEYS = ("max_age_days", "components")
+_PUBLISHABLE_KEYS = ("kind", "main", "published", "branch", "product", "projects")
+_VERSION_READ_KEYS = ("path", "command", "url", "json", "regex")
+
+
+def _version_read(value, where: str, *, sources: tuple[str, ...]) -> VersionRead:
+    """#11827 : exactement une source parmi `sources`, et au plus une extraction."""
+    data = _mapping(value, where, _VERSION_READ_KEYS)
+    given = [key for key in ("path", "command", "url") if key in data]
+    if len(given) != 1 or given[0] not in sources:
+        raise MechanicsError("%s: exactly one of %s is required"
+                             % (where, ", ".join(sources)))
+    if "json" in data and "regex" in data:
+        raise MechanicsError("%s: json and regex are exclusive" % where)
+    path = command = url = None
+    if "path" in data:
+        path = data["path"]
+        if not isinstance(path, str) or not _repository_path(path):
+            raise MechanicsError("%s.path: a relative repository path is required" % where)
+    if "command" in data:
+        command = data["command"]
+        if (not isinstance(command, list) or not command
+                or not all(isinstance(part, str) and part and "\0" not in part
+                           for part in command)):
+            raise MechanicsError("%s.command: a non-empty argv list of strings is required"
+                                 % where)
+        command = tuple(command)
+    if "url" in data:
+        url = data["url"]
+        if not isinstance(url, str) or not re.match(r"^https?://[^\s]+$", url):
+            raise MechanicsError("%s.url: an http(s) URL is required" % where)
+    key = data.get("json")
+    if key is not None and (not isinstance(key, str)
+                            or not re.fullmatch(r"[^.\s]+(\.[^.\s]+)*", key)):
+        raise MechanicsError("%s.json: a dotted key is required" % where)
+    pattern = data.get("regex")
+    if pattern is not None:
+        try:
+            compiled = re.compile(pattern) if isinstance(pattern, str) else None
+        except re.error as exc:
+            raise MechanicsError("%s.regex: %s" % (where, exc)) from exc
+        if compiled is None or compiled.groups < 1:
+            raise MechanicsError("%s.regex: one capturing group is required" % where)
+    return VersionRead(path=path, command=command, url=url, json=key, regex=pattern)
+
+
+def _publishables(value, where: str) -> Publishables:
+    """#11827 : chaque composant nomme sa sorte et ses deux lectures."""
+    data = _mapping(value, where, _PUBLISHABLES_KEYS)
+    age = PUBLISHABLE_MAX_AGE_DAYS
+    if "max_age_days" in data:
+        age = _positive_int(data["max_age_days"], where + ".max_age_days")
+    components = data.get("components")
+    if not isinstance(components, dict) or not components:
+        raise MechanicsError("%s.components: a non-empty mapping is required" % where)
+    out = []
+    for name, block in components.items():
+        if not isinstance(name, str) or not _LABEL.fullmatch(name):
+            raise MechanicsError("%s.components: component names are labels" % where)
+        scope = "%s.components.%s" % (where, name)
+        item = _mapping(block, scope, _PUBLISHABLE_KEYS)
+        kind = item.get("kind")
+        if kind not in PUBLISHABLE_KINDS:
+            raise MechanicsError("%s.kind: one of %s expected, got %r"
+                                 % (scope, ", ".join(PUBLISHABLE_KINDS), kind))
+        for key in ("main", "published"):
+            if key not in item:
+                raise MechanicsError("%s.%s: required" % (scope, key))
+        branch = item.get("branch", "main")
+        if not isinstance(branch, str) or not _BRANCH.fullmatch(branch) or ".." in branch:
+            raise MechanicsError("%s.branch: a branch name is required" % scope)
+        product = item.get("product", name)
+        if not isinstance(product, str) or not product.strip():
+            raise MechanicsError("%s.product: a non-empty name is required" % scope)
+        projects = item.get("projects", [])
+        if (not isinstance(projects, list)
+                or not all(isinstance(p, str) and p.strip() for p in projects)):
+            raise MechanicsError("%s.projects: a list of project IDs is required" % scope)
+        out.append(Publishable(
+            name=name, kind=kind, branch=branch, product=product.strip(),
+            projects=tuple(projects),
+            main=_version_read(item["main"], scope + ".main", sources=("path",)),
+            published=_version_read(item["published"], scope + ".published",
+                                    sources=("command", "url"))))
+    return Publishables(max_age_days=age, components=tuple(out))
 
 
 _PROD_REQUEST_KEYS = ("time", "timezone")
