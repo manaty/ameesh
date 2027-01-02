@@ -230,8 +230,8 @@ class Decisions(interface.Decisions):
             "SELECT %s FROM agent_mailbox WHERE delivered_at IS NOT NULL AND %s"
             " AND payload -> 'decision' ->> 'project' = %%s"
             " AND payload -> 'decision' ->> 'state' = 'answered'"
-            " AND payload -> 'decision' ->> 'question' LIKE '%%prod-go/1%%'"
-            % (_COLUMNS, _IS_DECISION), (project,))
+            " AND payload -> 'decision' ->> 'question' LIKE %%s"
+            % (_COLUMNS, _IS_DECISION), (project, "%prod-go/1%"))
 
     def supersession(self, decision_id):
         # #4995: append-only evidence, read by the authority gate; the
