@@ -192,5 +192,26 @@ class PublicationGateTest(_PlanDb):
         self.assertIn("pas encore sur main", done["retention"]["motif"])
 
 
+class MediatedPathTest(unittest.TestCase):
+    """B de mty-amh-impl-11 (6e830e036fb5) : la porte est sautée sur une
+    connexion médiée ; la voie ne livre rien pour autant, la fermeture d'une
+    fusion y est refusée par le contrat (`work.close_merged`, opérations
+    refusées : suivi de livraison réservé aux runners du mesh), avant tout
+    appel réseau. Si le contrat l'admettait un jour, ce test tombe."""
+
+    def test_un_executeur_medie_ne_livre_pas_un_lot_de_publication(self):
+        from ameesh.mediated_executor import contract as C
+        from .exec_fake import make_db
+        db = make_db()
+        with self.assertRaises(C.NotSupportedRemotely):
+            db.contract.get("work.close_merged")
+        item = {"id": 7, "state": "qa", "app": "nexlink", "assignee": "dev",
+                "body": "Publication : mobile"}
+        with mock.patch.object(work, "get", return_value=item):
+            with self.assertRaises(C.NotSupportedRemotely):
+                work.close_merged(db, 7, sha="a" * 40, actor="sync")
+        self.assertEqual(db.transport.ops(), [])
+
+
 if __name__ == "__main__":
     unittest.main()
