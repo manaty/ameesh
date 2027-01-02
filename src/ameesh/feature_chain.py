@@ -39,6 +39,10 @@ class Chain:
     prérequis portés par ce preneur."""
     apps: tuple[str, ...]
     taker: str | None = None
+    branch_prefixes: tuple[tuple[str, str], ...] = ()
+
+    def prefix_for(self, app: str) -> str:
+        return dict(self.branch_prefixes).get(str(app or "").casefold(), "lot/")
 
     def for_taker(self, name: str | None) -> "Chain":
         return replace(self, taker=(str(name).strip() or None) if name else None)
@@ -69,7 +73,10 @@ def of_document(document) -> Chain | None:
                    for item in getattr(document, "overrides", ()) or ()
                    if getattr(item, SETTING, False) is True
                    and _SAFE.match(str(item.name).strip())})
-    return Chain(tuple(apps)) if apps else None
+    get_conventions = getattr(document, "conventions_for", None)
+    prefixes = tuple((app, get_conventions(app).lot_branch_prefix)
+                     for app in apps) if get_conventions else ()
+    return Chain(tuple(apps), branch_prefixes=prefixes) if apps else None
 
 
 def of_apps(apps) -> Chain | None:
@@ -301,12 +308,12 @@ def may_take(item: dict, agent_name: str) -> bool:
     return not owner or owner == str(agent_name or "").strip()
 
 
-def stacked_branch(lot: dict, blocker: int) -> str:
+def stacked_branch(lot: dict, blocker: int, *, prefix: str = "lot/") -> str:
     """La branche du sous-lot : la sienne si elle est déjà déclarée, sinon
     `lot/<id>-sur-<prérequis>` (le motif `lot/<id>-…` du relevé des
     branches)."""
     branch = str(lot.get("branch") or "").strip()
-    return branch or "lot/%d-sur-%d" % (int(lot["id"]), int(blocker))
+    return branch or "%s%d-sur-%d" % (prefix, int(lot["id"]), int(blocker))
 
 
 #: les gels antérieurs du prérequis essayés comme ancienne base, au plus
@@ -317,7 +324,7 @@ _BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./-]*$")
 
 
 def branch_commands(lot: dict, blocker: int, head: str,
-                    previous: list[str] | tuple = ()) -> list[str]:
+                    previous: list[str] | tuple = (), *, prefix: str = "lot/") -> list[str]:
     """Les commandes Git qui posent le sous-lot sur la tête gelée `head`.
 
     Revues B de mty-amh-impl-11 et mty-amh-docs-01 (29965a6688f1) : un regel
@@ -328,7 +335,7 @@ def branch_commands(lot: dict, blocker: int, head: str,
     tête ; déjà sur la tête : reprise ; empilée sur un gel antérieur :
     `git rebase --onto <tête> <ce gel>` ; sinon arrêt explicite, sans rien
     toucher — la base est inconnue."""
-    branch = stacked_branch(lot, blocker)
+    branch = stacked_branch(lot, blocker, prefix=prefix)
     olds = [sha for sha in (str(s or "").strip() for s in previous or ())
             if _SHA.match(sha) and sha != head][:MAX_PREVIOUS]
     if (not _SHA.match(str(head or "")) or not _BRANCH.match(branch)
@@ -361,7 +368,7 @@ def previous_heads(db, blocker: int, head: str) -> list[str]:
 
 
 def wake_body(blocker: int, head: str, lot: dict, *, reserved: bool = False,
-              previous: list[str] | tuple = ()) -> str:
+              previous: list[str] | tuple = (), prefix: str = "lot/") -> str:
     """Le corps court du réveil : la tête gelée et les commandes à jouer.
 
     Revue B de mty-amh-docs-01 (#272378) : aucune commande de prise n'est
@@ -372,8 +379,8 @@ def wake_body(blocker: int, head: str, lot: dict, *, reserved: bool = False,
     ident = int(lot["id"])
     title = str(lot.get("title") or "").strip()[:60]
     title = " \"%s\"" % title if title else ""
-    branch = stacked_branch(lot, blocker)
-    git = ", then ".join(branch_commands(lot, blocker, head, previous))
+    branch = stacked_branch(lot, blocker, prefix=prefix)
+    git = ", then ".join(branch_commands(lot, blocker, head, previous, prefix=prefix))
     if not git:
         git = ("place branch %s on that head by hand (no safe command could be "
                "built)" % branch)
@@ -438,39 +445,41 @@ def wake_at_freeze(db, item: dict, head: str) -> list[dict]:
     previous = previous_heads(db, lot, head)
     for row in rows:
         dependent = int(row["id"])
+        prefix = chain.prefix_for(row.get("app"))
         reserved = False
         if not str(row.get("assignee") or "").strip():
             reserved = _take(db, row, agent, chain) is None
         message_id = mail.send(
             db, work.SYSTEM_SENDER, agent, wake_body(lot, head, row, reserved=reserved,
-                                            previous=previous),
+                                            previous=previous, prefix=prefix),
             kind="event", work_item_id=str(dependent),
             payload={"chained_sublot": {
                 "dependent": dependent, "blocker": lot, "head": head,
-                "branch": stacked_branch(row, lot), "reserved": reserved}},
+                "branch": stacked_branch(row, lot, prefix=prefix), "reserved": reserved}},
             idempotency_key="chained-sublot:%d:%d:%s" % (dependent, lot, head))
         out.append({"lot": dependent, "to": agent, "message_id": message_id})
     # #11420 : un regel sur une tête NOUVELLE (la base corrigée après un
     # bloquant) replace chaque sous-lot déjà démarré sur cette base.
     if previous:
         for row in deps.chained_followers(lot, chain_apps=list(chain.apps), taker=agent):
-            commands = rebase_commands(row, lot, head, previous)
+            prefix = chain.prefix_for(row.get("app"))
+            commands = rebase_commands(row, lot, head, previous, prefix=prefix)
             if not commands:
                 continue
             dependent = int(row["id"])
             message_id = mail.send(
-                db, work.SYSTEM_SENDER, agent, rebase_body(lot, head, row, commands),
+                db, work.SYSTEM_SENDER, agent, rebase_body(lot, head, row, commands, prefix=prefix),
                 kind="event", work_item_id=str(dependent),
                 payload={"chained_rebase": {
                     "dependent": dependent, "blocker": lot, "head": head,
-                    "previous": previous[0], "branch": stacked_branch(row, lot)}},
+                    "previous": previous[0], "branch": stacked_branch(row, lot, prefix=prefix)}},
                 idempotency_key="chained-rebase:%d:%d:%s" % (dependent, lot, head))
             out.append({"lot": dependent, "to": agent, "message_id": message_id})
     return out
 
 
 def rebase_commands(lot: dict, blocker: int, head: str,
-                    previous: list[str] | tuple) -> list[str]:
+                    previous: list[str] | tuple, *, prefix: str = "lot/") -> list[str]:
     """#11420 : les commandes qui replacent un sous-lot DÉMARRÉ sur la
     nouvelle tête gelée `head` de sa base : `git rebase --onto <head>
     <ancienne tête gelée> <branche>`, l'ancienne tête étant le gel antérieur
@@ -478,7 +487,7 @@ def rebase_commands(lot: dict, blocker: int, head: str,
     `head` : rien à rejouer ; aucun : arrêt explicite, sans rien toucher.
     Puis la poussée et le regel du sous-lot, qui replace à son tour le
     suivant de la chaîne. Vide sur une valeur douteuse."""
-    branch = stacked_branch(lot, blocker)
+    branch = stacked_branch(lot, blocker, prefix=prefix)
     olds = [sha for sha in (str(s or "").strip() for s in previous or ())
             if _SHA.match(sha) and sha != head][:MAX_PREVIOUS]
     if (not olds or not _SHA.match(str(head or "")) or not _BRANCH.match(branch)
@@ -497,7 +506,8 @@ def rebase_commands(lot: dict, blocker: int, head: str,
             "ameesh work milestone %d frozen --sha <its new head>" % int(lot["id"])]
 
 
-def rebase_body(blocker: int, head: str, lot: dict, commands: list[str]) -> str:
+def rebase_body(blocker: int, head: str, lot: dict, commands: list[str], *,
+                prefix: str = "lot/") -> str:
     """Le corps du courrier de replacement d'un sous-lot démarré (#11420)."""
     title = str(lot.get("title") or "").strip()[:60]
     title = " \"%s\"" % title if title else ""
@@ -506,7 +516,7 @@ def rebase_body(blocker: int, head: str, lot: dict, commands: list[str]) -> str:
             " its own commits onto the new head: %s. Its review still covers its own"
             " delta; it merges after lot #%d."
             % (int(blocker), head, int(lot["id"]), title,
-               stacked_branch(lot, blocker), ", then ".join(commands),
+               stacked_branch(lot, blocker, prefix=prefix), ", then ".join(commands),
                int(blocker)))
 
 

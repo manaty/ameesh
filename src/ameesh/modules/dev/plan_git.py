@@ -1114,7 +1114,8 @@ def _commit_parents(repo: str, sha: str) -> list[str]:
 
 def _carries_frozen(repo: str, commit: str, frozen: str, *, lot: int | None = None,
                     branch: str | None = None, hash_refs: bool | None = None,
-                    message: str | None = None) -> bool:
+                    message: str | None = None, trailer: str = "ameesh-work",
+                    branch_prefix: str = "lot/") -> bool:
     """#1825 : le commit `commit` a-t-il porté le gel `frozen` dans la cible ?
 
     Oui s'il EST le gel (poussée directe), s'il le cite par son abréviation
@@ -1129,9 +1130,10 @@ def _carries_frozen(repo: str, commit: str, frozen: str, *, lot: int | None = No
         return True
     if hash_refs is None:
         hash_refs = lot_ref_hash(repo)
-    if lot is not None and int(lot) in cited_lots(message, hash_refs=hash_refs):
+    if lot is not None and int(lot) in cited_lots(message, hash_refs=hash_refs, trailer=trailer,
+                                               branch_prefix=branch_prefix):
         return True
-    if branch and merge_branch(message) == short_branch(branch):
+    if branch and merge_branch(message, branch_prefix=branch_prefix) == short_branch(branch):
         return True
     parents = _commit_parents(repo, commit)
     return (len(parents) > 1 and _is_ancestor(repo, frozen, commit)
@@ -1184,7 +1186,8 @@ def _effective_revert(repo: str, since: str, ref: str, carries) -> dict | None:
 
 
 def reverted_content(repo: str, frozen: str, ref: str, *, lot: int | None = None,
-                     branch: str | None = None, hash_refs: bool | None = None) -> dict | None:
+                     branch: str | None = None, hash_refs: bool | None = None,
+                     trailer: str = "ameesh-work", branch_prefix: str = "lot/") -> dict | None:
     """#1825 : le contenu du gel `frozen` a-t-il été annulé dans `ref` ?
 
     L'ascendance seule ne prouve plus la livraison : un paquet peut être
@@ -1193,7 +1196,8 @@ def reverted_content(repo: str, frozen: str, ref: str, *, lot: int | None = None
     return _effective_revert(
         repo, frozen, ref,
         lambda sha, message: _carries_frozen(repo, sha, frozen, lot=lot, branch=branch,
-                                             hash_refs=hash_refs, message=message))
+                                             hash_refs=hash_refs, message=message, trailer=trailer,
+                                             branch_prefix=branch_prefix))
 
 
 def _merge_reverted(repo: str, sha: str, ref: str) -> dict | None:
@@ -2472,6 +2476,22 @@ LOT_BRANCH_MERGE_RE = re.compile(
     r"|(?:remote-tracking )?branch '(?:origin/)?)"
     r"(?P<branch>lot/(?P<lot>[1-9][0-9]{0,17})(?:-[A-Za-z0-9._/-]*)?)'?"
     r"(?: into [^\s]+)?[ \t]*$")
+
+
+def delivery_patterns(trailer: str = "ameesh-work", branch_prefix: str = "lot/"):
+    """Compile literal, project-scoped markers (never interpolate regex syntax)."""
+    token = re.escape(trailer)
+    prefix = re.escape(branch_prefix)
+    work = re.compile(r"(?im)^[ \t>*-]*" + token +
+                      r"[ \t]*:[ \t]*#?([1-9][0-9]{0,17})(?:[ \t]+(final))?[ \t]*$")
+    partial = re.compile(r"(?im)^[ \t>*-]*" + token +
+                         r"-partial[ \t]*:[ \t]*#?([1-9][0-9]{0,17})[ \t]*$")
+    branch = re.compile(
+        r"^Merge (?:pull request #(?P<pr>[1-9][0-9]{0,17}) from [A-Za-z0-9_.-]+/"
+        r"|(?:remote-tracking )?branch '(?:origin/)?)"
+        r"(?P<branch>" + prefix + r"(?P<lot>[1-9][0-9]{0,17})(?:-[A-Za-z0-9._/-]*)?)'?"
+        r"(?: into [^\s]+)?[ \t]*$")
+    return work, partial, branch
 #: #1005 : le numéro de PR d'un commit de fusion GitHub, QUELLE QUE SOIT la
 #: branche fusionnée (« Merge pull request #N from owner/<branche> ») : la PR
 #: porteuse d'un gel, même sans citer le lot, a un corps à lire
@@ -3043,7 +3063,8 @@ def negated_hash_positions(title: str) -> set[int]:
     return negated
 
 
-def cited_lots(message: str, *, hash_refs: bool = False) -> dict[int, str]:
+def cited_lots(message: str, *, hash_refs: bool = False, trailer: str = "ameesh-work",
+               branch_prefix: str = "lot/") -> dict[int, str]:
     """`{lot: forme}` des lots que désigne le message d'un commit de fusion :
     une ligne `ameesh-work: <id>` (forme `ameesh-work`), le titre de la fusion
     d'une branche `lot/<id>-…` (forme `lot-branch`, L118b), et, avec
@@ -3060,26 +3081,27 @@ def cited_lots(message: str, *, hash_refs: bool = False) -> dict[int, str]:
     found: dict[int, str] = {}
     lines = (message or "").strip().splitlines()
     title = lines[0].strip() if lines else ""
-    for match in WORK_TRAILER_RE.finditer(message or ""):
+    work_pattern, partial_pattern, branch_pattern = delivery_patterns(trailer, branch_prefix)
+    for match in work_pattern.finditer(message or ""):
         found.setdefault(int(match.group(1)), "ameesh-work")
-    branch = LOT_BRANCH_MERGE_RE.match(title)
+    branch = branch_pattern.match(title)
     if branch:
         found.setdefault(int(branch.group("lot")), "lot-branch")
-    explicit = bool(found) or PARTIAL_TRAILER_RE.search(message or "") is not None
+    explicit = bool(found) or partial_pattern.search(message or "") is not None
     if hash_refs and not explicit:
         negated = negated_hash_positions(title)
         for match in HASH_REF_RE.finditer(title):
             if match.start() not in negated:
                 found.setdefault(int(match.group(1)), "#id")
-    for match in PARTIAL_TRAILER_RE.finditer(message or ""):
+    for match in partial_pattern.finditer(message or ""):
         found.pop(int(match.group(1)), None)
     return found
 
 
-def merge_pr_number(message: str) -> int | None:
+def merge_pr_number(message: str, *, branch_prefix: str = "lot/") -> int | None:
     """Le numéro de la PR d'un commit de fusion GitHub d'une branche
     `lot/<id>-…` (son corps n'est pas dans le message : `partial_of_pr`)."""
-    match = _lot_branch_merge(message)
+    match = _lot_branch_merge(message, branch_prefix=branch_prefix)
     return int(match.group("pr")) if match and match.group("pr") else None
 
 
@@ -3093,15 +3115,15 @@ def merge_pull_number(message: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def merge_branch(message: str) -> str | None:
+def merge_branch(message: str, *, branch_prefix: str = "lot/") -> str | None:
     """La branche `lot/<id>-…` que fusionne un commit de fusion (son titre)."""
-    match = _lot_branch_merge(message)
+    match = _lot_branch_merge(message, branch_prefix=branch_prefix)
     return match.group("branch") if match else None
 
 
-def _lot_branch_merge(message: str):
+def _lot_branch_merge(message: str, *, branch_prefix: str = "lot/"):
     lines = (message or "").strip().splitlines()
-    return LOT_BRANCH_MERGE_RE.match(lines[0].strip() if lines else "")
+    return delivery_patterns(branch_prefix=branch_prefix)[2].match(lines[0].strip() if lines else "")
 
 
 def short_branch(name: str | None) -> str:
@@ -3113,17 +3135,17 @@ def short_branch(name: str | None) -> str:
     return name
 
 
-def partial_lots(body: str | None) -> set[int]:
+def partial_lots(body: str | None, *, trailer: str = "ameesh-work") -> set[int]:
     """Les lots qu'une PR déclare ne livrer qu'en partie (L118b)."""
-    return {int(m.group(1)) for m in PARTIAL_TRAILER_RE.finditer(body or "")}
+    return {int(m.group(1)) for m in delivery_patterns(trailer)[1].finditer(body or "")}
 
 
-def final_lots(body: str | None) -> set[int]:
+def final_lots(body: str | None, *, trailer: str = "ameesh-work") -> set[int]:
     """Les lots qu'une PR déclare livrer en dernier : une ligne
     `ameesh-work: <id> final` (#759). Une PR finale ferme le lot, même si une
     autre PR ouverte ou une branche déclarée y reste liée ; `ameesh-work-partial:`
     l'emporte (une PR partielle ne ferme jamais)."""
-    return {int(m.group(1)) for m in WORK_TRAILER_RE.finditer(body or "")
+    return {int(m.group(1)) for m in delivery_patterns(trailer)[0].finditer(body or "")
             if m.group(2)}
 
 
@@ -3143,17 +3165,18 @@ def merge_citing(merges: list[dict], lot: int, *, since_ts: float | None = None,
 
 
 def merges_partial(merges: list[dict], lot: int, *,
-                   since_ts: float | None = None) -> list[dict]:
+                   since_ts: float | None = None, trailer: str = "ameesh-work") -> list[dict]:
     """#312 r1 : les commits de fusion postérieurs à `since_ts` dont le
     message déclare le lot partiel (`ameesh-work-partial: <id>`), du plus
     ancien au plus récent."""
     return [m for m in reversed(merges)
             if not (since_ts and m["ts"] < float(since_ts) - CLOCK_SLACK_S)
-            and int(lot) in partial_lots(m["message"])]
+            and int(lot) in partial_lots(m["message"], trailer=trailer)]
 
 
 def merges_citing(merges: list[dict], lot: int, *, since_ts: float | None = None,
-                  hash_refs: bool = False) -> list[dict]:
+                  hash_refs: bool = False, trailer: str = "ameesh-work",
+                  branch_prefix: str = "lot/") -> list[dict]:
     """Les commits de fusion postérieurs à `since_ts` (à `CLOCK_SLACK_S` près)
     qui désignent le lot (`cited_lots`), du plus ancien au plus récent, avec
     `how` (L118b : le premier dont la PR n'est pas partielle ferme le lot)."""
@@ -3161,7 +3184,7 @@ def merges_citing(merges: list[dict], lot: int, *, since_ts: float | None = None
     for merge in reversed(merges):           # du plus ancien au plus récent
         if since_ts and merge["ts"] < float(since_ts) - CLOCK_SLACK_S:
             continue
-        how = cited_lots(merge["message"], hash_refs=hash_refs).get(int(lot))
+        how = cited_lots(merge["message"], hash_refs=hash_refs, trailer=trailer, branch_prefix=branch_prefix).get(int(lot))
         if how:
             out.append(dict(merge, how=how))
     return out
@@ -3185,13 +3208,13 @@ def _citation(merge: dict, lot: int, target: str, *, sha: bool = True) -> str:
         title[:80] + ("…" if len(title) > 80 else ""))
 
 
-def implicit_branch(repo: str, lot: int) -> str | None:
+def implicit_branch(repo: str, lot: int, *, branch_prefix: str = "lot/") -> str | None:
     """L118b : la branche `lot/<id>` ou `lot/<id>-…` d'un lot qui n'en porte
     pas, locale ou `origin/`, si elle est UNIQUE (deux candidates : on ne
     devine pas)."""
     out = _out(repo, "for-each-ref", "--format=%(refname)",
-               "refs/heads/lot/%d" % lot, "refs/heads/lot/%d-*" % lot,
-               "refs/remotes/origin/lot/%d" % lot, "refs/remotes/origin/lot/%d-*" % lot)
+               "refs/heads/%s%d" % (branch_prefix, lot), "refs/heads/%s%d-*" % (branch_prefix, lot),
+               "refs/remotes/origin/%s%d" % (branch_prefix, lot), "refs/remotes/origin/%s%d-*" % (branch_prefix, lot))
     names = set()
     for ref in (out or "").split():
         for prefix in ("refs/heads/", "refs/remotes/origin/"):
@@ -3280,7 +3303,8 @@ def _read_pr_body(pr_body, repo: str, number: int, sweep: dict):
 
 
 def _off_target_citations(repo: str, lot: int, row: dict, all_merges: list,
-                          *, hash_refs: bool, tips: dict) -> tuple[list, tuple | None]:
+                          *, hash_refs: bool, tips: dict, trailer: str = "ameesh-work",
+                          branch_prefix: str = "lot/") -> tuple[list, tuple | None]:
     """#746 : les fusions d'une ref d'intégration essayée HORS cible qui
     livrent le lot, du plus ancien au plus récent, et la dernière qui se
     déclare partielle.
@@ -3299,9 +3323,9 @@ def _off_target_citations(repo: str, lot: int, row: dict, all_merges: list,
     for merge in reversed(all_merges):            # du plus ancien au plus récent
         if since and merge["ts"] < float(since) - CLOCK_SLACK_S:
             continue
-        declared_partial = int(lot) in partial_lots(merge["message"])
-        how = cited_lots(merge["message"], hash_refs=hash_refs).get(int(lot))
-        if how == "lot-branch" and mine and merge_branch(merge["message"]) != mine:
+        declared_partial = int(lot) in partial_lots(merge["message"], trailer=trailer)
+        how = cited_lots(merge["message"], hash_refs=hash_refs, trailer=trailer, branch_prefix=branch_prefix).get(int(lot))
+        if how == "lot-branch" and mine and merge_branch(merge["message"], branch_prefix=branch_prefix) != mine:
             continue                    # #312 r1 : une autre lot/<id>-… ne compte pas
         if how is None and mine and _mentions(merge["message"], mine):
             how = "message"             # la fusion cite la branche enregistrée
@@ -3882,7 +3906,8 @@ def _sweep_target(repo: str, lot: int, row: dict, branch: str | None, target: st
                   st, since_all: float | None, hashes: dict, merges: dict, bodies: dict,
                   sweep: dict, pr_body, dry_run: bool, implicits: dict, tips: dict,
                   freeze: dict | None = None, off_target: bool = False,
-                  closing: bool = True) -> dict:
+                  closing: bool = True, trailer: str = "ameesh-work",
+                  branch_prefix: str = "lot/") -> dict:
     """L'examen d'un lot contre UNE cible, extrait de `sync_branches` (#746)
     pour essayer la cible par défaut puis, si elle ne porte pas la fusion,
     les refs d'intégration du dépôt.
@@ -3906,7 +3931,7 @@ def _sweep_target(repo: str, lot: int, row: dict, branch: str | None, target: st
     implicit = False
     if not branch:
         if lot not in implicits:
-            implicits[lot] = implicit_branch(repo, lot)
+            implicits[lot] = implicit_branch(repo, lot, branch_prefix=branch_prefix)
             # #2102 : une branche détachée explicitement n'est plus devinée
             if implicits[lot] and work_mod.is_detached(st, lot, implicits[lot]):
                 implicits[lot] = None
@@ -3935,19 +3960,19 @@ def _sweep_target(repo: str, lot: int, row: dict, branch: str | None, target: st
         # la branche) prouve la livraison ; le lot à branche enregistrée
         # exige en plus que la fusion ait porté SA branche
         citing, partial = _off_target_citations(repo, lot, row, all_merges,
-                                                hash_refs=hashes[repo], tips=tips)
+                                                hash_refs=hashes[repo], tips=tips, trailer=trailer, branch_prefix=branch_prefix)
     else:
         citing = merges_citing(all_merges, lot, since_ts=row.get("created_ts"),
-                               hash_refs=hashes[repo])
+                               hash_refs=hashes[repo], trailer=trailer, branch_prefix=branch_prefix)
         if row.get("branch"):
             # #312 r1 : une branche enregistrée est seule à compter ; la
             # fusion d'une autre `lot/<id>-…` ne ferme pas le lot
             mine = short_branch(row["branch"])
             citing = [m for m in citing if m["how"] != "lot-branch"
-                      or merge_branch(m["message"]) == mine]
+                      or merge_branch(m["message"], branch_prefix=branch_prefix) == mine]
         # #312 r1 : une fusion locale qui se déclare partielle retient
         # aussi la preuve par la branche
-        for merge in merges_partial(all_merges, lot, since_ts=row.get("created_ts")):
+        for merge in merges_partial(all_merges, lot, since_ts=row.get("created_ts"), trailer=trailer):
             partial = (merge, "merge commit %s declares itself partial "
                        "(\"ameesh-work-partial: %d\"): lot kept open"
                        % (merge["sha"][:12], lot))
@@ -3955,7 +3980,7 @@ def _sweep_target(repo: str, lot: int, row: dict, branch: str | None, target: st
         # #2102 : le nom détaché n'est pas non plus une preuve implicite
         # dans un titre de fusion (cible déclarée ou ref d'intégration).
         citing = [m for m in citing if m["how"] != "lot-branch"
-                  or not work_mod.is_detached(st, lot, merge_branch(m["message"]))]
+                  or not work_mod.is_detached(st, lot, merge_branch(m["message"], branch_prefix=branch_prefix))]
     reverted_cite = None
     if citing:
         # #1825 : une fusion citante annulée par un revert n'a rien livré —
@@ -3984,7 +4009,7 @@ def _sweep_target(repo: str, lot: int, row: dict, branch: str | None, target: st
                                 "but %s: a mention is not a proof of delivery, lot "
                                 "kept open" % (merge["sha"][:12], target, lot, doubt[0]))
                 continue
-        number = merge_pr_number(merge["message"])
+        number = merge_pr_number(merge["message"], branch_prefix=branch_prefix)
         if not number:
             cited = merge
             break
@@ -3998,7 +4023,7 @@ def _sweep_target(repo: str, lot: int, row: dict, branch: str | None, target: st
                 "PR #%d merged, but its body is unreadable (%s): not closed until "
                 "it says whether it is partial" % (number, body))
             continue
-        if lot in partial_lots(body):
+        if lot in partial_lots(body, trailer=trailer):
             if partial is None or merge["ts"] >= partial[0]["ts"]:
                 partial = (merge, "PR #%d declares itself partial "
                            "(\"ameesh-work-partial: %d\"): lot kept open"
@@ -4044,7 +4069,8 @@ def _sweep_target(repo: str, lot: int, row: dict, branch: str | None, target: st
         # #1825 : la tête gelée reste ancêtre de la cible quand sa fusion a
         # été annulée par un revert — le contenu n'y est plus, rien n'est livré
         reverted = reverted_content(repo, freeze_sha, target, lot=lot, branch=branch,
-                                    hash_refs=hashes[repo])
+                                    hash_refs=hashes[repo], trailer=trailer,
+                                    branch_prefix=branch_prefix)
         if reverted is None and closing:
             # le porteur est cherché sur la chaîne première-parente de la
             # CIBLE, séparément de la fenêtre des citations (B2, R2 cx3) :
@@ -4059,7 +4085,7 @@ def _sweep_target(repo: str, lot: int, row: dict, branch: str | None, target: st
                     unreadable = ("PR #%d carries the last freeze %s, but its body is "
                                   "unreadable (%s): not closed until it says whether it "
                                   "is partial" % (number, freeze_sha[:12], body))
-                elif lot in partial_lots(body):
+                elif lot in partial_lots(body, trailer=trailer):
                     partial = (carrier, "PR #%d carries the last freeze %s and declares "
                                "itself partial (\"ameesh-work-partial: %d\"): lot kept open"
                                % (number, freeze_sha[:12], lot))
@@ -4516,7 +4542,12 @@ def sync_branches(db, *, host: str | None = None, agents=None, dry_run: bool = F
     sweep = {"reads": 0, "failed": set()}    # lectures de corps de ce relevé
     pr_body = pr_body or gh_pr_body
     results: list[dict] = []
+    from ... import mechanics
+    cfg = getattr(db, "cfg", None)
+    document = mechanics.configured(cfg) if cfg is not None else None
     for row in rows:
+        conventions = (document.conventions_for(row.get("app") or "")
+                       if document else mechanics.Conventions())
         lot = int(row["id"])
         branch = row.get("branch") or None
         assignee = (row.get("assignee") or "").strip()
@@ -4632,7 +4663,8 @@ def sync_branches(db, *, host: str | None = None, agents=None, dry_run: bool = F
                         hashes=hashes, merges=merges, bodies=bodies, sweep=sweep,
                         pr_body=pr_body, dry_run=dry_run, implicits=implicits,
                         tips=tips, freeze=freezes.get(lot), off_target=off,
-                        closing=close)
+                        closing=close, trailer=conventions.work_trailer,
+                        branch_prefix=conventions.lot_branch_prefix)
                 except (MergeProbeError, GitError) as exc:
                     if off:
                         unreadable.append((target, str(exc)))

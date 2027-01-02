@@ -178,7 +178,8 @@ _DOCUMENT_KEYS = ("schema", "timezone", "cutoffs", "packets", "build", "ci", "re
                   "post_incident_bounds", "release", "veille", "deployed", "train")
 _OVERRIDE_KEYS = ("timezone", "cutoffs", "packets", "build", "ci", "production",
                   "contract_selection", "repair_policy", "prevalidation",
-                  "prod_request", "chained_sublots")
+                  "prod_request", "chained_sublots", "conventions")
+_CONVENTION_KEYS = ("lot_branch_prefix", "work_trailer")
 _PRODUCTION_KEYS = ("branch", "workflows", "mode_marked_workflows")
 _CONTRACT_SELECTION_KEYS = ("registry", "publish", "attestation_max_age_seconds")
 #: un nom de branche Git simple (`main`, `release/prod`) : ni `..`, ni `@{`,
@@ -288,10 +289,19 @@ def _contract_selection(value, where: str) -> ContractSelection:
 
 
 @dataclass(frozen=True)
+class Conventions:
+    """Project delivery vocabulary; omitted fields retain the historic defaults."""
+
+    lot_branch_prefix: str = "lot/"
+    work_trailer: str = "ameesh-work"
+
+
+@dataclass(frozen=True)
 class ProjectOverride:
     """Les blocs qu'un projet remplace, tels que déclarés (None : non déclaré)."""
 
     name: str
+    conventions: Conventions = field(default_factory=Conventions)
     timezone: str | None = None
     cutoffs: tuple[str, ...] | None = None
     packet_cutoffs: tuple[str, ...] | None = None
@@ -679,6 +689,10 @@ class Document:
             if item.name == project:
                 return item
         return None
+
+    def conventions_for(self, project: str) -> Conventions:
+        override = self.override(project)
+        return override.conventions if override else Conventions()
 
     def prod_request(self, project: str) -> ProdRequest | None:
         """#11406 : le réglage de demande de prod du projet ; absent : None."""
@@ -1320,6 +1334,29 @@ def _families(value, where: str) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _conventions(value, where: str) -> Conventions:
+    data = _mapping(value, where, _CONVENTION_KEYS)
+    defaults = Conventions()
+    values = {}
+    if "lot_branch_prefix" in data:
+        v = data["lot_branch_prefix"]
+        # A lot number follows the prefix, so a trailing slash is valid.
+        check = v + "1" if isinstance(v, str) else v
+        if (not isinstance(v, str) or not v or not _BRANCH.fullmatch(check)
+                or ".." in check or "//" in check or "@{" in check
+                or any(part.startswith(".") or part.endswith(".lock")
+                       for part in check.split("/"))
+                or check.endswith(("/", "."))):
+            raise MechanicsError(where + ".lot_branch_prefix: a safe Git branch prefix is required")
+        values["lot_branch_prefix"] = v
+    if "work_trailer" in data:
+        v = data["work_trailer"]
+        if not isinstance(v, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]*", v):
+            raise MechanicsError(where + ".work_trailer: a Git trailer token is required")
+        values["work_trailer"] = v
+    return replace(defaults, **values)
+
+
 def _overrides(value, where: str) -> tuple[ProjectOverride, ...]:
     if value is None:
         return ()
@@ -1355,7 +1392,10 @@ def _overrides(value, where: str) -> tuple[ProjectOverride, ...]:
             production_workflows = _production_workflows(data["production"], scope + ".production")
             if isinstance(data["production"], dict):
                 mode_marked_workflows = tuple(data["production"].get("mode_marked_workflows", []))
-        out.append(ProjectOverride(name=name, timezone=timezone, cutoffs=cutoffs,
+        out.append(ProjectOverride(name=name,
+                                   conventions=(_conventions(data["conventions"], scope + ".conventions")
+                                                if "conventions" in data else Conventions()),
+                                   timezone=timezone, cutoffs=cutoffs,
                                    packet_cutoffs=packet_cutoffs,
                                    max_in_build=max_in_build, ci_packet=packet,
                                    ci_incident_label=label,

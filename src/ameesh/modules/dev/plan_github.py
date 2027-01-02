@@ -93,7 +93,7 @@ from ... import storage
 from ... import work as work_mod
 from ...connectors import ConnectorError
 from ...connectors.git_merge import resolve_gh
-from ...plan_git import WORK_TRAILER_RE, final_lots, partial_lots, short_branch
+from ...plan_git import WORK_TRAILER_RE, delivery_patterns, final_lots, partial_lots, short_branch
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_.-]{1,100}$")
 _LOT_LINE_RE = re.compile(r"(?im)^[ \t>*-]*ameesh-lot[ \t]*:[ \t]*([A-Za-z0-9][A-Za-z0-9._-]*)[ \t]*$")
@@ -1298,13 +1298,13 @@ def quota_stats(state_dir) -> dict:
 # PR fusionnées → lots fermés (lecture seule de GitHub)
 # --------------------------------------------------------------------------
 
-def packages_of_pr(pr: dict, idents: Iterable[str]) -> list[str]:
+def packages_of_pr(pr: dict, idents: Iterable[str], *, branch_prefix: str = "lot/") -> list[str]:
     """Les fiches qu'une PR référence : branche `lot/<id>[-…]`, ligne `ameesh-lot:`."""
     by_fold = {i.casefold(): i for i in idents}
     found: list[str] = []
     head = pr.get("headRefName") or ""
-    if head.startswith("lot/"):
-        rest = head[4:].casefold()
+    if head.startswith(branch_prefix):
+        rest = head[len(branch_prefix):].casefold()
         best = None
         for fold, ident in by_fold.items():
             if rest == fold or rest.startswith(fold + "-"):
@@ -1319,8 +1319,8 @@ def packages_of_pr(pr: dict, idents: Iterable[str]) -> list[str]:
     return found
 
 
-def work_items_of_pr(pr: dict) -> list[int]:
-    return sorted({int(m.group(1)) for m in _WORK_LINE_RE.finditer(pr.get("body") or "")})
+def work_items_of_pr(pr: dict, *, trailer: str = "ameesh-work") -> list[int]:
+    return sorted({int(m.group(1)) for m in delivery_patterns(trailer)[0].finditer(pr.get("body") or "")})
 
 
 #: L126 : mots-clés de fermeture de GitHub (« Closes #12 », « fixes: o/r#3 »)
@@ -1364,7 +1364,8 @@ def _iso_ts(text: str | None) -> float | None:
 
 
 def _targets_of_pr(db, st, pr: dict, repo: str, idents: Iterable[str],
-                   by_issue: dict | None = None):
+                   by_issue: dict | None = None, *, trailer: str = "ameesh-work",
+                   branch_prefix: str = "lot/"):
     """Les lots qu'une PR désigne : lignes `ameesh-work:`, `Closes #n` (via
     `issue_ref`), fiches (`packages_of_pr`), et branche `lot/<id>-…` d'un
     dépôt même sans fiche. Rend `(targets, by_issue)` — `by_issue` n'est
@@ -1377,7 +1378,7 @@ def _targets_of_pr(db, st, pr: dict, repo: str, idents: Iterable[str],
     `ameesh-lot:`) désigne tous les lots de la fiche. Unir les deux faisait
     qu'une PR de fiche oubliée, portant `ameesh-work: X`, retenait Y et Z de
     la fiche alors que leurs propres PR étaient fusionnées."""
-    explicit = work_items_of_pr(pr)
+    explicit = work_items_of_pr(pr, trailer=trailer)
     closes = issues_of_pr(pr, repo)
     if closes:
         # L126 : « Closes #n » désigne le lot dont l'issue est n (issue_ref)
@@ -1385,12 +1386,13 @@ def _targets_of_pr(db, st, pr: dict, repo: str, idents: Iterable[str],
             by_issue = _lots_by_issue_ref(st)
         explicit = sorted(set(explicit) | {lot for issue in closes
                                            for lot in by_issue.get(issue.casefold(), ())})
-    packages = packages_of_pr(pr, idents)
+    packages = packages_of_pr(pr, idents, branch_prefix=branch_prefix)
     if not explicit and not packages:
         # L118b : `lot/<id>-…` sans fiche de ce nom désigne le lot <id>
         # #312 r1 : seulement une branche du dépôt même (pas d'un fork),
         # et la branche enregistrée du lot s'il en porte une
-        head = LOT_HEAD_RE.match(pr.get("headRefName") or "")
+        head = re.match(r"^" + re.escape(branch_prefix) + r"([1-9][0-9]{0,17})(?:-|$)",
+                        pr.get("headRefName") or "")
         if head and pr.get("isCrossRepository") is False:
             item = work_mod.get(db, int(head.group(1)))
             # #2102 : une branche détachée du lot ne le désigne plus
@@ -1415,7 +1417,7 @@ _STAGE_DEDUP_EVENTS = 50
 
 def _stage_reason(item: dict, pr: dict, open_refs: list[str] | None,
                   ref: str = "", *, annulled_ts: float | None = None,
-                  merged_ts: float | None = None) -> str | None:
+                  merged_ts: float | None = None, trailer: str = "ameesh-work") -> str | None:
     """#759 : pourquoi une PR fusionnée NE ferme PAS ce lot (None : elle ferme).
 
     Une PR qui se déclare finale pour le lot (`ameesh-work: <id> final`) ferme
@@ -1440,7 +1442,7 @@ def _stage_reason(item: dict, pr: dict, open_refs: list[str] | None,
     if ref and merged_ts is None and (item.get("pr_ref") or "") == ref:
         return ("stage merged: PR %s a déjà fermé ce lot (rouvert depuis), "
                 "transport suivant attendu" % ref)
-    if int(item["id"]) in final_lots(pr.get("body")):
+    if int(item["id"]) in final_lots(pr.get("body"), trailer=trailer):
         return None
     reasons = []
     if open_refs:
@@ -1525,6 +1527,20 @@ def sync_github(db, gh, repo: str, *, limit: int = 200, dry_run: bool = False) -
     sinon elle est tracée comme fusion liée (`linked`), sans transition.
     """
     check_repo(repo)
+    from ... import mechanics
+    cfg = getattr(db, "cfg", None)
+    conventions = mechanics.Conventions()
+    if cfg is not None:
+        names = [name for name, value in settings_of(cfg).projects.items()
+                 if value.casefold() == repo.casefold()]
+        if names:
+            document = mechanics.configured(cfg)
+            markers = {(document.conventions_for(name).work_trailer,
+                        document.conventions_for(name).lot_branch_prefix) for name in names}
+            if len(markers) != 1:
+                raise GithubError("repository %s has projects with conflicting delivery conventions" % repo)
+            conventions = document.conventions_for(names[0])
+    trailer, branch_prefix = conventions.work_trailer, conventions.lot_branch_prefix
     prs = _json(gh, ["pr", "list", "--repo", repo, "--state", "merged", "--limit", str(int(limit)),
                      "--json", "number,baseRefName,headRefName,headRefOid,isCrossRepository,body,state,mergeCommit,"
                      "mergedBy,mergedAt,url"])
@@ -1543,11 +1559,12 @@ def sync_github(db, gh, repo: str, *, limit: int = 200, dry_run: bool = False) -
     for pr in prs:
         if (pr.get("state") or "MERGED") != "MERGED":
             continue
-        targets, by_issue = _targets_of_pr(db, st, pr, repo, idents, by_issue)
+        targets, by_issue = _targets_of_pr(db, st, pr, repo, idents, by_issue,
+                                           trailer=trailer, branch_prefix=branch_prefix)
         targets_by_pr[int(pr.get("number") or 0)] = targets
         # #5168 : désignée par sa seule branche `lot/<id>-…` (L118b), la PR
         # doit encore prouver qu'elle livre le lot (`_linked_reason`)
-        if targets and not work_items_of_pr(pr) and not packages_of_pr(pr, idents) \
+        if targets and not work_items_of_pr(pr, trailer=trailer) and not packages_of_pr(pr, idents, branch_prefix=branch_prefix) \
                 and not any(lot for issue in issues_of_pr(pr, repo)
                             for lot in (by_issue or {}).get(issue.casefold(), ())):
             by_branch.add(int(pr.get("number") or 0))
@@ -1563,11 +1580,12 @@ def sync_github(db, gh, repo: str, *, limit: int = 200, dry_run: bool = False) -
     open_lots: dict[int, list[str]] = {}
     for pr in sorted(open_prs, key=lambda p: int(p.get("number") or 0)):
         ref = "%s#%s" % (repo, pr.get("number"))
-        targets, by_issue = _targets_of_pr(db, st, pr, repo, idents, by_issue)
+        targets, by_issue = _targets_of_pr(db, st, pr, repo, idents, by_issue,
+                                           trailer=trailer, branch_prefix=branch_prefix)
         # L118b : une PR ouverte qui ne livre qu'une partie du lot le retient
         # aussi — `ameesh-work-partial:` n'est pas une ligne `ameesh-work:`,
         # elle n'apparaît donc pas dans `targets` (#759, incident #147).
-        for item_id in sorted({i for i, _pid in targets} | partial_lots(pr.get("body"))):
+        for item_id in sorted({i for i, _pid in targets} | partial_lots(pr.get("body"), trailer=trailer)):
             open_lots.setdefault(item_id, []).append(ref)
     for pr in sorted(prs, key=lambda p: int(p.get("number") or 0)):
         if (pr.get("state") or "MERGED") != "MERGED":
@@ -1581,7 +1599,7 @@ def sync_github(db, gh, repo: str, *, limit: int = 200, dry_run: bool = False) -
         merged_ts = _iso_ts(pr.get("mergedAt"))
         targets = targets_by_pr.get(int(pr.get("number") or 0), [])
         # L118b : une PR qui ne livre qu'une partie d'un lot ne le ferme pas
-        partial = partial_lots(pr.get("body"))
+        partial = partial_lots(pr.get("body"), trailer=trailer)
         targets = [(i, pid) for i, pid in targets if i not in partial]
         for item_id, pid in targets:
             item = work_mod.get(db, item_id)
@@ -1603,7 +1621,7 @@ def sync_github(db, gh, repo: str, *, limit: int = 200, dry_run: bool = False) -
                           if live and int(pr.get("number") or 0) in by_branch else None)
                 text = linked or (_stage_reason(item, pr, open_lots.get(item_id), ref,
                                                 annulled_ts=annulled.get(item_id),
-                                                merged_ts=merged_ts)
+                                                merged_ts=merged_ts, trailer=trailer)
                                   if live else None)
                 if text:
                     if not dry_run:
