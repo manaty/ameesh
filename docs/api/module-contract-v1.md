@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.39, 2 January 2027**. Scope: an
+Contract revision: **1.40, 2 January 2027**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -192,6 +192,7 @@ already catching the database class keeps working; it is additive to
 Revision 1.38 adds per-host action availability (#10518, manaty/ameesh#7634). A newer canon
 can name actions that an older installation does not yet serve.
 Revision 1.39 adds `ameesh capabilities --json` (#11795, manaty/ameesh#8733): the read-only `ameesh-capabilities/1` document of the installed package (version, installed commit SHA, named capabilities and published schemas), and the canon requirement `extensions.ameesh.requires_ameesh` (a PEP 440 specifier; an executor whose installed ameesh does not satisfy it refuses every attribution before assigning any lot, review proposal or backlog item, with a visible reason); additive to 1.38.
+Revision 1.40 adds `ameesh-portfolio/1` and `ameesh-portfolio-gantt/1` expose each attachment path's `attached_revision` and `scope_gap`, and `attach` on an open link re-attaches to a newer Project card revision with a top-level `reason`; milestone validation (`observe`, `deliver`) is refused while a gap is open (#11801). It is additive to 1.39.
 
 The [Contoso mapping](../design/contoso-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
@@ -1457,6 +1458,12 @@ attribution — team lots, review/correction proposals and backlog items —
 before assigning anything, and records the visible reason (its runner log and
 the L165 refusal journal on unassigned items, reason `version`). A compliant
 version is taken normally; the requirement changes no other workflow.
+
+## Attachment revision and scope gap (#11801)
+
+Each explicit link and each lot attachment path carries `attached_revision`, the Project card revision recorded by the open attachment event, and `scope_gap`, the contract fields among `outcome`, `acceptance_criterion`, `first_milestone` and `target` whose value differs between that revision and the current card revision. `lots[].attached_revisions`, `lots[].attached_revision` (set only when there is one distinct revision) and `lots[].scope_gap` (the union over its paths) summarise the lot; `affected` entries carry the same summary. `ameesh work show --json` exposes the affected rows under `roadmap_projects`, and the text view prints the attachment revision and scope gap.
+
+When an open attachment has a non-empty `scope_gap`, the lifecycle decisions that validate a milestone or the acceptance criterion (`observe`, `deliver`) are refused with a `LifecycleError` until the link is re-attached. Re-attaching is an `attach` on the open link with the current `revision` and `work.link_version`, a new `decision_id`, and a top-level `reason`; the event records the current revision and that reason. A re-attachment preserves the link's `milestone` (an omitted milestone keeps the existing one, a different one is refused) and preserves `verification`: a human re-attachment keeps a verified link verified, an agent re-attachment of a proposed link stays proposed, and an agent cannot re-attach a verified link. A first `attach`, `detach` and `verify` carry no `reason`, and `verify` of a proposal recorded under an older revision is refused. Replaying the re-attachment returns its receipt only with the same reason and either the same or an omitted milestone. No automatic relaunch or detachment occurs.
 
 <!-- contract-revision-sections: the packet composer folds the sections of the
 pending revision fragments here, in manifest order. Do not remove this anchor
