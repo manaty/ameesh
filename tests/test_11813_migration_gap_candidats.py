@@ -26,6 +26,9 @@ from unittest import mock
 
 from ameesh import migrations, packet_candidates
 from tests.test_4304_paquet_poussee_precoce import paquet_auto
+from tests import test_7007_migration_gap as banc_7007
+
+MIG = banc_7007.MIG
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -80,6 +83,72 @@ class CandidatsMigrationDirectoryTest(unittest.TestCase):
         causes = packet_candidates.migration_gap_causes(
             678, 679, {676: ["src/ameesh/migrations/0676_x.sql"]}, "main")
         self.assertEqual([c["case"] for c in causes], ["behind"])
+
+
+class _Registry:
+    def __init__(self, rows=None, error=None):
+        self.rows, self.error, self.asked = rows or [], error, []
+
+    def for_target(self, repository, branch):
+        self.asked.append((repository, branch))
+        if self.error:
+            raise self.error
+        return self.rows
+
+
+class ReservationsFillGapsTest(unittest.TestCase):
+    """Répertoire non déclaré (ameesh) : les candidats jugent comme le gel.
+
+    Le banc git de #7007 (`main` à 0780, 0782), sans rejouer ses tests."""
+
+    setUp = banc_7007.MigrationGapTest.setUp
+    branch = banc_7007.MigrationGapTest.branch
+    gaps = banc_7007.MigrationGapTest.gaps
+
+    def inferred(self, sources, registry):
+        candidates = [{
+            "work_item": lot, "ready": True, "error": "", "causes": [],
+            "source": tip, "files": [], "priority": 2,
+            "created_ts": float(lot)} for lot, tip in sources]
+        store = types.SimpleNamespace(migration_reservations=registry)
+        with mock.patch.object(packet_candidates.storage, "of",
+                               return_value=store):
+            packet_candidates._migration_collisions(
+                object(), candidates, where=self.repo, package_base=self.base,
+                directory=MIG, slug="manaty/ameesh", target_branch="origin/main",
+                reservations_fill_gaps=True)
+        return {entry["work_item"]: entry for entry in candidates}
+
+    def test_behind_number_is_excluded(self) -> None:
+        # h-20270102-02 : 0676 sur une cible à 0678 (ici 781 sur 782)
+        tip = self.branch(11708, {MIG + "/0781_late.sql": "-- 781\n"})
+        entry = self.inferred([(11708, tip)], _Registry())[11708]
+        self.assertFalse(entry["ready"])
+        (cause,) = self.gaps(entry)
+        self.assertEqual((cause["case"], cause["number"]), ("behind", 781))
+
+    def test_active_reservation_fills_the_gap(self) -> None:
+        # 783 réservé par un autre lot, pas prêt : 784 reste prêt, comme au gel
+        tip = self.branch(11708, {MIG + "/0784_next.sql": "-- 784\n"})
+        registry = _Registry([{"number": 783, "work_item_id": 11711}])
+        entry = self.inferred([(11708, tip)], registry)[11708]
+        self.assertTrue(entry["ready"], entry["causes"])
+        self.assertEqual(registry.asked, [("github.com/manaty/ameesh", "main")])
+
+    def test_unreserved_gap_is_still_excluded(self) -> None:
+        tip = self.branch(11708, {MIG + "/0785_far.sql": "-- 785\n"})
+        registry = _Registry([{"number": 783, "work_item_id": 11711}])
+        entry = self.inferred([(11708, tip)], registry)[11708]
+        self.assertFalse(entry["ready"])
+        (cause,) = self.gaps(entry)
+        self.assertEqual((cause["case"], cause["missing"]), ("gap", 784))
+
+    def test_unreadable_registry_puts_the_lot_in_error(self) -> None:
+        tip = self.branch(11708, {MIG + "/0784_next.sql": "-- 784\n"})
+        entry = self.inferred([(11708, tip)],
+                              _Registry(error=RuntimeError("base")))[11708]
+        self.assertFalse(entry["ready"])
+        self.assertIn("migration reservations", entry["error"])
 
 
 class GelMigrationGapCompositionTest(unittest.TestCase):

@@ -418,10 +418,16 @@ def _stamp_names(ready: list[dict], *, where: str, package_base: str,
 
 def _migration_collisions(db, candidates: list[dict], *, where: str,
                           package_base: str, directory: str, slug: str,
-                          target_branch: str) -> None:
+                          target_branch: str,
+                          reservations_fill_gaps: bool = False) -> None:
     """#4429, #7007 : écarte les lots prêts dont une migration ajoutée entre en
     collision (numéro sur la base du paquet, ou partagé entre lots prêts) ou
     laisse un trou au-dessus de la tête de la cible.
+
+    #11813 : `reservations_fill_gaps` (répertoire non déclaré, résolu comme au
+    gel) fait combler un trou par une réservation active, comme
+    `freeze_checks.migration_gap` : ce projet ne refuse au gel que les
+    numéros en retard et les trous non réservés, les candidats pas davantage.
 
     Lecture seule. Une lecture Git impossible met le lot en `error` (à
     écarter explicitement, #3813) ; un registre illisible pour départager
@@ -523,8 +529,22 @@ def _migration_collisions(db, candidates: list[dict], *, where: str,
     entries = {entry["work_item"]: entry for entry in ready}
     remaining = {lot: mine for lot, mine in added.items()
                  if entries[lot]["ready"]}
+    reserved: set[int] = set()
+    if reservations_fill_gaps and remaining:
+        try:
+            rows = storage.of(db).migration_reservations.for_target(
+                "github.com/" + slug, merge_queue._remote_branch(target_branch))
+            reserved = {int(row["number"]) for row in rows}
+        except Exception as exc:  # noqa: BLE001 - registre illisible = doute
+            for lot in remaining:
+                entries[lot]["error"] = (
+                    "cannot read the migration reservations of %s: %s"
+                    % (target_branch, exc))
+                entries[lot]["ready"] = False
+            return
     while remaining:
         occupied = {number for mine in remaining.values() for number in mine}
+        occupied |= reserved
         missing = head + 1
         while missing in occupied:
             missing += 1
@@ -1384,7 +1404,8 @@ def inventory(db, project, *, repo: str, clone, target: str | None = None,
     if directory:
         _migration_collisions(db, candidates, where=where, package_base=package_base,
                               directory=directory, slug=_migration_repo(project, repo),
-                              target_branch=target_branch)
+                              target_branch=target_branch,
+                              reservations_fill_gaps=not _migration_directory(project))
     # #7760 : dernier mot sur les démarrages sur empreinte. Les étapes
     # ci-dessus (unités rouges, couverture) peuvent avoir retiré un prêt :
     # un dépendant dont le prérequis n'est plus prêt sort aussi, et l'ordre
