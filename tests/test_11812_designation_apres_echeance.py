@@ -6,15 +6,25 @@ une échéance de 300 s (#11264) ; les contrôles du gel l'ont épuisée, la
 désignation différée a levé « the authorship sweep exceeded 300 s at step git
 show » et le gel est resté sans relecteur. `work reviewers --apply` a désigné
 juste après, sans délai : les balayages faits étaient au cache de l'hôte.
+
+Cause mesurée (02/01/2027, AG3, charge ~5, cache froid) : sur la tête
+13ac4a71f876 de #11770, `scripts/freeze-checks.py` prend 126 s (dont 126 s de
+« client confidentiality » sur 12 900 fichiers) et la lecture d'auteurs de la
+désignation 9 s (97 appels git, 2,6 s de git). Sous charge 16, le script
+mangeait les 300 s de l'échéance d'auteurs, ouverte avant lui : son temps est
+désormais rendu au balayage (`sweep_paused`).
 """
 from __future__ import annotations
 
 import argparse
 import contextlib
 import io
+import os
+import time
+import unittest
 from unittest import mock
 
-from ameesh import merge_queue, mesh_cli, review_authors
+from ameesh import freeze_checks, merge_queue, mesh_cli, review_authors
 from ameesh import review_designation_activation as act
 from ameesh import work
 
@@ -69,6 +79,58 @@ class DesignationAfterExhaustedSweepTest(_Reviewed):
                          ["rev1", "rev2"])
 
 
+    def test_static_checks_longer_than_the_budget_leave_it_to_the_designation(self):
+        # Le constat réel : les contrôles statiques durent plus que toute
+        # l'échéance d'auteurs ; la désignation conclut au premier essai.
+        self.reviewed_freeze()
+        changed = self.repo.author_commit("vraie correction\n")
+        self.receipt(changed)
+        real = freeze_checks.before_freeze
+
+        def slow_checks(*args, **kwargs):
+            time.sleep(6.0)
+            return real(*args, **kwargs)
+
+        env = self.env(AMEESH_CONFIG=self.config_without_radar(),
+                       AGENT_MAIL_NAME="author")
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(merge_queue, "AUTHORS_SWEEP_BUDGET_S", 5.0), \
+                mock.patch.object(freeze_checks, "before_freeze", slow_checks), \
+                contextlib.redirect_stdout(out):
+            code = mesh_cli.main(["work", "milestone", str(self.lot), "frozen",
+                                  "--sha", changed, "--actor", "author",
+                                  "--repo", self.repo.root])
+        printed = out.getvalue()
+        self.assertEqual(code, 0, printed)
+        self.assertNotIn("retried once on a fresh budget", printed)
+        self.assertEqual([r["recipient"] for r in self.review_mail()],
+                         ["rev1", "rev2"], printed)
+
+
+class SweepPausedTest(unittest.TestCase):
+
+    def test_time_outside_the_reads_is_given_back(self):
+        with review_authors.sweep_deadline(0.3, "t", pausable=5.0) as sweep:
+            with review_authors.sweep_paused():
+                time.sleep(0.5)
+            sweep.check("git show")
+            self.assertGreater(sweep.deadline.remaining(), 0.1)
+
+    def test_without_pausable_nothing_is_given_back(self):
+        with review_authors.sweep_deadline(0.3, "t") as sweep:
+            with review_authors.sweep_paused():
+                time.sleep(0.5)
+            with self.assertRaises(review_authors.SweepDeadline):
+                sweep.check("git show")
+
+    def test_the_pause_stops_at_its_wall(self):
+        with review_authors.sweep_deadline(0.2, "t", pausable=0.2) as sweep:
+            with review_authors.sweep_paused():
+                time.sleep(0.6)
+            with self.assertRaises(review_authors.SweepDeadline):
+                sweep.check("git show")
+
+
 if __name__ == "__main__":
-    import unittest
     unittest.main()

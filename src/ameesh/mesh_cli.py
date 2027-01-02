@@ -2504,12 +2504,19 @@ def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
 
         from . import canon as canon_mod
         from . import merge_queue, review_authors
+        from . import prevalidation_calls
         outer = review_authors.active_sweep()
+        # #11812 : les contrôles statiques du gel ne sont pas des lectures
+        # d'auteurs ; leur temps (borné par l'échéance du gel) est rendu au
+        # balayage, qui garde ses 300 s pour la désignation.
+        pausable = (prevalidation_calls.FREEZE_BUDGET_S
+                    if args.work_command == "milestone" else 0.0)
         scope = (contextlib.nullcontext(outer) if outer is not None else
                  review_authors.sweep_deadline(
                      merge_queue.AUTHORS_SWEEP_BUDGET_S,
                      "work %s #%s" % (args.work_command,
-                                      getattr(args, "id", "?"))))
+                                      getattr(args, "id", "?")),
+                     pausable=pausable))
         with canon_mod.configured_cache(), canon_mod.command_cache(), scope:
             return _cmd_work(cfg, args)
     return _cmd_work(cfg, args)
@@ -4157,11 +4164,12 @@ def _cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                     raise work.WorkError("%s %s not found" % (v.noun, args.id))
                 sha = work.freeze_head(db, item, sha, repo=args.repo)
                 # #2542 : un contrôle statique rouge refuse le gel, avant le paquet
-                from . import freeze_checks
-                note = freeze_checks.before_freeze(
-                    cfg, db, args.id, sha, repo=args.repo,
-                    skip=args.no_static_checks, note=note,
-                    deadline=freeze_deadline)
+                from . import freeze_checks, review_authors
+                with review_authors.sweep_paused():
+                    note = freeze_checks.before_freeze(
+                        cfg, db, args.id, sha, repo=args.repo,
+                        skip=args.no_static_checks, note=note,
+                        deadline=freeze_deadline)
             elif args.no_static_checks is not None or args.prevalidation_map:
                 raise work.WorkError("--no-static-checks and --prevalidation-map "
                                      "only apply to a freeze")

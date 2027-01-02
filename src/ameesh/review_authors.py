@@ -128,6 +128,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 
 from typing import Callable, Mapping, Optional, Sequence
 
@@ -168,8 +169,8 @@ class SweepDeadline(RuntimeError):
 
 
 class _Sweep:
-    def __init__(self, budget: float, label: str):
-        self.deadline = Deadline(budget)
+    def __init__(self, budget: float, label: str, wall: Optional[float] = None):
+        self.deadline = Deadline(budget, wall=wall)
         self.budget = float(budget)
         self.label = str(label or "")
         self.tripped = ""              # première étape refusée à l'échéance
@@ -191,19 +192,44 @@ class _Sweep:
 
 
 @contextlib.contextmanager
-def sweep_deadline(budget: float, label: str = ""):
+def sweep_deadline(budget: float, label: str = "", *,
+                   pausable: float = 0.0):
     """Borne les balayages `git grep` de la lecture d'auctorialité (#3974).
 
     Chaque balayage ne prend que le temps qui reste ; une échéance épuisée
     lève `SweepDeadline`. `tripped` dit si une étape a été refusée, même si
-    une couche intermédiaire a transformé l'exception en doute."""
-    sweep = _Sweep(budget, label)
+    une couche intermédiaire a transformé l'exception en doute.
+
+    #11812 : `pausable` est le temps hors lecture (`sweep_paused`) que
+    l'échéance peut rendre au balayage, au plus, au-delà de `budget`."""
+    wall = (time.monotonic() + float(budget) + float(pausable)
+            if pausable and pausable > 0 else None)
+    sweep = _Sweep(budget, label, wall)
     token = _SWEEP.set(sweep)
     try:
         yield sweep
     finally:
         _SWEEP.reset(token)
         sweep.reader_stack.close()
+
+
+@contextlib.contextmanager
+def sweep_paused():
+    """#11812 : un travail hors lecture d'auctorialité ne court pas sur l'échéance.
+
+    Les contrôles statiques du gel (`scripts/freeze-checks.py`, jusqu'à 300 s
+    sur un dépôt nexlink chargé) tournaient sous l'échéance d'auteurs de la
+    commande : la désignation n'avait plus que les secondes restantes et
+    s'arrêtait à la première lecture git. Le temps passé ici est rendu à
+    l'échéance, dans la limite de sa borne murale (`sweep_deadline(pausable=)`) ;
+    sans elle, rien n'est rendu."""
+    sweep = _SWEEP.get()
+    started = sweep.deadline.clock() if sweep is not None else 0.0
+    try:
+        yield
+    finally:
+        if sweep is not None:
+            sweep.deadline.pause(sweep.deadline.clock() - started)
 
 
 def active_sweep():
