@@ -680,7 +680,7 @@ Un porteur se crée donc par la même commande que le tic :
 ```sh
 ameesh work add --title "Paquet horaire h-20261027-01 — composition" \
     --app ameesh --assignee mesh-design --branch integration/paquet-h-20261027-01 \
-    --target main --estimate 165m --source "paquet-horaire (#3845)"
+    --target main --estimate 50m --source "paquet-horaire (#3845)"
 ```
 
 ```sh
