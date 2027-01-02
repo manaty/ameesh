@@ -591,6 +591,29 @@ def _canon_review_coverage(db: Db, item: dict, sha: str, repo: str) -> str:
     return ""
 
 
+def _canon_host_versions(db: Db, item: dict, sha: str, repo: str) -> None:
+    """#11850 : refuse le gel d'un lot du canon dont la tête ajoute une clé
+    qu'un hôte inscrit ne lit pas encore (son lecteur strict refuserait tout
+    le document, signature comprise). Mesure impossible : rien."""
+    from . import canon_host_versions, canon_lowering, lot_class, plan_git
+    from .work import WorkError
+    cfg = getattr(db, "cfg", None)
+    if not repo or not lot_class._canon_lot(item, lot_class.canon_clones(cfg))[0]:
+        return
+    try:
+        target = (str(item.get("branch_target") or "")
+                  or plan_git.default_target(repo) or "")
+        _ref, tip = canon_lowering._revision(repo, target)
+        base = canon_lowering._merge_base(repo, tip, sha) if tip else ""
+    except Exception:  # noqa: BLE001 - cible illisible : rien de mesuré
+        return
+    if not base:
+        return
+    refused = canon_host_versions.for_freeze(db, repo, base, sha)
+    if refused:
+        raise WorkError("freeze refused (canon-key-unknown-to-host): %s" % refused)
+
+
 #: #5562 : identité et dates figées du commit de fusion d'essai mesuré pour le
 #: bloc des règles. Même arbre, même message, même commit : deux gels de la
 #: même fusion n'écrivent qu'un objet pendant, que git élague ensuite.
@@ -1115,6 +1138,8 @@ def milestone(
             db, item, sha, repo or str(freeze_info.get("repo") or ""))
         if coverage_note:
             note = (note + "\n" if note else "") + coverage_note
+        # #11850 : une clé nouvelle attend les hôtes inscrits qui la lisent.
+        _canon_host_versions(db, item, sha, repo or str(freeze_info.get("repo") or ""))
         # #5556 : la marge du bloc des règles, montrée avant fusion ; un bloc
         # coupé à la tête gelée est refusé ici, pas découvert au brief.
         rules_note = _canon_rules_block(
