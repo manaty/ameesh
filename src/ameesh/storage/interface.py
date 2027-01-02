@@ -4149,7 +4149,8 @@ class WorkItems(Domain):
         verrou commun avec `PendingSpend.put_get`, qui prend `FOR UPDATE` sur
         cette ligne avant de poser son marqueur, protège aussi l'absence de
         marqueur), les holds actifs, les attentes déclarées
-        (dépendances, date, réveil, engagements), l'état du lot,
+        (dépendances, date, réveil, engagements, décision, paquet, lus comme
+        le préfiltre du balayage), l'état du lot,
         l'assigné `current`, le type, la branche, la date planifiée, le réveil
         et l'âge de la preuve de travail sont relus dans la transaction qui
         écrit ; aucun début postérieur à la dernière attribution (le lot est

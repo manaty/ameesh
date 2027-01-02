@@ -723,6 +723,20 @@ def _host_reading_staleness(cfg: Config, latest: dict | None) -> tuple[bool, flo
     return age > exploitation.host_unsampled_after_s(cfg), age
 
 
+def vm_held_wake(db, host: str, control: dict) -> tuple[str, float] | None:
+    """#11822 : le motif et le début d'un rallumage retenu par l'adaptateur VM
+    (demande `busy` de la vague courante), ou None ; file illisible : None."""
+    from . import host_release
+    from .vm_adapter import POWERON_HELD
+    for row in host_release._pending_adapter_requests(db, host):
+        result = str(row.get("result") or "")
+        if (row.get("state") == "busy" and result.startswith(POWERON_HELD)
+                and row.get("generation") == control.get("generation")
+                and row.get("release_epoch") == control.get("release_epoch")):
+            return result[len(POWERON_HELD):], row.get("updated_ts")
+    return None
+
+
 def _host_parts(cfg: Config, db, canons, only: str | None, history: int) -> list[dict]:
     """What `ameesh hosts` shows of each host (all, or `only`), by name."""
     from . import canon as canon_mod
@@ -744,6 +758,13 @@ def _host_parts(cfg: Config, db, canons, only: str | None, history: int) -> list
     # poste). Les autres hôtes ne sont ni projetés ni lus.
     footprints = host_idle.snapshot(cfg, db, canons, latest_by_host, controls=controls,
                                     hosts=[only] if only else None)
+    # #11822 : un rallumage retenu (staging) dit son motif et son début.
+    for name, footprint in footprints.items():
+        release = (footprint or {}).get("release")
+        if release and not release.get("claims_open"):
+            held = vm_held_wake(db, name, controls.get(name) or {})
+            if held:
+                release["wake_held"], release["wake_held_ts"] = held
     # L73 : bilan du ménage par hôte (dernier passage, 24 h de journal,
     # worktrees suivis)
     hk = storage.of(db).housekeeping

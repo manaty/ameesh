@@ -298,8 +298,72 @@ class MilestoneForecastTest(unittest.TestCase):
         self.assertIn("capacity-plan-", proposal["decision_id"])
         self.assertEqual(out["milestones"][0]["proposal"], proposal)
 
+    def test_six_roadmaps_each_produce_a_proposal(self):
+        roadmaps = [{"id": "acme/project-%s" % i, "revision": "rev-%s" % i,
+                     "version": i, "milestones": [{"id": "phase-1"}],
+                     "delivery_milestone": "phase-1"} for i in range(6)]
+        data = snapshot([lot(1, package_id="phase-1")], packages=PACKAGES,
+                        members={"alice": ALICE}, roadmaps=roadmaps)
+        out = plan.forecast(data)
+        self.assertEqual(len(out["proposals"]), 6)
+        self.assertEqual([p["revision"] for p in out["proposals"]],
+                         ["rev-%s" % i for i in range(6)])
+        self.assertEqual(len(out["milestones"][0]["proposals"]), 6)
+
 
 class ProjectSnapshotTest(unittest.TestCase):
+    def test_canon_selection_and_implicit_declarations(self):
+        definitions = [{"id": "acme/p%s" % i, "revision": "r%s" % i,
+                        "active": True, "execution_project": "acme"} for i in range(6)]
+        app = SimpleNamespace(id="acme", valid=True,
+                              fiche=SimpleNamespace(data={"roadmap_projects":
+                                                         [d["id"] for d in definitions]}))
+        canon = SimpleNamespace(applications=[app])
+        status = {"version": 1, "milestones": [{"id": "phase-1"}],
+                  "delivery_milestone": "phase-1"}
+        with patch("ameesh.roadmap_projects.list_definitions", return_value=definitions), \
+             patch("ameesh.roadmap_projects.get_definition",
+                   side_effect=lambda db, key: next(d for d in definitions if d["id"] == key)), \
+             patch("ameesh.roadmap_project_lifecycle.read", return_value=status):
+            selected, errors, legacy = plan._roadmap_projects("db", None, "acme", [canon])
+            implicit, _, _ = plan._roadmap_projects("db", None, "acme", [])
+        self.assertEqual([d["id"] for d in selected], [d["id"] for d in definitions])
+        self.assertEqual(implicit, selected)
+        data = snapshot([lot(1, package_id="phase-1")], packages=PACKAGES,
+                        members={"alice": ALICE}, roadmaps=selected)
+        self.assertEqual(len(plan.forecast(data)["proposals"]), 6)
+        self.assertEqual(errors, [])
+        self.assertFalse(legacy)
+
+    def test_project_execution_declaration_is_retained_and_validated(self):
+        from collections import Counter
+        from ameesh import roadmap_projects
+        canon = SimpleNamespace(id="acme", resolve_human=lambda value: value)
+        card = SimpleNamespace(data={"id": "one", "title": "One", "outcome": "Done",
+                                    "acceptance_criterion": "Accepted", "beneficiaries": ["users"],
+                                    "responsible": "human:alice", "execution_project": "acme"})
+        definition = roadmap_projects._definition(canon, card, Counter({"one": 1}))
+        self.assertEqual(definition["execution_project"], "acme")
+        card.data["execution_project"] = ["acme"]
+        with self.assertRaises(ValueError):
+            roadmap_projects._definition(canon, card, Counter({"one": 1}))
+
+    def test_explicit_empty_selection_disables_host_fallback(self):
+        app = SimpleNamespace(id="acme", valid=True,
+                              fiche=SimpleNamespace(data={"roadmap_projects": []}))
+        cfg = SimpleNamespace(project_planning={"acme": {"roadmap_project": "acme/old"}})
+        selected, errors, legacy = plan._roadmap_projects(
+            "db", cfg, "acme", [SimpleNamespace(applications=[app])])
+        self.assertEqual((selected, errors, legacy), ([], [], False))
+
+    def test_unreadable_selection_does_not_fall_back(self):
+        cfg = SimpleNamespace(project_planning={"acme": {"roadmap_project": "acme/old"}})
+        with patch("ameesh.roadmap_projects.list_definitions", side_effect=RuntimeError("offline")):
+            selected, errors, legacy = plan._roadmap_projects("db", cfg, "acme", [])
+        self.assertEqual(selected, [])
+        self.assertIn("offline", errors[0])
+        self.assertFalse(legacy)
+
     def test_live_members_packages_reference_and_roadmap_are_read(self):
         rows = [dict(id=1, type="evolution", change_size="m",
                      estimate_minutes=60, created_ts=1, app="acme/repo",
@@ -321,6 +385,7 @@ class ProjectSnapshotTest(unittest.TestCase):
         with patch("ameesh.storage.of", return_value=store), \
                 patch("ameesh.work_dependencies.links", return_value={}), \
                 patch("ameesh.estimates.report", return_value={"lots": []}), \
+                patch("ameesh.roadmap_projects.list_definitions", return_value=[]), \
                 patch("ameesh.roadmap_projects.get_definition",
                       return_value={"revision": "canon:projects/snap.md@abc"}), \
                 patch("ameesh.roadmap_project_lifecycle.read",
@@ -339,6 +404,7 @@ class ProjectSnapshotTest(unittest.TestCase):
         self.assertEqual(data["reference"]["schema"], "ameesh-estimate-reference/1")
         self.assertEqual(data["reference_meta"]["id"], 12)
         self.assertEqual(data["roadmap"]["version"], 2)
+        self.assertIn("roadmap-host-fallback", {w["code"] for w in out["warnings"]})
         self.assertEqual(out["reference"]["published"], True)
         self.assertEqual([row["id"] for row in out["milestones"]], ["phase-1"])
         self.assertEqual(len(out["proposals"]), 1)

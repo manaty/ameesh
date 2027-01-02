@@ -401,6 +401,13 @@ TURN_HARD_MARGIN_RATIO = 0.5
 #: #7008 : pas de sondage de la borne dure (le moniteur dort jusqu'à elle,
 #: puis revérifie le temps gelé par la garde de l'hôte)
 TURN_HARD_POLL_S = 30.0
+#: #11740 : une réponse finie (`result`) dont le harnais reste ouvert sur un
+#: travail de fond ne retient plus le courrier. Un humain ou un urgent attend
+#: au plus `ANSWERED_HUMAN_S` après la réponse ; le courrier ordinaire,
+#: `ANSWERED_MAIL_S` (le travail de fond court a le temps de finir).
+ANSWERED_HUMAN_S = 60.0
+ANSWERED_MAIL_S = 600.0
+ANSWERED_POLL_S = 15.0
 #: L77/B8 : barrière de steer. Le pilote borne une requête `turn/steer` à
 #: `resident.CONTROL_TIMEOUT` (15 s), avec une attente préalable possible du
 #: `turn/start` : la fin de tour attend le steer en cours au-delà de la simple
@@ -1222,6 +1229,11 @@ class AgentWorker(threading.Thread):
         self._turn_close_observation: dict | None = None
         #: #7008 : raison de la clôture dure du tour en cours (borne hors flux)
         self._turn_hard_closed: str | None = None
+        #: #11740 : instant (monotone) de la réponse finie du tour en cours,
+        #: None tant que le modèle travaille ; et raison de la clôture quand
+        #: du courrier attendait derrière un travail de fond
+        self._answer_done: float | None = None
+        self._answered_closed: str | None = None
         #: #6961 : prochaine relecture du plafond dur du compte pendant le
         #: tour en vol (epoch) ; remise à zéro au départ de chaque tour.
         self._account_ceiling_next: float = 0.0
@@ -3078,6 +3090,53 @@ class AgentWorker(threading.Thread):
         # n'a pas de `Popen` publié : seul l'arrêt dur le tue.
         self.stop_group_now("turn closed: %s" % raison, hard=resident)
         log_async("[%s] %s: harness group stopped" % (self.name, raison))
+
+    def _answered_mail_due(self, served: set) -> str:
+        """#11740 : le courrier qui attend derrière une réponse finie, ou ''."""
+        fini = self._answer_done
+        if fini is None:
+            return ""
+        attente = time.monotonic() - fini
+        if attente < min(ANSWERED_HUMAN_S, ANSWERED_MAIL_S):
+            return ""
+        rows = [row for row in self._live_mail(mail.unread_active(self.db, self.name))
+                if str(row.get("id")) not in served]
+        presse = [row for row in rows if self._from_human(row) or mail.is_urgent(row)]
+        if presse and attente >= ANSWERED_HUMAN_S:
+            return "%d human or urgent message(s)" % len(presse)
+        if rows and attente >= ANSWERED_MAIL_S:
+            return "%d message(s)" % len(rows)
+        return ""
+
+    def _answered_mail_monitor(self, done: threading.Event, served: set) -> None:
+        """#11740 : livre le courrier quand la réponse est finie.
+
+        `claude -p` reste ouvert après son `result` tant qu'un shell de fond
+        tourne. Le tour restait « running » et rien n'était remis : le
+        01/01/2027, bureau a fini à 19:31Z et n'a lu la signature d'une prod
+        qu'à 20:14Z, derrière un script qui attendait un courrier déjà arrivé.
+        Le harnais seul est arrêté, comme à un point sûr : le travail de fond
+        survivant garde son délai de grâce, et le tour est soldé comme fini.
+        """
+        while not done.wait(ANSWERED_POLL_S):
+            try:
+                attend = self._answered_mail_due(served)
+            except Exception as exc:  # noqa: BLE001 — relu au passage suivant
+                log_async("[%s] mail behind a finished answer not read (%s)"
+                          % (self.name, " ".join(str(exc).split())[:160]))
+                continue
+            # le modèle a pu reprendre (fin du travail de fond) pendant la lecture
+            fini = self._answer_done
+            if not attend or fini is None or done.is_set():
+                continue
+            with self.lock:
+                if self.proc is None:
+                    continue  # résident, ou harnais déjà moissonné
+            raison = ("answer finished %ds ago, background work still running, "
+                      "%s waiting" % (time.monotonic() - fini, attend))
+            self._answered_closed = raison
+            self.stop_group_now(raison, group=False)
+            return
 
     def _audit_deadline_monitor(self, done: threading.Event, deadline: float) -> None:
         """L234 : échéance monotone indépendante du flux et de la base.
@@ -13254,6 +13313,11 @@ class AgentWorker(threading.Thread):
             threading.Thread(target=self._turn_hard_cap_monitor,
                              args=(preempt_done, started, borne_dure),
                              daemon=True, name="turn-hard-cap").start()
+        self._answer_done = None
+        self._answered_closed = None
+        threading.Thread(target=self._answered_mail_monitor,
+                         args=(preempt_done, {str(i) for i in spec.get("ids") or ()}),
+                         daemon=True, name="answered-mail").start()
         provider_broker = None
         try:
             from . import dsh_provider
@@ -13518,6 +13582,11 @@ class AgentWorker(threading.Thread):
                         if not plafonne:
                             self._keep_summary_display(text)
                     if "final" in parsed:
+                        self._answer_done = time.monotonic()  # #11740
+                    elif any(cle in parsed for cle in (
+                            "session", "model_message", "call_usage", "safe_point")):
+                        self._answer_done = None  # le modèle a repris
+                    if "final" in parsed:
                         self.last_final = adapters.bound_final(str(parsed["final"] or ""))
                     if parsed.get("safe_point") and not clos and self.host_yield is None \
                             and self.runner.gate_holds():
@@ -13655,6 +13724,13 @@ class AgentWorker(threading.Thread):
                         else:
                             background_handles[pid] = handle
                 result_code = proc.wait()
+                if self._answered_closed is not None and not clos:
+                    if self._answer_done is not None:
+                        result_code = 0  # #11740 : la réponse était complète
+                    else:
+                        # le modèle reprenait à l'instant de l'arrêt : suite
+                        # au tour suivant, comme une clôture de plafond
+                        clos, cloture = True, self._answered_closed
             else:
                 result_code, erreur_resident, session_resident, fin_resident = \
                     self._resident_result(

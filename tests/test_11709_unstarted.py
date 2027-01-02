@@ -585,6 +585,25 @@ class UnstartedStorageTest(PgTestCase):
             for thread in (reader_thread, writer_thread):
                 if thread.is_alive():
                     thread.join(30)
+    def test_lock_reread_of_waits_matches_the_sweep_prefilter(self):
+        # #11748 : décisions et paquet ne sont ni tus (`decisions=()`) ni
+        # interdits (`packets=False`) sous le verrou : la relecture passe à
+        # `planned_waits.read` les mêmes options que le préfiltre.
+        from ameesh import planned_waits
+        self.agent("a1")
+        ident = self.lot("options")
+        calls = []
+        original = planned_waits.read
+
+        def spy(db, rows, **kw):
+            calls.append(dict(kw, now=None))
+            return original(db, rows, **kw)
+
+        with mock.patch.object(planned_waits, "read", spy):
+            out = unstarted.sweep(self.cfg, self.db, now=self.now)
+        self.assertEqual({int(r["item"]["id"]) for r in out}, {ident})
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], calls[1])
 
     def test_sweep_revalidates_agent_hold_and_dependency_after_its_read(self):
         original_get = work.get

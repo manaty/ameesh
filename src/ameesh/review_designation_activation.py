@@ -291,6 +291,10 @@ class Inputs:
     #: la tête exacte de ce gel, ou None. Seule une sortie `applies` lève
     #: l'impossibilité #10671 au gel et à la désignation.
     provenance_exit: Optional[dict] = None
+    #: #11731 point 3 : famille du harnais déclaré de chaque auteur (nom en
+    #: minuscules), lue au registre ; la désignation dit dès le gel l'auteur
+    #: qui a écrit sous une autre famille (emprunt de forfait #11298).
+    own_families: dict = field(default_factory=dict)
     #: #3948 : marques de charge illisibles, lues avec les entrées. La note
     #: est écrite dans la transaction du gel (hors de la lecture préalable),
     #: pour ne pas séparer un diagnostic de son gel.
@@ -2624,8 +2628,15 @@ def prepare(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
     provenance_exit = _provenance_exit(cfg, db, int(lot), freeze, frozen_sha,
                                        repo, authors, correctors,
                                        global_families)
+    from . import review_lot
+    names = {str(row.get("name") or "").strip().lower() for row in authors}
+    own_families = {
+        str(row.get("name") or "").strip().lower():
+            review_lot.family_of(str(row.get("harness") or ""), families)
+        for row in listing
+        if str(row.get("name") or "").strip().lower() in names}
     return Inputs(item=item, freeze=freeze, repo=repo, base=start, paths=paths,
-                  target_tip=read_target,
+                  target_tip=read_target, own_families=own_families,
                   commits=commits, policy=policy, authors=authors,
                   unknown_authors=unknown, correctors=correctors,
                   candidates=candidates, notify=notify,
@@ -4204,7 +4215,8 @@ def _selection(inputs: Inputs, port, *, force: bool = False,
         production_floor=inputs.policy.production_floor,
         excluded_families=getattr(inputs, "excluded_families", ()),
         unproductive=getattr(inputs, "unproductive", ()),
-        provenance_exit=exit_applies(inputs))
+        provenance_exit=exit_applies(inputs),
+        own_families=getattr(inputs, "own_families", None))
 
 
 def carried_plan(cfg, db, lot: int, sha: str, *,
