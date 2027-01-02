@@ -472,3 +472,20 @@ class EnrollCommandOperationsTest(unittest.TestCase):
         self.assertIn("mandate-set", ask.call_args.kwargs["question"])
         with self.assertRaises(dd.DeviceError):
             self.run_cmd(["--operations", "prod-deploy"])
+
+
+class NotAfterJcsTest(unittest.TestCase):
+    """not_after lu en base (numeric -> float) : clair haché en JCS."""
+
+    def test_integral_not_after_is_an_integer_in_the_content(self):
+        from ameesh import mandates
+        from ameesh.modules.nexlink import mandate_relay as relay
+        row = {"state": "actif", "families": ["courante"], "seq": 3,
+               "not_after": 1767225600.0, "applied_ts": 1767139200.5}
+        snap = mandates._state_snapshot("human:x", row, ("courante",))
+        self.assertIs(type(snap["not_after"]), int)
+        self.assertIn(b'"not_after":1767225600,', relay._content_json(
+            relay.state_content(snap)))
+        row["not_after"] = 1767225600.25
+        self.assertEqual(mandates._state_snapshot(
+            "human:x", row, ("courante",))["not_after"], 1767225600.25)

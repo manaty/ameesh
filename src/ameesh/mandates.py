@@ -19,7 +19,9 @@ opération `mandate-set` nommée par le canon sur la clé) :
 * `state_snapshot` rend l'état effectif complet (familles retenues, familles
   permises par le canon, `seq`) publié scellé à l'owner (#11865,
   `mandate_relay.state_envelope`) ; un refus `stale_seq` porte ce même état
-  courant pour que l'appareil relise le `seq` et en choisisse un supérieur.
+  courant comme indice non authentifié (transmis en clair par le hub) pour
+  que l'appareil relise le `seq` et en choisisse un supérieur : l'enveloppe
+  scellée `mandate-state` reste l'autorité.
 """
 from __future__ import annotations
 
@@ -59,7 +61,8 @@ class MandateError(ValueError):
     def __init__(self, code: str, reason: str, *, current: dict | None = None):
         super().__init__(reason)
         self.code = code
-        #: état courant (champs publics) quand un refus `stale_seq` le rapporte
+        #: état courant (champs publics), indice non authentifié, quand un
+        #: refus `stale_seq` le rapporte ; l'enveloppe scellée fait autorité
         self.current = current
 
 
@@ -95,6 +98,15 @@ def public_state(snapshot: dict) -> dict:
     return {key: snapshot[key] for key in PUBLIC_STATE_FIELDS}
 
 
+def _epoch(value):
+    """`not_after` lu en base (numeric -> float) rendu entier s'il l'est : le
+    clair scellé est haché en JCS (`1767225600`, jamais `1767225600.0`)."""
+    if value is None:
+        return None
+    number = float(value)
+    return int(number) if number.is_integer() else number
+
+
 def _state_snapshot(approver: str, row: dict | None, allowed: tuple[str, ...]) -> dict:
     """L'état effectif depuis la ligne courante `row` (ou None : canon seul),
     avec `occurred_ts` l'instant d'application (0.0 sans mandat inscrit) :
@@ -108,7 +120,7 @@ def _state_snapshot(approver: str, row: dict | None, allowed: tuple[str, ...]) -
         raise MandateError(UNREADABLE, "mandate state unreadable (seq %s)" % row.get("seq"))
     return {"approver": approver, "state": row["state"],
             "families": [f for f in families if f in allowed],
-            "not_after": row.get("not_after"), "seq": int(row["seq"]),
+            "not_after": _epoch(row.get("not_after")), "seq": int(row["seq"]),
             "canon_families": list(allowed),
             "occurred_ts": float(row.get("applied_ts") or 0.0)}
 

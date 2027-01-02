@@ -89,7 +89,10 @@ Un réglage refusé ``stale_seq`` rapporte en plus l'état courant dans son
 accusé : ``{"result": "refused", "code": "stale_seq", "seq": null,
 "current": {"approver", "state", "families", "not_after", "seq",
 "canon_families"}}`` — l'appareil relit le ``seq`` courant et propose un
-``seq`` strictement supérieur, sans écraser un changement concurrent.
+``seq`` strictement supérieur, sans écraser un changement concurrent. Ce
+``current`` part en clair par le hub et n'est pas authentifié : c'est un
+indice, l'appareil fait autorité de l'enveloppe scellée ``mandate-state``
+(``open_state``) pour afficher l'état.
 """
 from __future__ import annotations
 
