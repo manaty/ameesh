@@ -1901,8 +1901,8 @@ def add_parsers(work_sub, func) -> None:
 def _command_project(cfg, db, args) -> str:
     """Projet de la commande : `--project`, sinon l'application du lot (#11783).
 
-    Un lot Nexlink validé depuis un hôte dont le projet par défaut est ameesh
-    lisait le bloc `ameesh` du canon (mauvais hôtes, mauvais plan) sans que
+    Un lot d'un autre projet validé depuis un hôte dont le projet par défaut
+    est ameesh lisait le bloc `ameesh` du canon (mauvais hôtes, mauvais plan) sans que
     personne ait passé `--project`. Le projet explicite reste prioritaire ;
     à défaut, l'application du lot, puis le projet de l'hôte, puis la
     convention historique `ameesh`."""
