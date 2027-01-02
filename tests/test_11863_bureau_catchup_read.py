@@ -64,9 +64,30 @@ class QueryTest(unittest.TestCase):
                                return_value=(0, rows, b"")) as child:
             self.assertEqual(h.select_release(
                 h.query_attestations(Path("/etc/x.json"))).sha, A)
-        env = child.call_args.kwargs["env"]
-        self.assertEqual(env["HOME"], str(h.ADAPTER_HOME))
-        self.assertEqual(env["AMEESH_CONFIG"], "/etc/x.json")
+        argv = child.call_args.args[0]
+        self.assertEqual(argv[:5], ["/usr/sbin/runuser", "-u",
+                                    h.ADAPTER_USER, "--", "/usr/bin/env"])
+        self.assertIn("HOME=" + str(h.ADAPTER_HOME), argv)
+        self.assertIn("AMEESH_CONFIG=/etc/x.json", argv)
+
+    def test_launched_process_sees_the_adapter_home_whatever_runuser_sets(self):
+        # runuser resets HOME to the target's passwd home: run the command it
+        # executes after "--" under a foreign HOME, as runuser would, and
+        # read what the Python process actually receives.
+        with mock.patch.object(h, "run_child",
+                               return_value=(0, b"[]", b"")) as child:
+            h.query_attestations(Path("/etc/x.json"))
+        argv = list(child.call_args.args[0])
+        tail = argv[argv.index("--") + 1:]
+        py = tail.index(str(h.ADAPTER_BASE / "venv/bin/python"))
+        tail[py] = sys.executable
+        tail[-1] = ("import json, os; print(json.dumps("
+                    "[os.environ.get('HOME'), os.environ.get('AMEESH_CONFIG')]))")
+        out = subprocess.run(tail, env={"PATH": "/usr/bin:/bin",
+                                        "HOME": "/home/ameesh-vmadapter"},
+                             capture_output=True, timeout=60, check=True)
+        self.assertEqual(json.loads(out.stdout),
+                         [str(h.ADAPTER_HOME), "/etc/x.json"])
 
     def test_failure_names_the_class_never_the_output(self):
         cases = [

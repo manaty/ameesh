@@ -435,13 +435,14 @@ def query_attestations(config_path):
         "                'data': data})\n"
         "print(json.dumps(out, sort_keys=True, default=str))\n"
     )
-    env = dict(ENV)
-    env['AMEESH_CONFIG'] = str(config_path)
-    env['HOME'] = str(ADAPTER_HOME)
+    # runuser resets HOME to the target's passwd home, so HOME and the
+    # config path are set by /usr/bin/env after the switch (#11863).
     python = ADAPTER_BASE / 'venv/bin/python'
-    code, out, _err = run_child(['/usr/sbin/runuser', '-u', ADAPTER_USER, '--',
-                                str(python), '-I', '-c', script], cwd='/',
-                                env=env, timeout=120)
+    argv = ['/usr/sbin/runuser', '-u', ADAPTER_USER, '--', '/usr/bin/env',
+            'HOME=' + str(ADAPTER_HOME),
+            'AMEESH_CONFIG=' + str(config_path),
+            str(python), '-I', '-c', script]
+    code, out, _err = run_child(argv, cwd='/', env=dict(ENV), timeout=120)
     if code != 0:
         raise Refused('active release unreadable: ' + read_failure(code, out))
     if len(out) > MAX_DB_OUTPUT:
