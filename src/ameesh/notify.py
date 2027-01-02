@@ -4466,16 +4466,32 @@ class Notifier:
         if self._hold_tripped():
             return
         from . import backlog, planned_waits
+        refusals = []
         try:
             # #7940 N2 : une seule lecture des routes humaines pour la passe.
             with planned_waits.human_routes_cache():
                 taken = backlog.auto_take(self.cfg, db, now=now, alerts=current,
-                                          dry_run=self.dry_run, **self.take)
+                                          dry_run=self.dry_run, refusals=refusals,
+                                          **self.take)
         except db_mod.DbError:
             raise
         except Exception as exc:     # la prise ne fait jamais tomber les alertes
             self.log("auto-take failed: %s" % _clean(exc, 200))
             return
+        if refusals:
+            # #11795 : paquet installé incompatible avec `requires_ameesh` du
+            # canon — motif visible, une ligne par changement.
+            message = "auto-take refused: %s" % refusals[0].get(
+                "detail", "version incompatible")
+            if message != getattr(self, "_take_refusal_message", ""):
+                self.log(message)
+                self._take_refusal_message = message
+        else:
+            previous = getattr(self, "_take_refusal_message", "")
+            if isinstance(previous, str) and previous:
+                self.log("auto-take allowed: installed ameesh satisfies "
+                         "canon requires_ameesh")
+                self._take_refusal_message = ""
         for take in taken:
             item = take["item"]
             entry = {"alert": {"type": "auto_take", "agent": take["agent"],

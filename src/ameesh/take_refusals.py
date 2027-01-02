@@ -53,7 +53,7 @@ STARTABLE_REASONS = ("asleep", "busy", "cap", "budget", "host", "ready", "unknow
 #: raisons qui nomment un blocage du lot, pas un manque de preneur
 BLOCKED_REASONS = ("external", "hold", "prerequisite", "scheduled", "footprint",
                    "decision", "reserved", "returned", "team", "capability", "family",
-                   "sensitive", "split", "not_queued", "roadmap")
+                   "sensitive", "split", "not_queued", "roadmap", "version")
 
 _LABELS = {
     "external": "réservé à un exécutant externe",
@@ -71,6 +71,7 @@ _LABELS = {
     "split": "lot de découpage (geste du pilote)",
     "not_queued": "lot en cours non rendu à la file",
     "roadmap": "un lot de roadmap de l'équipe passe avant",
+    "version": "version d'ameesh incompatible avec requires_ameesh",
     "asleep": "agents éligibles endormis",
     "busy": "agents éligibles occupés",
     "cap": "plafond de lots en vol atteint",
@@ -169,6 +170,13 @@ class _Context:
         self._budget = None
         self._budget_read = False
         self._blocked_hosts = None
+        #: #11795 : paquet ameesh incompatible avec le canon (`requires_ameesh`)
+        #: — refus global de toute attribution, lu une fois par passe.
+        try:
+            from . import compatibility
+            self.version_refusal = compatibility.refusal(cfg)
+        except Exception:  # noqa: BLE001 - un canon illisible ne devine pas
+            self.version_refusal = None
         #: une fiche de registre par agent, pas une par (élément, agent) :
         #: le journal d'une passe lit les mêmes fiches pour chaque élément.
         self._agents: dict[str, dict] = {}
@@ -270,6 +278,12 @@ def _reason(ctx: _Context, item: dict, kind: str, holds, waits, footprint) -> tu
     """`(raison, détail, éligibles, endormis)` pour un élément."""
     from . import file_decoupage, review_lot
     ident = int(item["id"])
+    # #11795 : un paquet installé qui ne satisfait pas `requires_ameesh` du
+    # canon refuse toute attribution, avec le motif lisible ici.
+    if ctx.version_refusal:
+        detail = str(ctx.version_refusal.get("detail") or
+                     "paquet ameesh incompatible avec requires_ameesh")
+        return ("version", detail, [], [])
     if kind == "lot":
         if (item.get("state") == lifecycle.IN_PROGRESS
                 and not item.get("returned_to_queue")):

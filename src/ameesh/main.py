@@ -58,6 +58,9 @@
         | unset [--per-hour] [--per-day] [--agent A]
         mesh budget caps, stored in the database, reloaded live (L70);
   ameesh canon check|show|sync          OKF canon: validation, cards, registry;
+  ameesh capabilities [--json]          #11795 : version, SHA, capacités et
+        schémas publiés du paquet ameesh installé (ameesh-capabilities/1,
+        lecture seule sans base) ;
   ameesh carte dispatch [--repo R] [--project P] [--branch B] [--manuel]
         [--dry-run] [--json]
         dispatch carte.yml (planifie=true) to measure the impact map in its
@@ -431,6 +434,8 @@ MESH_COMMANDS = (
     "reservations",
     # #8338 : barème effectif, lecture publique (`ameesh prices`)
     "prices",
+    # #11795 : identité et capacités publiées (`ameesh capabilities`)
+    "capabilities",
     # L131 : suites lourdes plafonnées par hôte (`ameesh heavy -- <commande>`)
     "heavy",
     # L161c (#744) : la CI lue par `ameesh ci status <lot>` — le parseur existait

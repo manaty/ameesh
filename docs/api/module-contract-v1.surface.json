@@ -37,6 +37,7 @@
     "ameesh reservations": ["--account", "--agent", "--help", "--json", "--limit", "--state"],
     "ameesh budget account": ["--help", "--json"],
     "ameesh prices": ["--help", "--json"],
+    "ameesh capabilities": ["--help", "--json"],
     "ameesh list": ["--help", "--json"],
     "ameesh show": ["--help", "--json"],
     "ameesh migrate": ["--additive-only", "--allow-live-executors", "--dry-run", "--help", "--json"],
