@@ -92,6 +92,13 @@ UNIT = 'ameesh-runner-agent@bureau.service'
 ADAPTER_BASE = Path('/opt/ameesh-vm-adapter')
 ADAPTER_HELPER = Path('/usr/local/sbin/ameesh-vm-adapter-catchup')
 ENV_FILE = Path('/etc/ameesh-vm-adapter/database.env')
+#: #11863: the adapter service's own HOME (drop-in compte-propre.conf); the
+#: journal read runs with it so libpq finds the same passfile or service file
+#: as the worker, never root's home.
+ADAPTER_HOME = Path('/var/lib/ameesh-vm-adapter')
+#: #11863: the journal read reports only its exception class, never a message
+#: that could carry connection details.
+ERROR_CLASS = re.compile(r'[A-Za-z_][A-Za-z0-9_.]{0,79}\Z')
 
 #: The three fixed root copies replaced by the adapter catch-up helper,
 #: their path relative to the adapter base and their source path in the
@@ -316,8 +323,10 @@ def env_config_path(path=ENV_FILE):
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, 'rb') as stream:
             info = os.fstat(stream.fileno())
+            # #11863: the file carries only a path, no secret; a group or
+            # other reader (0640, usual under /etc) is harmless, a writer is not.
             if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, adapter_uid)
-                    or info.st_mode & 0o077 or info.st_size > 65536):
+                    or info.st_mode & 0o022 or info.st_size > 65536):
                 raise Refused('database.env unsafe')
             data = stream.read(65537)
         if len(data) > 65536:
@@ -383,20 +392,37 @@ def select_release(rows):
     return best
 
 
+def read_failure(code, out):
+    """#11863: a bounded, secret-free reason for a failed journal read."""
+    if code == 124:
+        return 'timeout'
+    try:
+        error = json.loads(out.decode('utf-8')).get('error')
+    except (ValueError, UnicodeDecodeError, AttributeError):
+        error = None
+    if isinstance(error, str) and ERROR_CLASS.fullmatch(error):
+        return error
+    return 'exit %d' % code
+
+
 def query_attestations(config_path):
     """Read recent staging attestations through the adapter venv (read-only)."""
     script = (
-        "import json\n"
-        "from ameesh import config, db\n"
-        "cfg = config.load()\n"
-        "conn = db.open_db(cfg)\n"
+        "import json, sys\n"
         "try:\n"
-        "    rows = conn.query(\n"
-        "        \"select id, data, extract(epoch from created_at)::float8 as ts \"\n"
-        "        \"from ameesh_staging_attestations \"\n"
-        "        \"where type = 'staging.attested' order by id desc limit 60\")\n"
-        "finally:\n"
-        "    conn.close()\n"
+        "    from ameesh import config, db\n"
+        "    cfg = config.load()\n"
+        "    conn = db.open_db(cfg)\n"
+        "    try:\n"
+        "        rows = conn.query(\n"
+        "            \"select id, data, extract(epoch from created_at)::float8 as ts \"\n"
+        "            \"from ameesh_staging_attestations \"\n"
+        "            \"where type = 'staging.attested' order by id desc limit 60\")\n"
+        "    finally:\n"
+        "        conn.close()\n"
+        "except Exception as exc:\n"
+        "    print(json.dumps({'error': type(exc).__name__}))\n"
+        "    sys.exit(2)\n"
         "out = []\n"
         "for row in rows:\n"
         "    data = row.get('data')\n"
@@ -409,13 +435,17 @@ def query_attestations(config_path):
         "                'data': data})\n"
         "print(json.dumps(out, sort_keys=True, default=str))\n"
     )
-    env = dict(ENV)
-    env['AMEESH_CONFIG'] = str(config_path)
+    # runuser resets HOME to the target's passwd home, so HOME and the
+    # config path are set by /usr/bin/env after the switch (#11863).
     python = ADAPTER_BASE / 'venv/bin/python'
-    code, out, _err = run_child(['/usr/sbin/runuser', '-u', ADAPTER_USER, '--',
-                                str(python), '-I', '-c', script], cwd='/',
-                                env=env, timeout=120)
-    if code != 0 or len(out) > MAX_DB_OUTPUT:
+    argv = ['/usr/sbin/runuser', '-u', ADAPTER_USER, '--', '/usr/bin/env',
+            'HOME=' + str(ADAPTER_HOME),
+            'AMEESH_CONFIG=' + str(config_path),
+            str(python), '-I', '-c', script]
+    code, out, _err = run_child(argv, cwd='/', env=dict(ENV), timeout=120)
+    if code != 0:
+        raise Refused('active release unreadable: ' + read_failure(code, out))
+    if len(out) > MAX_DB_OUTPUT:
         raise Refused('active release unreadable')
     try:
         rows = json.loads(out.decode('utf-8'))

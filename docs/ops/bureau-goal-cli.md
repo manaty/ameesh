@@ -324,6 +324,25 @@ Le helper utilise `/etc/ameesh-vm-adapter/database.env` (même connexion
 opérateur que le worker) et `/opt/ameesh-vm-adapter/venv` pour la lecture en
 base ; il n'ajoute aucun droit SQL ni sudo.
 
+### Reposer le helper après un correctif (bureau, root sur bureau-goal)
+
+La minuterie exécute la copie root `/usr/local/sbin/ameesh-bureau-goal-catchup`
+: un correctif du helper (ex. #11863) ne part pas avec le staging. Après la
+fusion, depuis un clone d'ameesh à la version qui le contient, le bureau relève
+d'abord le dernier passage (diagnostic), repose la copie, puis joue un passage :
+
+```sh
+journalctl -u ameesh-bureau-goal-catchup -n 5 --no-pager   # detail avant repose
+install -m 0755 -o root -g root deploy/bureau/rattrapage-bureau-goal.py \
+  /usr/local/sbin/ameesh-bureau-goal-catchup
+systemctl start ameesh-bureau-goal-catchup.service
+journalctl -u ameesh-bureau-goal-catchup -n 5 --no-pager   # ok / a-jour attendu
+```
+
+Les unités ne changent pas (pas de `daemon-reload`). Si le passage reste en
+`sante-non-concluante`, son `detail` nomme désormais la classe de l'échec de
+lecture (#11863) : la noter au lot, sans reposer autre chose.
+
 Retour arrière : `systemctl disable --now ameesh-bureau-goal-catchup.timer`,
 retirer les deux unités de `/etc/systemd/system/` et
 `/usr/local/sbin/ameesh-bureau-goal-catchup`, puis `systemctl daemon-reload`.
