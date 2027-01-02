@@ -61,7 +61,9 @@ def lagging(text: str, versions: dict[str, list]) -> tuple[dict, list]:
                        for key in mechanics.unknown_to(text, version)})
         if keys:
             behind[host] = (min(parsed, key=version_tuple), keys)
-        elif not seen or len(parsed) < len(seen):
+        # Indépendant du retard : une session de version inconnue ne prouve
+        # rien pour les clés que les versions connues acceptent.
+        if not seen or len(parsed) < len(seen):
             unknown.append(host)
     return behind, unknown
 

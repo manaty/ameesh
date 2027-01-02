@@ -202,6 +202,25 @@ class FreezeTest(unittest.TestCase):
         self.assertIn("version unknown for enrolled host(s) pc-smichea", text)
         self.assertNotIn("vm", text)
 
+    def test_unknown_session_not_hidden_by_a_lagging_known_one(self):
+        # ancienne clé (2.60.13) déjà à la base, nouvelle clé (2.55.0) : la
+        # session 2.57.2 ne retient que l'ancienne, la session inconnue
+        # ne prouve rien pour la nouvelle
+        later = self.commit(CATCHUP.replace("projects: {}\n", """projects:
+  nexlink:
+    prod_request:
+      time: "17:00"
+      timezone: Asia/Manila
+"""))
+        text = self.refusal({"pc-smichea": ["2.57.2", "dev"]},
+                            base=self.head, head=later)
+        self.assertIn("version unknown for enrolled host(s) pc-smichea", text)
+        self.assertNotIn("runs 2.57.2", text)
+        behind, unknown = canon_host_versions.lagging(
+            CATCHUP, {"pc-smichea": ["2.57.2", "dev"]})
+        self.assertEqual(list(behind), ["pc-smichea"])
+        self.assertEqual(unknown, ["pc-smichea"])
+
     def test_unknown_version_without_new_key_passes(self):
         later = self.commit(CATCHUP.replace("9600", "7200"))
         self.assertEqual(self.refusal({"pc-smichea": []}, base=self.head, head=later), "")
