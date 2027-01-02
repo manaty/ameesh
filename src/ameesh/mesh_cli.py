@@ -2402,6 +2402,98 @@ def _show_unique_refs(db, args) -> int:
     return 0
 
 
+def _designate_after_freeze(cfg, db, args, row, sha: str, outcome: dict) -> dict:
+    """#11812 : le report puis la désignation différée d'un gel déjà écrit.
+
+    Le gel partage l'échéance d'auteurs de la commande (#11264) ; sur un hôte
+    chargé, les contrôles du gel peuvent l'épuiser avant la désignation, qui
+    restait alors `deferred` sans relecteur. Les balayages faits sont au cache
+    de l'hôte : la désignation est rejouée une fois sous une échéance neuve,
+    puis, si elle ne conclut toujours pas, confiée à la reprise de l'exécuteur
+    (`finish_deferred`, #5481), et la sortie le dit."""
+    from . import merge_queue, review_authors
+    initial = dict(outcome)
+    try:
+        result = _designate_after_freeze_once(cfg, db, args, row, sha, dict(initial))
+        sweep = review_authors.active_sweep()
+        if not (sweep is not None and sweep.tripped
+                and str(result.get("state") or "") in ("", "deferred", "unavailable")):
+            return result
+        tripped = "budget exhausted at %s" % sweep.tripped
+    except review_authors.SweepDeadline as exc:
+        tripped = str(exc)
+    print("review designation: %s; retried once on a fresh budget "
+          "(sweeps already done are cached)" % tripped, flush=True)
+    try:
+        with review_authors.sweep_deadline(
+                merge_queue.AUTHORS_SWEEP_BUDGET_S,
+                "work milestone #%s (designation)" % args.id) as sweep:
+            result = _designate_after_freeze_once(cfg, db, args, row, sha,
+                                                  dict(initial))
+            if not (sweep.tripped and str(result.get("state") or "")
+                    in ("", "deferred", "unavailable")):
+                return result
+            tripped = "budget exhausted at %s" % sweep.tripped
+    except review_authors.SweepDeadline as exc:
+        tripped = str(exc)
+    print("review pending: %s; the freeze is recorded and the runner resumes "
+          "the deferred designation (#5481)" % tripped, flush=True)
+    return {"state": "deferred", "deferred": True, "reviewers": [],
+            "freeze": {"id": int(row.get("id") or 0),
+                       "sha": str(row.get("sha") or "")}}
+
+
+def _designate_after_freeze_once(cfg, db, args, row, sha: str, outcome: dict) -> dict:
+    from . import review_designation_activation as activation
+    from . import verdict_carry
+    deferred = bool(outcome.get("deferred"))
+    carried = outcome.get("carry")
+    # #10579 : sans `--repo`, le dépôt où le gel a résolu sa tête.
+    carry_repo = verdict_carry._repo_path(
+        args.repo or outcome.get("carry_repo") or "") or None
+    if deferred or carried is None:
+        carried = verdict_carry.carry(cfg, db, args.id, repo=carry_repo)
+        outcome["carry"] = carried
+    if carried["result"] == "carried" and not outcome.get("reviewers"):
+        try:
+            shown = (activation.reviewers(cfg, db, args.id)
+                     .get("designation") or {})
+        except Exception:  # noqa: BLE001 - le gel est écrit
+            shown = {}
+        if shown:
+            outcome.clear()
+            outcome.update(shown)
+    if carried["result"] != "idle":
+        print(verdict_carry.describe(carried))
+    # #2487/#5481 : si le report refuse finalement, les sièges
+    # manquants sont désignés maintenant. Un plan de report encore
+    # complet (le report a échoué pour une autre raison) force la
+    # désignation réelle ; un plan partiel laisse `designate`
+    # écarter les verdicts déjà reportés. `busy`/`moved` ne sont
+    # pas des refus : un autre hôte porte le report ou le gel a
+    # bougé, la désignation attend.
+    failures = ("not-carried", "no-repository", "error", "idle")
+    partial = bool(carried.get("refused"))
+    if not outcome.get("same_head") and (
+            (deferred and (carried["result"] in failures or partial))
+            or (outcome.get("state") == "carried"
+                and (carried["result"] in failures or partial))):
+        plan = activation.carried_plan(cfg, db, args.id, sha,
+                                       repo=carry_repo)
+        force = bool(plan and not plan.get("refused"))
+        # #5481 : la reprise de l'exécuteur peut constater le même
+        # report refusé ; le bail du lot sérialise les deux gestes.
+        outcome = activation.designate_deferred(
+            cfg, db, args.id,
+            {"id": int(row.get("id") or 0),
+             "sha": str(row.get("sha") or ""),
+             "at_ts": row.get("at_ts")},
+            force=force)
+        print("review designation after the carry refused: %s"
+              % (outcome.get("state") or "?"))
+    return outcome
+
+
 def cmd_work(cfg: Config, args: argparse.Namespace) -> int:
     # #11264 : le gel CLI relit le canon une fois par contrôle et refait des
     # lecteurs d'objets isolés à chaque porte ; borné à la commande, le canon
@@ -4139,52 +4231,7 @@ def _cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                 # désignation seulement s'il refuse. Le report immédiat évite
                 # le `no-repository` d'un hôte sans réglage radar (branche
                 # `review/...` publiée) et les courriers avant preuve.
-                from . import verdict_carry
-                deferred = bool(outcome.get("deferred"))
-                carried = outcome.get("carry")
-                # #10579 : sans `--repo`, le dépôt où le gel a résolu sa tête.
-                carry_repo = verdict_carry._repo_path(
-                    args.repo or outcome.get("carry_repo") or "") or None
-                if deferred or carried is None:
-                    carried = verdict_carry.carry(cfg, db, args.id, repo=carry_repo)
-                    outcome["carry"] = carried
-                if carried["result"] == "carried" and not outcome.get("reviewers"):
-                    try:
-                        shown = (activation.reviewers(cfg, db, args.id)
-                                 .get("designation") or {})
-                    except Exception:  # noqa: BLE001 - le gel est écrit
-                        shown = {}
-                    if shown:
-                        outcome.clear()
-                        outcome.update(shown)
-                if carried["result"] != "idle":
-                    print(verdict_carry.describe(carried))
-                # #2487/#5481 : si le report refuse finalement, les sièges
-                # manquants sont désignés maintenant. Un plan de report encore
-                # complet (le report a échoué pour une autre raison) force la
-                # désignation réelle ; un plan partiel laisse `designate`
-                # écarter les verdicts déjà reportés. `busy`/`moved` ne sont
-                # pas des refus : un autre hôte porte le report ou le gel a
-                # bougé, la désignation attend.
-                failures = ("not-carried", "no-repository", "error", "idle")
-                partial = bool(carried.get("refused"))
-                if not outcome.get("same_head") and (
-                        (deferred and (carried["result"] in failures or partial))
-                        or (outcome.get("state") == "carried"
-                            and (carried["result"] in failures or partial))):
-                    plan = activation.carried_plan(cfg, db, args.id, sha,
-                                                   repo=carry_repo)
-                    force = bool(plan and not plan.get("refused"))
-                    # #5481 : la reprise de l'exécuteur peut constater le même
-                    # report refusé ; le bail du lot sérialise les deux gestes.
-                    outcome = activation.designate_deferred(
-                        cfg, db, args.id,
-                        {"id": int(row.get("id") or 0),
-                         "sha": str(row.get("sha") or ""),
-                         "at_ts": row.get("at_ts")},
-                        force=force)
-                    print("review designation after the carry refused: %s"
-                          % (outcome.get("state") or "?"))
+                outcome = _designate_after_freeze(cfg, db, args, row, sha, outcome)
             state = str(outcome.get("state") or "")
             if state == "designated":
                 print("reviewers: %s" % ", ".join(
