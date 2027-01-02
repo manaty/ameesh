@@ -20,9 +20,9 @@ canon les déclare :
 * `human-request` : un lot prêt dont la source nomme un humain
   (`human:<nom>`, « demande owner », « demande humaine ») ou qu'une décision
   signée d'un humain a tranché ;
-* `prod-request` (ancien nom `nexlink-daily-prod`) : la demande de prod
-  quotidienne du projet (`projects.<projet>.prod_request`) tombe dans les
-  `project_lead_hours` ; un paquet part avant elle ;
+* `prod-request` : la demande de prod quotidienne du projet
+  (`projects.<projet>.prod_request`) tombe dans les `project_lead_hours` ; un
+  paquet part avant elle ;
 * `max-wait` : le plus vieux lot prêt l'est depuis `max_wait_hours`.
 
 Un lot sans Project ne fait partir un paquet que par incident, demande humaine

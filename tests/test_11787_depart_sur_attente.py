@@ -94,9 +94,10 @@ class CanonTest(unittest.TestCase):
     def test_bloc_lu_alias_et_refus(self):
         value = {"mode": "named-wait", "max_wait_hours": 24, "project_lead_hours": 4,
                  "reasons": ["incident", "project-delivery", "human-request",
-                             "nexlink-daily-prod", "max-wait"]}
+                             "prod-request", "max-wait"]}
         self.assertEqual(mechanics._departure(value, "x"), RULES)
         for bad in ({**value, "mode": "cadence"}, {**value, "reasons": ["soon"]},
+                    {**value, "reasons": ["max-wait", "max-wait"]},
                     {**value, "reasons": []}, {**value, "max_wait_hours": 0},
                     {**value, "extra": 1}):
             with self.subTest(bad=bad), self.assertRaises(mechanics.MechanicsError):

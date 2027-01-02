@@ -78,8 +78,8 @@ mécanique, ce que l'outillage exécute sans agent :
   quatre seuils d'âge (secondes) des étapes de paquet ; bloc absent : `None`,
   la veille d'âge est désactivée, aucun seuil n'est supposé.
 - `packets.departure` (#11787, §11 bis, bloc optionnel) : `mode`
-  (`named-wait`), `reasons` (sous-ensemble de `DEPARTURE_REASONS`,
-  `nexlink-daily-prod` lu comme `prod-request`), `max_wait_hours` et
+  (`named-wait`), `reasons` (sous-ensemble de `DEPARTURE_REASONS`, aucun nom
+  propre à un projet), `max_wait_hours` et
   `project_lead_hours` (entiers positifs, défauts 24 et 4). Un paquet ne part
   que si une raison déclarée tient. Bloc absent : `None`, le composeur garde
   le départ dès qu'un lot est prêt ; aucune raison n'est supposée.
@@ -207,8 +207,6 @@ _DEPARTURE_KEYS = ("mode", "reasons", "max_wait_hours", "project_lead_hours")
 #: #11787 : les raisons de départ d'un paquet, dans l'ordre où elles sont lues
 DEPARTURE_REASONS = ("incident", "project-delivery", "human-request",
                      "prod-request", "max-wait")
-#: #11787 : l'ancien nom de `prod-request` au canon (PR manaty/home #405)
-DEPARTURE_ALIASES = {"nexlink-daily-prod": "prod-request"}
 DEPARTURE_MODES = ("named-wait",)
 #: #9861 : clés du bloc optionnel `release`
 _RELEASE_KEYS = ("trigger", "debounce_seconds")
@@ -1176,7 +1174,7 @@ def _departure(value, where: str) -> PacketDeparture:
         raise MechanicsError("%s.reasons: a non-empty list is required" % where)
     declared = set()
     for item in raw:
-        name = DEPARTURE_ALIASES.get(item, item)
+        name = item
         if name not in DEPARTURE_REASONS:
             raise MechanicsError("%s.reasons: unknown reason %r (one of %s)"
                                  % (where, item, ", ".join(DEPARTURE_REASONS)))
