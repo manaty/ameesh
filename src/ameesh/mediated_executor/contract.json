@@ -5534,7 +5534,9 @@
     "schedule_wake",
     "note_evidence",
     "note_with_wake",
-    "record_designation_mark"
+    "record_designation_mark",
+    "unstarted_lots",
+    "unassign_unstarted"
    ],
    "watches": [
     "delete",

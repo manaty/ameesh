@@ -92,6 +92,32 @@ class ActiveReleaseTest(unittest.TestCase):
                 h.parse_database_env(text)
 
 
+    def test_adapter_owned_config_and_unprivileged_query(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "database.env"
+            path.write_text("AMEESH_CONFIG=/etc/ameesh/config.json\n")
+            path.chmod(0o600)
+            account = mock.Mock(pw_uid=os.getuid())
+            rows = json.dumps([{"id": 1, "ts": 2, "data": {"sha": A}}]).encode()
+            with mock.patch.object(h.pwd, "getpwnam", return_value=account), \
+                    mock.patch.object(h, "run_child", return_value=(0, rows, b"")) as child:
+                self.assertEqual(h.read_active_release(env_file=path).sha, A)
+            self.assertEqual(child.call_args.args[0][:4],
+                             ["/usr/sbin/runuser", "-u", h.ADAPTER_USER, "--"])
+            path.write_text("AMEESH_CONFIG=/etc/ameesh/config.json\nLD_PRELOAD=evil\n")
+            with mock.patch.object(h.pwd, "getpwnam", return_value=account), \
+                    self.assertRaisesRegex(h.Refused, "unexpected entry"):
+                h.env_config_path(path)
+
+    def test_refusal_reason_is_reported_without_file_contents(self):
+        output = io.StringIO()
+        with mock.patch.object(h, "recover_restart_intent", return_value=(None, None)), \
+                mock.patch.object(h, "read_active_release", side_effect=h.Refused("database.env unexpected entry")), \
+                contextlib.redirect_stdout(output):
+            self.assertEqual(h.run_locked(), 3)
+        self.assertIn("database.env unexpected entry", output.getvalue())
+
+
 class AnchorTest(unittest.TestCase):
     """L'ancre est vérifiée contre la forge comme adapter-catchup.py."""
 
@@ -1500,8 +1526,7 @@ class InstallationFilesTest(unittest.TestCase):
                  ).read_text()
         self.assertIn("ExecStart=/usr/local/sbin/ameesh-bureau-goal-catchup",
                       service)
-        self.assertIn("EnvironmentFile=/etc/ameesh-vm-adapter/database.env",
-                      service)
+        self.assertNotIn("EnvironmentFile=", service)
         self.assertIn("OnUnitInactiveSec=60s", timer)
         self.assertIn("Unit=ameesh-bureau-goal-catchup.service", timer)
         self.assertIn("TimeoutStartSec=160min", service)

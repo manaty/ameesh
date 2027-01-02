@@ -204,7 +204,9 @@ class WorkActivityEquivalenceTest(support.PgTestCase):
             'id': 1023, 'state': 'build', 'assignee': 'a1',
             'type': 'evolution', 'planned_start': None, 'wake_ts': 1234.0,
             'wake_claim_ts': None, 'external_claim_session': None,
-            'updated_ts': 1.0, 'activity_ts': 1.0}])
+            'updated_ts': 1.0, 'activity_ts': 1.0,
+            'started_ts': None, 'assigned_ts': None, 'holder_ts': None,
+            'branch': None}])
         # Le repli reste réellement tronqué sur tous les états : ses 2 lignes
         # sont des clos, le lot ouvert n'y figure pas et `open` reste inconnu.
         # La projection complète, elle, connaît le décompte exact.

@@ -524,6 +524,8 @@ class ProgressPgTest(PgTestCase):
         registry.upsert(self.db, "a1", chantier="demo", harness="codex", host=self.cfg.host,
                         model="gpt-x")
         registry.upsert(self.db, "a2", chantier="autre", harness="deepseek", host="ailleurs")
+        # #11744 : un exécuteur vivant sur son hôte pour que a2 reste « idle »
+        registry.runner_seen(self.db, "ailleurs", "runner-test@ailleurs", ["a2"])
         registry.upsert(self.db, "a3", chantier="demo", harness="claude", host="ailleurs")
         registry.set_status(self.db, "a3", "blocked", status_text="budget : forfait")
         # R14 : un agent n'est réclamable qu'avec un responsable résolu

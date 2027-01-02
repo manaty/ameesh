@@ -221,6 +221,10 @@
         roadmap: dated commitments, proposals drawn from decisions,
         text Gantt (schema ameesh-roadmap/1, L96); planned dates of a
         task or a card: `ameesh work plan <id> --start DATE --end DATE --delivery DATE`;
+  ameesh plan-elements link <lot> <project>/<key> | unlink <lot>
+        | show --project P [--days 7] [--json]
+        #11734: typed lot → plan/<project>/ element link (checked against the
+        applied canon) and the elements in production (canon §4, §5);
   ameesh pod-admission [--set-ca] [--template FILE] [--cert FILE] [--key FILE]
         child-pod admission webhook: checks each pod against its
         `pod_requests` row and the frozen template (independent authority,
@@ -627,6 +631,11 @@ def _dispatch(argv: list[str] | None) -> int:
         # ouvert, aucune réparation.
         from . import repair_sweep
         return repair_sweep.main(rest)
+    if command in ("plan-elements", "plan_elements"):
+        # #11734 (A5 de #11705) : lien lot → élément de plan/<projet>/ et
+        # éléments passés en prod (canon §4, chiffre 1 du relevé du lundi).
+        from . import plan_elements
+        return plan_elements.main(rest)
     if command in ("model-report", "model_report"):
         # #6660 (étude #6650, M1) : rapport d'évaluation des modèles en lecture
         # seule ; fenêtre UTC fixe, cohortes séparées, inconnues déclarées ;

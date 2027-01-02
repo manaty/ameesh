@@ -600,6 +600,8 @@ class RoadmapPgTest(PgTestCase):
     def test_qui_avance_sur_quoi(self):
         registry.upsert(self.db, "w1", chantier="ameesh", harness="claude", host=self.cfg.host)
         self.db.execute("UPDATE agent_registry SET team = 'ameesh' WHERE name = 'w1'")
+        # #11744 : un exécuteur vivant sur l'hôte pour que w1 reste « idle »
+        registry.runner_seen(self.db, self.cfg.host, "runner-test@host", ["w1"])
         lot = self._lot(assignee="w1")
         work.move(self.db, lot["id"], "build", actor="w1")
         mail.send(self.db, "w1", "human:o", "Feuille de route : migration écrite.\nDétails…",
