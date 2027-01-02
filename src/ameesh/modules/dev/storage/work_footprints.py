@@ -162,6 +162,16 @@ def human_wait_expr(alias: str, ids=()) -> str:
             "      AND pk.state NOT IN " + _COMPLETED_SQL + "))")
 
 
+def released_expr(alias: str, ids=()) -> str:
+    """#11743 : le lot `alias` fait partie des occupants dont l'empreinte ne
+    retient plus (dormant en build, retenu, réveil daté non échu — la décision
+    est celle de `work_footprints.occupant_holds`, calculée en Python)."""
+    wanted = sorted({int(i) for i in ids or ()})
+    if not wanted:
+        return "false"
+    return "(" + alias + ".id IN (" + ", ".join(str(i) for i in wanted) + "))"
+
+
 def open_packet_members(db, ids) -> set[int]:
     """#7940 : les lots `ids` gelés dans un paquet ouvert (cible réservée, §12).
 
@@ -193,6 +203,8 @@ def overlap_rows_sql(alias: str, *, items: str = "work_items",
                      start_on: bool = False,
                      blocking_only: bool = False,
                      human_wait_ids=(),
+                     released_ids=(),
+                     auto_stack: bool = False,
                      ignore_dependents: bool = True,
                      chain=None) -> str:
     """Les paires (chemin du lot `alias`, chemin d'un lot occupant du même
@@ -223,7 +235,15 @@ def overlap_rows_sql(alias: str, *, items: str = "work_items",
             "       (SELECT m.sha FROM work_item_milestones m"
             "         WHERE m.work_item_id = o.id AND m.kind = 'frozen'"
             "         ORDER BY m.at DESC, m.id DESC LIMIT 1) AS other_frozen_sha,"
-            "       " + human_wait_expr("o", human_wait_ids) + " AS human_wait"
+            "       " + human_wait_expr("o", human_wait_ids) + " AS human_wait,"
+            # #11743 : faits datés de l'occupant, pour la décision unique
+            # `occupant_holds` (même règle que le SLO et la prise)
+            "       extract(epoch from o.wake_at)::float8 AS wake_ts,"
+            "       extract(epoch from o.branch_head_at)::float8 AS branch_head_ts,"
+            "       extract(epoch from o.started_at)::float8 AS started_ts,"
+            "       extract(epoch from o.updated_at)::float8 AS updated_ts,"
+            "       o.app AS app, o.type AS type, o.branch AS branch,"
+            "       coalesce(o.source, '') AS source"
             # #8051 : partir des lots occupants (`o`), puis de leurs seules
             # empreintes par la clé primaire `(work_item_id, source, path)`.
             # L'ancien ordre partait des empreintes (`theirs`) sans borne :
@@ -255,6 +275,14 @@ def overlap_rows_sql(alias: str, *, items: str = "work_items",
         # #7940 : la garde ne retient plus sur une attente humaine de plus de
         # 24 h ; l'affichage (`overlapping`) garde la ligne et son hold.
         rows += "   AND NOT " + human_wait_expr("o", human_wait_ids)
+        # #11743 : la même décision unique que le SLO et la prise libère les
+        # occupants dormants, retenus ou en réveil daté non échu.
+        rows += "   AND NOT " + released_expr("o", released_ids)
+        if auto_stack:
+            # #11743 (mesh-design 02/01) : un lot validé qui chevauche est
+            # empilé d'office par la prise/assign ; seul un occupant qa, build
+            # ou intake retient encore le démarrage.
+            rows += "   AND o.state <> '" + lifecycle.VALIDATED + "'"
     return rows
 
 
@@ -262,6 +290,8 @@ def overlap_exists_sql(alias: str, *, items: str = "work_items",
                        start_on: bool = False,
                        blocking_only: bool = False,
                        human_wait_ids=(),
+                       released_ids=(),
+                       auto_stack: bool = False,
                        ignore_dependents: bool = True,
                        chain=None) -> str:
     """Vrai si le lot `alias` chevauche un lot occupant de son dépôt.
@@ -275,7 +305,8 @@ def overlap_exists_sql(alias: str, *, items: str = "work_items",
     garde la paire visible pour l'affichage (#8524)."""
     return "EXISTS (" + overlap_rows_sql(
         alias, items=items, start_on=start_on, blocking_only=blocking_only,
-        human_wait_ids=human_wait_ids,
+        human_wait_ids=human_wait_ids, released_ids=released_ids,
+        auto_stack=auto_stack,
         ignore_dependents=ignore_dependents, chain=chain) + ")"
 
 
@@ -330,7 +361,9 @@ def cap_reached_sql(alias: str, *, items: str = "work_items") -> str:
 
 
 def held_sql(alias: str, *, start_on: bool = False,
-             human_wait_ids=(), items: str = "work_items", chain=None) -> str:
+             human_wait_ids=(), released_ids=(),
+             auto_stack: bool = True,
+             items: str = "work_items", chain=None) -> str:
     """Vrai si la garde retient le lot `alias` : son empreinte chevauche celle
     d'un lot occupant de son dépôt, ou le dépôt a atteint son plafond de lots
     en vol (#4818). Le prédicat commun de la prise, de l'attribution et du
@@ -339,6 +372,9 @@ def held_sql(alias: str, *, start_on: bool = False,
     #7940 : un occupant en attente humaine depuis plus de 24 h
     (`human_wait_ids`, lu par `planned_waits.human_waits`) ne retient plus
     (le chevauchement devient un avertissement journalisé).
+    #11743 : `released_ids` (décision unique `occupant_holds`) retire les
+    occupants dormants, en hold ou en réveil daté ; `auto_stack=True` retire
+    aussi les `validated`, que la prise/assign empile d'office par dépendance.
 
     `items` : la relation des lots candidats à l'occupation. Un appelant qui
     matérialise déjà les lots ouverts (`open_items`, `plan_open_items`) la
@@ -347,6 +383,8 @@ def held_sql(alias: str, *, start_on: bool = False,
     return ("(" + overlap_exists_sql(alias, items=items, start_on=start_on,
                                      blocking_only=True,
                                      human_wait_ids=human_wait_ids,
+                                     released_ids=released_ids,
+                                     auto_stack=auto_stack,
                                      chain=chain) + " OR "
             + cap_reached_sql(alias, items=items) + ")")
 
@@ -452,7 +490,7 @@ class WorkFootprints(DevDomain, Contract):
             " ORDER BY work_item_id, path, source", tuple(ids))
 
     def overlapping(self, item_id):
-        from .... import planned_waits
+        from .... import work_footprints as footprint_core
         rows = self.db.query(
             "SELECT DISTINCT x.* FROM work_items c, LATERAL ("
             # #8524 : l'affichage garde la paire visible même quand le
@@ -460,17 +498,8 @@ class WorkFootprints(DevDomain, Contract):
             + overlap_rows_sql("c", ignore_dependents=False)
             + ") x WHERE c.id = %s ORDER BY x.id, x.path",
             (int(item_id),))
-        waits = planned_waits.human_waits(
-            self.db, [int(row["id"]) for row in rows])
-        packets = open_packet_members(self.db, waits)
-        for row in rows:
-            ident = int(row["id"])
-            hold = waits.get(ident) if ident not in packets else None
-            row["human_wait"] = hold is not None
-            if hold is not None:
-                row["human_hold_note"] = hold["note"]
-                row["human_hold_ts"] = hold["since"]
-        return rows
+        # #7940/#11743 : même décision unique que la prise, le plan et le SLO.
+        return footprint_core.annotate_occupants(self.db, rows)
 
     def cap_reached(self, item_id):
         rows = self.db.query(
@@ -707,6 +736,46 @@ class WorkFootprints(DevDomain, Contract):
         rows = self.db.query("SELECT " + occupying_sql("w") + " AS occupies"
                              "  FROM work_items w WHERE w.id = %s", (int(item_id),))
         return bool(rows and rows[0]["occupies"])
+
+    def occupant_rows(self):
+        """#11743 : les lots ouverts et leurs faits datés (une lecture)."""
+        return self.db.query(
+            "SELECT w.id, w.state, w.assignee, w.app, w.type, w.branch,"
+            "       coalesce(w.source, '') AS source,"
+            "       extract(epoch from w.wake_at)::float8 AS wake_ts,"
+            "       extract(epoch from w.branch_head_at)::float8 AS branch_head_ts,"
+            "       extract(epoch from w.started_at)::float8 AS started_ts,"
+            "       extract(epoch from w.updated_at)::float8 AS updated_ts"
+            "  FROM work_items w WHERE w.state NOT IN " + _done_sql())
+
+    def hold_candidates(self, item_ids):
+        """#11743 : les lots porteurs d'une note hold (index partiel #9644)."""
+        ids = sorted({int(i) for i in item_ids or ()})
+        if not ids:
+            return []
+        rows = self.db.query(
+            "SELECT DISTINCT e.work_item_id FROM work_item_events e"
+            " WHERE e.work_item_id = ANY(%s::bigint[])"
+            "   AND e.note IS NOT NULL"
+            "   AND e.note ~* '^[^[:alnum:]]*(?:un)?hold'"
+            "   AND e.note ~* '^[[:space:]]*hold:'", (ids,))
+        return sorted({int(row["work_item_id"]) for row in rows})
+
+    def last_turns(self, item_ids):
+        """#11743 : dernier tour par lot (`greatest(started_at, recorded_at)`)."""
+        ids = sorted({int(i) for i in item_ids or ()})
+        if not ids:
+            return []
+        return self.db.query(
+            "SELECT t.work_item_id,"
+            "       extract(epoch from max(greatest(t.started_at, t.recorded_at)))"
+            "         ::float8 AS last_turn_ts"
+            "  FROM turn_costs t WHERE t.work_item_id = ANY(%s::bigint[])"
+            " GROUP BY t.work_item_id", (ids,))
+
+    def packet_members(self, item_ids):
+        """#11743 : les lots gelés dans un paquet ouvert (cible réservée)."""
+        return sorted(open_packet_members(self.db, item_ids))
 
     def release(self, item_id, *, state, assignee, executor, note, actor):
         # import paresseux (#7808) : charger `storage.postgres` au chargement

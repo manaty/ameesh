@@ -635,6 +635,8 @@ HORS_CONTRAT = {
         # #9898 (0649) : approbation d'une vérification déléguée et marqueur
         # du chemin agent, lus par le portefeuille, fermés au superviseur.
         "approval", "delegated",
+        # #11801 (0681) : motif d'une ré-attache à une révision nouvelle.
+        "reason",
         "signed_decision", "signed_by", "created_at"},
     "host_release_fences": {"operation", "probe", "created_at"},
     "host_release_fence_receipts": {"action_id", "operation", "step", "receipt",
@@ -665,6 +667,14 @@ HORS_CONTRAT = {
         "scope", "max_id", "item_count", "observed_at", "frozen_at",
         "frozen_max_id", "frozen_count", "reason", "alerted_at", "lifted_at",
         "lifted_by"},
+    # #11708 (0680) : panier de débordement du plafond de lots ouverts,
+    # état interne de la porte de création comme `work_creation_gate` ;
+    # fermé aux deux rôles superviseur, aucun GRANT ajouté.
+    "work_open_cap_overflow": {
+        "id", "project", "title", "body", "type", "source", "issue_ref",
+        "parent_lot", "actor", "cap", "open_count", "reason", "attempts",
+        "created_at", "last_at", "promoted_item_id", "promoted_at",
+        "promoted_by"},
     # #7694 (0597) : identité d'un hôte enfant porté par un pod (nom logique,
     # pod Kubernetes, template, parent, tenant, UID, TTL). État de
     # provisionnement écrit par le pourvoyeur (P4), jamais un contenu de

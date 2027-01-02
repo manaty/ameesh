@@ -99,7 +99,7 @@ class SchemaCoverageTest(unittest.TestCase):
         self.assertLessEqual(set(mechanics._OVERRIDE_KEYS),
                              set(mechanics._DOCUMENT_KEYS) |
                              {"production", "contract_selection", "repair_policy",
-                              "prod_request", "chained_sublots"})
+                              "prod_request", "chained_sublots", "open_lots_cap"})
 
     def test_every_key_has_a_working_detector(self):
         self.assertEqual(set(POSITIVE), set(garde.SCHEMA_KEYS))

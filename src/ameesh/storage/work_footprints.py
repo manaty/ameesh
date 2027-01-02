@@ -42,6 +42,32 @@ class WorkFootprints(abc.ABC):
         """#10366 : le lot OCCUPE-t-il son empreinte ? Même prédicat que la
         prise et `overlapping` ; False pour un lot inconnu."""
 
+    # #11743 : la décision « cette empreinte retient-elle encore ? » lit
+    # l'état daté des occupants (réveil, tête de branche, dernier tour) et
+    # les retenues actives ; ces lectures sont groupées et bornées.
+
+    @abc.abstractmethod
+    def occupant_rows(self) -> list[dict]:
+        """Les lots ouverts avec les faits utiles à la décision d'occupation :
+        `id, state, assignee, app, type, branch, source, wake_ts,
+        branch_head_ts, started_ts, updated_ts`."""
+
+    @abc.abstractmethod
+    def hold_candidates(self, item_ids: Sequence[int]) -> list[int]:
+        """Les lots parmi `item_ids` dont le journal porte une note ``hold:``
+        (préfiltre de `planned_waits.active_holds`)."""
+
+    @abc.abstractmethod
+    def last_turns(self, item_ids: Sequence[int]) -> list[dict]:
+        """Le dernier tour de chaque lot de `item_ids` dans le grand livre des
+        coûts : `[{work_item_id, last_turn_ts}]` (`greatest(started_at,
+        recorded_at)`, #11746). Un lot sans tour est absent."""
+
+    @abc.abstractmethod
+    def packet_members(self, item_ids: Sequence[int]) -> list[int]:
+        """Les lots de `item_ids` gelés dans un paquet ouvert (cible réservée,
+        canon §12)."""
+
     @abc.abstractmethod
     def release(self, item_id: int, *, state: str, assignee: str | None,
                 executor: str | None, note: str, actor: str) -> dict | None:

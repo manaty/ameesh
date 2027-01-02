@@ -62,7 +62,7 @@ import posixpath
 import re
 from typing import Iterable, Optional
 
-from . import storage, work
+from . import open_lots_cap, storage, work
 
 #: l'identité de l'incident d'une exécution, portée par `issue_ref` et `source`
 PREFIX = "ci-incident:"
@@ -736,7 +736,10 @@ def open_incident(db, *, repo: str, branch: str, run_id: int, head_sha: str = ""
                          workflow=workflow, url=url, modules=attribution["modules"],
                          tests=tests, attribution=attribution, author=author,
                          diagnosis=diagnosis),
-            issue_ref=ref, actor=actor, unique_execution=True)
+            issue_ref=ref, actor=actor, unique_execution=True,
+            # #11708 : un incident CI est une panne, exception au plafond de
+            # lots ouverts prouvée par sa propre source
+            cap_exception=open_lots_cap.panne_source(ref))
     except Exception as exc:  # noqa: BLE001 - l'incident ne fait jamais tomber le relevé
         existing = _open(ops, ref)
         if existing is not None:

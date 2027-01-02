@@ -317,6 +317,8 @@ def _check_one(cfg: Config, args: argparse.Namespace, canon: canon_mod.Canon,
         from . import canon_review_coverage
         findings = findings + canon_review_coverage.findings(
             cfg, canon, dict(getattr(args, "project_repo", None) or ()))
+        # #11850 : une clé que le lecteur d'un hôte inscrit ne connaît pas
+        findings = findings + _host_version_findings(cfg, canon)
         errors = canon_mod.errors(findings)
     if args.json:
         data = {
@@ -364,6 +366,30 @@ def _check_one(cfg: Config, args: argparse.Namespace, canon: canon_mod.Canon,
         _print_placements(host, [v for v in placements if v.host == host])
     _print_recorded_placements(recorded)
     return 1 if errors or unseen else 0
+
+
+def _host_version_findings(cfg: Config, canon: canon_mod.Canon) -> list:
+    """#11850 : `processus/mecanique.yaml` du canon lu, confronté aux versions
+    des hôtes inscrits ; ni document ni base : rien à dire."""
+    from . import canon_host_versions, mechanics
+    try:
+        with open(os.path.join(canon.root, mechanics.PATH), encoding="utf-8") as handle:
+            text = handle.read()
+    except (OSError, UnicodeDecodeError, TypeError):
+        return []
+    if mechanics.required_version(text) is None:
+        return []
+    try:
+        db = db_mod.connect(cfg)
+    except db_mod.DbError:
+        return []
+    try:
+        versions = canon_host_versions.host_versions(db)
+    except db_mod.DbError:
+        versions = None
+    finally:
+        db.close()
+    return canon_host_versions.findings(text, versions)
 
 
 def _process_block_json(canon: canon_mod.Canon) -> dict | None:

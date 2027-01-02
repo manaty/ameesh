@@ -176,7 +176,12 @@ class RouteAutomation(ProjectClient):
         self.assertTrue(all(r["relations"] == ["prerequisite"] for r in inverse["projects"]))
         selection = self.call("portfolio", "list", "--id", route, "--id", reports)
         self.assertEqual(selection["counts"], {"lots": 2, "prerequisites": 1})
-        self.assertEqual(self.call("work", "show", str(shared), "--json"), original)
+        shown = self.call("work", "show", str(shared), "--json")
+        self.assertEqual({r["project_id"] for r in shown["roadmap_projects"]},
+                         {route, reports})
+        shown.pop("roadmap_projects")
+        original.pop("roadmap_projects")
+        self.assertEqual(shown, original)
 
 
 class AccountingMigration(ProjectClient):

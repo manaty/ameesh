@@ -130,7 +130,7 @@ class DemarrageTest(_Demarrage):
         self.assertFalse(storage.of(self.db).work_footprints.overlapping(
             second["id"])[0]["start_on"])
 
-    def test_chaque_occupant_doit_etre_valide_et_declare(self):
+    def test_un_occupant_non_valide_bloque_et_un_valide_est_empile(self):
         valide = self.lot("occupant validé")
         en_cours = self.lot("occupant en cours")
         second = self.lot("second")
@@ -143,13 +143,24 @@ class DemarrageTest(_Demarrage):
 
         # Un seul occupant non validé suffit à retenir le démarrage.
         self.assertNotIn(second["id"], self.taken())
-        # Et un occupant validé sans dépendance déclarée aussi.
+        # #11743 (mesh-design 02/01) : un occupant validé non déclaré est
+        # empilé d'office par la prise/assign : le démarrage n'attend plus.
         self.move(en_cours, "validated")
-        self.assertNotIn(second["id"], self.taken())
-        self.dependency(second, en_cours)
         self.assertIn(second["id"], self.taken())
+        self.assertIsNotNone(WorkItems(self.db).assign(
+            second["id"], "claude1", current=None, note="t", actor="t",
+            ready_only=True))
+        edges = {int(edge["blocker_id"]) for edge in
+                 storage.of(self.db).work_dependencies.for_items([second["id"]])}
+        self.assertEqual(edges, {int(valide["id"]), int(en_cours["id"])})
+        notes = [row["note"] for row in self.db.query(
+            "SELECT note FROM work_item_events WHERE work_item_id = %s ORDER BY id",
+            (int(second["id"]),))]
+        self.assertTrue(any(
+            "Dependency added: lot #%d" % int(en_cours["id"]) in note
+            for note in notes), notes)
 
-    def test_retirer_la_dependance_rebloque(self):
+    def test_retirer_la_dependance_ne_bloque_plus_et_le_prendre_l_empile(self):
         premier = self.lot("premier, validé")
         second = self.lot("second")
         self.footprint(premier, "a.py")
@@ -159,7 +170,15 @@ class DemarrageTest(_Demarrage):
         self.assertIn(second["id"], self.taken())
         storage.of(self.db).work_dependencies.remove(
             int(second["id"]), int(premier["id"]), actor="test")
-        self.assertNotIn(second["id"], self.taken())
+        # #11743 : la prise déclare elle-même la dépendance sur l'occupant
+        # validé (auto-empilement) ; elle reste démarrable entre-temps.
+        self.assertIn(second["id"], self.taken())
+        self.assertIsNotNone(WorkItems(self.db).assign(
+            second["id"], "claude1", current=None, note="t", actor="t",
+            ready_only=True))
+        edge = storage.of(self.db).work_dependencies.for_items([second["id"]])[0]
+        self.assertEqual(int(edge["blocker_id"]), int(premier["id"]))
+        self.assertTrue(edge["start_on"])
 
 
 #: #9838 : identité Git explicite ; le guest de prévalidation n'en a aucune
@@ -239,7 +258,9 @@ class FreezeBaseTest(_Demarrage):
 
 class SloTest(unittest.TestCase):
     """Le SLO ne date plus une attente d'empreinte sur un prérequis validé
-    déclaré : le lot démarre sur sa tête gelée (#7760)."""
+    déclaré : le lot démarre sur sa tête gelée (#7760). Un validé non déclaré
+    ne retient pas non plus le démarrage : la prise l'empile d'office
+    (#11743)."""
 
     def setUp(self):
         self.item = {"id": 1, "state": "intake", "assignee": None, "app": "nexlink"}
@@ -248,8 +269,8 @@ class SloTest(unittest.TestCase):
         self.paths = {1: ["src/a.py"], 2: ["src/a.py"]}
 
     def test_valide_declare_ne_retient_plus_le_demarrage(self):
-        self.assertEqual([b["id"] for b in slo.footprint_blockers(
-            self.item, [self.other], self.paths)], [2])
+        self.assertEqual(slo.footprint_blockers(
+            self.item, [self.other], self.paths), [])
         self.assertEqual(slo.footprint_blockers(
             self.item, [self.other], self.paths, declared=[2]), [])
 

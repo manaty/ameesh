@@ -601,6 +601,28 @@ def _canon_review_coverage(db: Db, item: dict, sha: str, repo: str) -> str:
     return ""
 
 
+def _canon_host_versions(db: Db, item: dict, sha: str, repo: str) -> None:
+    """#11850 : refuse le gel d'un lot du canon dont la tête ajoute une clé
+    qu'un hôte inscrit ne lit pas encore (son lecteur strict refuserait tout
+    le document, signature comprise). Cible illisible : sans base, toute clé
+    datée de la tête est jugée introduite."""
+    from . import canon_host_versions, canon_lowering, lot_class, plan_git
+    from .work import WorkError
+    cfg = getattr(db, "cfg", None)
+    if not repo or not lot_class._canon_lot(item, lot_class.canon_clones(cfg))[0]:
+        return
+    try:
+        target = (str(item.get("branch_target") or "")
+                  or plan_git.default_target(repo) or "")
+        _ref, tip = canon_lowering._revision(repo, target)
+        base = canon_lowering._merge_base(repo, tip, sha) if tip else ""
+    except Exception:  # noqa: BLE001 - cible illisible : base vide, tout jugé
+        base = ""
+    refused = canon_host_versions.for_freeze(db, repo, base, sha)
+    if refused:
+        raise WorkError("freeze refused (canon-key-unknown-to-host): %s" % refused)
+
+
 #: #5562 : identité et dates figées du commit de fusion d'essai mesuré pour le
 #: bloc des règles. Même arbre, même message, même commit : deux gels de la
 #: même fusion n'écrivent qu'un objet pendant, que git élague ensuite.
@@ -1128,6 +1150,8 @@ def milestone(
             db, item, sha, repo or str(freeze_info.get("repo") or ""))
         if coverage_note:
             note = (note + "\n" if note else "") + coverage_note
+        # #11850 : une clé nouvelle attend les hôtes inscrits qui la lisent.
+        _canon_host_versions(db, item, sha, repo or str(freeze_info.get("repo") or ""))
         # #5556 : la marge du bloc des règles, montrée avant fusion ; un bloc
         # coupé à la tête gelée est refusé ici, pas découvert au brief.
         rules_note = _canon_rules_block(
@@ -1273,6 +1297,20 @@ def milestone(
                 raise WorkError(refusal)
             note = ((note + "\n" if note else "")
                     + "%s %s" % (review_authors.FREEZE_REPO_MARK, slug))
+        # #11818 : une sortie signée sur une tête antérieure reste valable sur
+        # cette tête si le range-diff prouve le contenu inchangé (renumérotation
+        # pure ou conflit résolu des deux côtés près). Le report est journalisé
+        # dans la note du gel (ligne machine, avec décision, deux têtes, bases
+        # et empreinte du range-diff) ; une différence non admise refuse le gel
+        # avec la ligne exacte et demande une nouvelle signature sur cette tête.
+        from . import review_provenance_exit
+        carried_reports = review_provenance_exit.reports_at_freeze(
+            db, item, sha, repo=repo or str(freeze_info.get("repo") or ""),
+            cfg=getattr(db, "cfg", None))
+        if carried_reports:
+            note = ((note + "\n" if note else "")
+                    + "\n".join(review_provenance_exit.report_lines(
+                        carried_reports)))
     # #1465 : un gel ou un verdict déclaré dans un tour managé emporte la
     # preuve exacte de son origine (acteur, session, tour, harnais, sha
     # complet). Hors tour (orchestrateur, humain), le jalon s'écrit sans

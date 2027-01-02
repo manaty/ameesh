@@ -80,6 +80,11 @@ mécanique, ce que l'outillage exécute sans agent :
 - `projects.<projet>.repair_policy` (#6636, A5) : schéma `repair-policy/1`,
   interrupteur durable `paused` et règles explicites ; absent, inconnu ou
   invalide : observation seule. Aucune politique globale ni héritage.
+- `projects.<projet>.open_lots_cap` (#11708, canon §4) : entier positif, le
+  plafond de lots ouverts du projet (véhicules de paquet et de release
+  exclus), refusé à la création par tous les chemins (`open_lots_cap`).
+  Absent : aucun plafond, jamais une valeur supposée. Comme #4619, la clé
+  n'entre au canon qu'une fois ce lecteur déployé.
 - `projects.<projet>.prod_request` (#11406, canon §17) : `time` ("HH:MM")
   et `timezone` (IANA), l'heure locale de la demande de prod quotidienne.
   Absent : aucune demande automatique ; clé manquante ou inconnue : refus.
@@ -184,7 +189,7 @@ _DOCUMENT_KEYS = ("schema", "timezone", "cutoffs", "packets", "build", "ci", "re
                   "post_incident_bounds", "release", "veille", "deployed", "train")
 _OVERRIDE_KEYS = ("timezone", "cutoffs", "packets", "build", "ci", "production",
                   "contract_selection", "repair_policy", "prevalidation",
-                  "prod_request", "chained_sublots")
+                  "prod_request", "chained_sublots", "open_lots_cap")
 _PRODUCTION_KEYS = ("branch", "workflows", "mode_marked_workflows")
 _CONTRACT_SELECTION_KEYS = ("registry", "publish", "attestation_max_age_seconds")
 #: un nom de branche Git simple (`main`, `release/prod`) : ni `..`, ni `@{`,
@@ -254,6 +259,41 @@ ROLE_SETTINGS = ("turn_reread_budget", "compact_tokens")
 COMPACT_TOKENS_MIN = 10_000
 #: bornes du score de valeur d'un élément de backlog (`backlog.add`)
 _VALUE_SCORE = (1, 100)
+#: #11850 : blocs dont les clés sont datées par `KEYS_SINCE` (bloc → clés
+#: admises) ; `projects.*` : les réglages d'un projet (`_OVERRIDE_KEYS`)
+_VERSIONED_BLOCKS = {
+    "build": _BUILD_KEYS, "ci": _CI_KEYS, "reviews": _REVIEWS_KEYS,
+    "merge": _MERGE_KEYS, "backlog": _BACKLOG_KEYS, "staging": _STAGING_KEYS,
+    "accounts": _ACCOUNTS_KEYS, "paquet": _PAQUET_KEYS,
+    "packet_tests": _PACKET_TESTS_KEYS, "file": _FILE_KEYS,
+    "veille": _VEILLE_KEYS, "train": _TRAIN_KEYS, "deployed": _DEPLOYED_KEYS,
+    "auto_take": _AUTO_TAKE_KEYS, "session": _SESSION_KEYS,
+    "packets": _PACKETS_KEYS, "release": _RELEASE_KEYS,
+    "prevalidation": _PREVALIDATION_KEYS, "projects.*": _OVERRIDE_KEYS}
+#: #11850 : première version dont le lecteur strict admet chaque clé ajoutée
+#: après la v2.0.0 (relevé des étiquettes). Le lecteur d'un hôte plus ancien
+#: refuse tout le document, signature comprise : `canon check` refuse la clé
+#: tant qu'un hôte inscrit tourne une version inférieure. Une clé nouvelle
+#: s'inscrit ici avec la version qui la livre (un test lie la table au lecteur).
+KEYS_SINCE = {
+    "release": "2.2.0", "release.trigger": "2.2.0",
+    "release.debounce_seconds": "2.2.0",
+    "veille": "2.3.1", "veille.repos_epuise_s": "2.3.1",
+    "deployed": "2.29.0", "deployed.staging_missed_releases": "2.29.0",
+    "deployed.root_age_seconds": "2.29.0",
+    "deployed.poste_missed_releases": "2.29.0",
+    "session.role_resume_idle_seconds": "2.43.0",
+    "session.resume_max_usd": "2.43.2",
+    "session.resume_max_input_tokens": "2.43.2",
+    "train": "2.43.6", "train.run_unfindable_seconds": "2.43.6",
+    "file.external_lots": "2.53.0", "file.external_age_s": "2.53.0",
+    "projects.*.prod_request": "2.55.0",
+    "projects.*.chained_sublots": "2.56.1",
+    "deployed.staging_catchup_age_seconds": "2.60.13",
+    # #11856 : clés arrivées en parallèle de #11850 (paquet h-20270102-04)
+    "packet_stages": "2.66.0",
+    "projects.*.open_lots_cap": "2.67.0",
+}
 
 
 class MechanicsError(canon.CanonError):
@@ -325,6 +365,9 @@ class ProjectOverride:
     prod_request: "ProdRequest | None" = None
     #: #11407 (§17) : sous-lots enchaînés sur un prérequis gelé du même agent
     chained_sublots: bool = False
+    #: #11708 (§4) : le plafond de lots ouverts du projet, véhicules exclus ;
+    #: None : aucun plafond déclaré, aucun n'est supposé
+    open_lots_cap: int | None = None
 
 
 @dataclass(frozen=True)
@@ -713,6 +756,11 @@ class Document:
         """#11406 : le réglage de demande de prod du projet ; absent : None."""
         override = self.override(project)
         return override.prod_request if override else None
+
+    def open_lots_cap(self, project: str) -> int | None:
+        """#11708 : le plafond de lots ouverts du projet ; absent : None."""
+        override = self.override(project)
+        return override.open_lots_cap if override else None
 
     def session_max_tokens(self, harness: str, fallback: float) -> float:
         """#4448 : le seuil de rotation du harnais, lu du bloc `session`.
@@ -1411,7 +1459,10 @@ def _overrides(value, where: str) -> tuple[ProjectOverride, ...]:
                                        if "prod_request" in data else None),
                                    chained_sublots=(_boolean(
                                        data["chained_sublots"], scope + ".chained_sublots")
-                                       if "chained_sublots" in data else False)))
+                                       if "chained_sublots" in data else False),
+                                   open_lots_cap=(_positive_int(
+                                       data["open_lots_cap"], scope + ".open_lots_cap")
+                                       if "open_lots_cap" in data else None)))
     return tuple(out)
 
 
@@ -1658,6 +1709,48 @@ def _auto_take(value, where: str, families: tuple[str, ...]) -> AutoTake:
     except ValueError as exc:
         raise MechanicsError("%s.expire: invalid date" % where) from exc
     return AutoTake(names, end)
+
+
+def accepted_paths() -> set[str]:
+    """#11850 : les clés que ce lecteur admet, `bloc.clé` (`projects.*.clé`)."""
+    out = set(_DOCUMENT_KEYS)
+    for block, keys in _VERSIONED_BLOCKS.items():
+        out.update(block + "." + key for key in keys)
+    return out
+
+
+def used_paths(text: str) -> set[str]:
+    """#11850 : les clés datables qu'un document déclare (illisible : aucune)."""
+    try:
+        parsed = canon.load_yaml(text, use_pyyaml=False)
+    except canon.YamlError:
+        return set()
+    if not isinstance(parsed, dict):
+        return set()
+    out = {str(key) for key in parsed}
+    for block in _VERSIONED_BLOCKS:
+        if block == "projects.*":
+            values = parsed.get("projects")
+            values = list(values.values()) if isinstance(values, dict) else []
+        else:
+            values = [parsed.get(block)]
+        out.update(block + "." + str(key) for value in values
+                   if isinstance(value, dict) for key in value)
+    return out
+
+
+def required_version(text: str) -> str | None:
+    """#11850 : la plus petite version qui lit le document (`None` : toute v2)."""
+    from .host_roster import version_tuple
+    dated = [KEYS_SINCE[path] for path in used_paths(text) if path in KEYS_SINCE]
+    return max(dated, key=version_tuple) if dated else None
+
+
+def unknown_to(text: str, version: str) -> list[str]:
+    """#11850 : les clés du document que le lecteur de `version` refuse."""
+    from .host_roster import is_behind
+    return sorted(path for path in used_paths(text)
+                  if path in KEYS_SINCE and is_behind(version, KEYS_SINCE[path]))
 
 
 def compile_document(text: str, *, source: str = PATH) -> Document:

@@ -601,7 +601,8 @@ def add(db: Db, *, title: str, expected_value: str, value_score: int,
         actor: str = "", app: str | None = None, creator: str | None = None,
         cfg=None, new_project: bool = False, chantier: str | None = None,
         review_of=None, now: float | None = None, estimate=None,
-        estimate_source: str | None = None, size: str | None = None) -> dict:
+        estimate_source: str | None = None, size: str | None = None,
+        cap_exception=None) -> dict:
     """Ajoute un élément à la file. La valeur attendue est obligatoire : la
     file ne reçoit pas de travail pour occuper.
 
@@ -625,7 +626,13 @@ def add(db: Db, *, title: str, expected_value: str, value_score: int,
     (type et taille, source « référence table #N »). Sans référence, l'agent
     doit estimer pour ouvrir un panier ; une ligne ajoutée à un panier déjà
     ouvert n'en exige pas. Un panier déjà ouvert n'est jamais réestimé par
-    une ligne. Les lots existants ne sont pas rétro-remplis."""
+    une ligne. Les lots existants ne sont pas rétro-remplis.
+
+    #11708 (canon §4) : un élément qui crée un lot (élément direct, ou ligne
+    qui ouvre un panier) passe le plafond de lots ouverts du projet, comme
+    `work.add` ; au plafond sans `cap_exception`, rien n'est créé, la demande
+    entre au panier de débordement et `BacklogError` le dit. Une ligne
+    ajoutée à un panier déjà ouvert n'est jamais refusée."""
     title = (title or "").strip()
     if not title:
         raise BacklogError("title required")
@@ -701,6 +708,38 @@ def add(db: Db, *, title: str, expected_value: str, value_score: int,
         impact = work_footprints.analyze_for_creation(
             cfg, db, app=project, title=title, body=body or "")
         footprint = list(impact["footprint"]) if impact else []
+    from . import open_lots_cap
+    try:
+        open_cap = open_lots_cap.resolve(cfg, db, project=project,
+                                         exception=cap_exception, source=source,
+                                         title=title, body=body or "")
+    except open_lots_cap.CapError as exc:
+        raise BacklogError(str(exc)) from None
+    try:
+        return _write(db, cfg=cfg, project=project, title=title, body=body,
+                      source=source, expected_value=expected_value,
+                      value_score=value_score, priority=priority, team=team,
+                      capabilities=capabilities, fiche=fiche, introduced=introduced,
+                      actor=actor, creator=creator, minutes=minutes,
+                      estimate_source=estimate_source, estimate_by=estimate_by,
+                      size=size, footprint=footprint, impact=impact,
+                      basket_route=basket_route, rule=rule, reviewed=reviewed,
+                      chantier=chantier, now=now, open_cap=open_cap)
+    except open_lots_cap.OpenLotsCapExceeded as exc:
+        from . import work
+        raise BacklogError(work._cap_overflow(
+            db, exc, title=title, body=body, type=ITEM_TYPE, source=source,
+            actor=actor or creator or "")) from None
+    except open_lots_cap.CapError as exc:
+        raise BacklogError(str(exc)) from None
+
+
+def _write(db: Db, *, cfg, project, title, body, source, expected_value, value_score,
+           priority, team, capabilities, fiche, introduced, actor, creator, minutes,
+           estimate_source, estimate_by, size, footprint, impact, basket_route, rule,
+           reviewed, chantier, now, open_cap) -> dict:
+    """L'écriture de `add` : l'élément direct, ou la ligne de panier."""
+    from . import estimates
     if not basket_route:
         item = storage.of(db).work.backlog_add(
             title=title, body=body or "", source=source, expected_value=expected_value,
@@ -718,7 +757,8 @@ def add(db: Db, *, title: str, expected_value: str, value_score: int,
             # un lot de la file est du code, pris par `auto_take` comme un
             # autre (B de cx1 sur 176dc95) : la politique du dépôt est lue et
             # le marqueur posé DANS la transaction de création (B2 de cx3)
-            footprint_unknown=bool(impact and impact.get("unknown")))
+            footprint_unknown=bool(impact and impact.get("unknown")),
+            open_cap=open_cap)
         _record_impact(db, item, impact, actor)
         return item
     label, fiche = _chantier(chantier, fiche, reviewed, project)
@@ -749,7 +789,8 @@ def add(db: Db, *, title: str, expected_value: str, value_score: int,
             footprint_unknown=bool(impact and impact.get("unknown")),
             # La garde est lue SOUS le verrou du panier : une ligne ajoutée à
             # un panier déjà ouvert ne crée pas de lot et n'est pas refusée.
-            estimate_required=estimates.is_agent(db, creator or actor))
+            estimate_required=estimates.is_agent(db, creator or actor),
+            open_cap=open_cap)
     except interface.BasketEstimateRequired:
         raise estimates.EstimateError(
             estimates.REQUIRED % (creator or actor, "add --estimate 2h")) from None
@@ -2417,6 +2458,11 @@ def add_parsers(work_sub, func) -> None:
     p_add.add_argument("--review-of", default=None, dest="review_of", metavar="LOT",
                        help="#2584: the lot whose review found this defect; a defect found "
                             "reviewing a review follow-up is refused (canon §2)")
+    p_add.add_argument("--cap-exception", default=None, dest="cap_exception",
+                       metavar="KIND:PROOF",
+                       help="#11708: create a lot above the project's open lots cap with "
+                            "a typed proof (panne:…, blocked:<lot>, owner:<decision>), "
+                            "as `work add`")
     p_add.add_argument("--actor", default="")
     p_add.add_argument("--app", default=None,
                        help="its project (L118c); default: the creator's project")
@@ -2469,7 +2515,8 @@ def run(db: Db, args, cfg=None) -> int:
                        review_of=getattr(args, "review_of", None),
                        estimate=getattr(args, "estimate", None),
                        estimate_source=getattr(args, "estimate_source", None),
-                       size=getattr(args, "size", None))
+                       size=getattr(args, "size", None),
+                       cap_exception=getattr(args, "cap_exception", None))
         except BacklogError as exc:
             print("error: %s" % exc, file=sys.stderr)
             return 2
