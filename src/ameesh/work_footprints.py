@@ -96,9 +96,10 @@ def occupant_release_reason(occupant: dict, *, now: float | None = None,
       plus par lui-même) ;
     * ``scheduled`` : un réveil daté non échu (`wake_ts > now`) ;
     * ``dormant_build`` : un lot en ``build`` sans commit (tête de branche
-      inchangée, `branch_head_ts`) ni tour (`last_turn_ts`) depuis 2 h ; sans
-      aucune preuve datée, le repli prudent porte sur le début ou la mise à
-      jour du lot (le doute retient) ;
+      inchangée, `branch_head_ts`), sans tour (`last_turn_ts`), sans début ni
+      reprise effective (`started_ts`, `updated_ts`) depuis 2 h ; une
+      activité récente l'emporte sur une ancienne tête de branche (le doute
+      retient) ;
     * un membre gelé dans un paquet ouvert garde sa retenue (cible réservée,
       canon §12) : ``packet_member=True`` répond None.
 
@@ -126,15 +127,14 @@ def occupant_release_reason(occupant: dict, *, now: float | None = None,
         return "scheduled"
     if state == lifecycle.IN_PROGRESS:
         stamps = []
-        for key in ("branch_head_ts", "last_turn_ts"):
+        # #11743 (B de mty-amh-impl-11) : le début ou la reprise effective
+        # (`started_ts`, `updated_ts`) compte toujours, même quand une ancienne
+        # tête de branche ou un ancien tour existe : un lot qui vient de
+        # reprendre en build garde son empreinte.
+        for key in ("branch_head_ts", "last_turn_ts", "started_ts", "updated_ts"):
             value = _finite_ts(occupant.get(key))
             if value is not None:
                 stamps.append(value)
-        if not stamps:
-            for key in ("started_ts", "updated_ts"):
-                value = _finite_ts(occupant.get(key))
-                if value is not None:
-                    stamps.append(value)
         if stamps and (stamp - max(stamps)) >= OCCUPANT_DORMANT_AFTER_S:
             return "dormant_build"
     return None
@@ -155,6 +155,7 @@ def active_holds_for(db, item_ids, *, cfg=None) -> dict[int, list[dict]]:
     transitions de tous les lots ouverts). Les retenues de pilote reçoivent
     leur marque `human_wait` (#10764) pour qu'une échéance de réveil ne lève
     jamais une attente humaine."""
+    from . import canon as canon_mod
     from . import planned_waits, storage
     ids = sorted({int(i) for i in item_ids or ()})
     if not ids:
@@ -168,24 +169,32 @@ def active_holds_for(db, item_ids, *, cfg=None) -> dict[int, list[dict]]:
     if not any(planned_waits.is_hold_note(event.get("note")) for event in events):
         return {}
     active_cfg = cfg if cfg is not None else getattr(db, "cfg", None)
-    active = planned_waits.active_holds(db, events, cfg=active_cfg)
-    if not active:
-        return {}
-    routes = None
+    # #11743 (B de l'auditeur) : même lecture groupée que
+    # `planned_waits.human_waits` (#8051) — canons et registre lus une fois
+    # pour toute la décision, pas par auteur de hold (chemin chaud de la
+    # prise, du plan et du SLO).
     out: dict[int, list[dict]] = {}
-    for lot, by_actor in active.items():
-        holds = []
-        for hold in by_actor.values():
-            copied = dict(hold)
-            if copied.get("pilot"):
-                if routes is None:
-                    routes = planned_waits._runtime_human_routes(db, active_cfg)
-                declared = planned_waits.human_wait(copied, executors=routes)
-                if declared is not None:
-                    copied["human_wait"] = declared
-            holds.append(copied)
-        if holds:
-            out[int(lot)] = holds
+    with canon_mod.configured_cache():
+        agents = planned_waits._human_agent_rows(db)
+        active = planned_waits.active_holds(
+            db, events, cfg=active_cfg, agents=agents)
+        if not active:
+            return {}
+        routes = None
+        for lot, by_actor in active.items():
+            holds = []
+            for hold in by_actor.values():
+                copied = dict(hold)
+                if copied.get("pilot"):
+                    if routes is None:
+                        routes = planned_waits._runtime_human_routes(
+                            db, active_cfg, agents=agents)
+                    declared = planned_waits.human_wait(copied, executors=routes)
+                    if declared is not None:
+                        copied["human_wait"] = declared
+                holds.append(copied)
+            if holds:
+                out[int(lot)] = holds
     return out
 
 

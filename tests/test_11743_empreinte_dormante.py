@@ -5,8 +5,9 @@ from __future__ import annotations
 
 import time
 import unittest
+from unittest import mock
 
-from ameesh import plan, slo, storage, sous_utilisation, work
+from ameesh import canon, plan, planned_waits, slo, storage, sous_utilisation, work
 from ameesh import work_footprints as fp
 from ameesh.storage.postgres.work import WorkItems
 
@@ -122,6 +123,23 @@ class EmpreinteDormanteTest(_Dormante):
         self.turn(premier)
         self.assert_retained(premier, second)
 
+    def test_build_debute_ou_reprend_recemment_avec_vieille_tete_retient(self):
+        # B de mty-amh-impl-11 : un lot repris en build garde son empreinte,
+        # même si sa tête de branche (et son dernier tour) datent de plus de
+        # 2 h ; le début ou la reprise effective compte comme activité.
+        for column in ("started_at", "updated_at"):
+            with self.subTest(column=column):
+                app = "nexlink-" + column
+                premier, second = self.pair(app=app)
+                self.build(premier)
+                self.db.execute(
+                    "UPDATE work_items SET branch_head_at = now() - interval '3 hours'"
+                    " WHERE id = %s", (int(premier["id"]),))
+                self.db.execute(
+                    "UPDATE work_items SET " + column + " = now() WHERE id = %s",
+                    (int(premier["id"]),))
+                self.assert_retained(premier, second)
+
     def test_hold_actif_libere(self):
         premier, second = self.pair()
         work.note(self.db, premier["id"],
@@ -216,6 +234,27 @@ class EmpreinteDormanteTest(_Dormante):
             work.assign(self.db, second["id"], "human:autre", actor="test")
         work.close(self.db, paquet["id"], abandoned=True, actor="test")
         self.assertIn(second["id"], self.taken())
+
+
+class CoutLectureTest(_Dormante):
+    def test_les_holds_sont_lus_en_une_passe_sans_relire_le_canon_par_auteur(self):
+        # B de l'auditeur : active_holds_for ne relit ni le canon ni le
+        # registre par auteur de hold (chemin chaud de la prise, du plan et
+        # du SLO).
+        premier, _ = self.pair()
+        for name in ("agent-un", "agent-deux", "agent-trois"):
+            self.agent(name)
+            work.note(self.db, int(premier["id"]), "hold: attente CI " + name,
+                      actor=name)
+        work.note(self.db, int(premier["id"]),
+                  "hold: attente owner : signer le go", actor="human:proprio")
+        with mock.patch.object(canon, "load_configured", wraps=canon.load_configured) as read, \
+                mock.patch.object(planned_waits, "_human_agent_rows",
+                                  wraps=planned_waits._human_agent_rows) as agents_read:
+            holds = fp.active_holds_for(self.db, [int(premier["id"])])
+        self.assertEqual(len(holds.get(int(premier["id"]), [])), 4)
+        self.assertEqual(agents_read.call_count, 1)
+        self.assertLessEqual(read.call_count, 2)
 
 
 if __name__ == "__main__":
