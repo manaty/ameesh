@@ -1766,6 +1766,8 @@ def contract_fallback(prepared: Prepared, params, *, head: str, base: str,
     importers_skipped: list[str] = []
     witnesses: list[str] = []
     witnesses_skipped: list[dict] = []
+    direct_callers: list[str] = []
+    callers_over: list[dict] = []
     if changes is not None:
         changes = [(str(item[0]), str(item[1]))
                    if isinstance(item, (list, tuple)) and len(item) >= 2
@@ -1799,6 +1801,21 @@ def contract_fallback(prepared: Prepared, params, *, head: str, base: str,
                 FALLBACK_IMPORTERS_BUDGET_S)
         witnesses_skipped = [item for item in witnesses_skipped
                              if item["module"] not in importers]
+        #: #11831 : les tests existants qui appellent une fonction ou une
+        #: méthode du diff passent en tête de la part du lot, dans le budget
+        #: des témoins, avant les tests propres du lot ; le reste est joué au
+        #: gel sous `ameesh heavy` (`callers.at_freeze`).
+        from . import callers as callers_mod
+        comparison = (_comparison(prepared, base, head)
+                      if str(getattr(prepared, "repo", "") or "") else "")
+        if comparison:
+            picked = callers_mod.select(
+                prepared.repo, comparison, head,
+                budget=FALLBACK_WITNESS_BUDGET_S, exclude=changed_tests,
+                timings=durations)
+            direct_callers = [name for name in picked.callers
+                              if name in tree_modules]
+            callers_over = picked.over
     #: #6186 : les modules de la porte et du superviseur sont un filet propre à
     #: ameesh ; l'inventaire du plan dit si le projet les porte. Sans inventaire
     #: (plan N-1), le filet historique reste appliqué.
@@ -1813,7 +1830,7 @@ def contract_fallback(prepared: Prepared, params, *, head: str, base: str,
     #: Chaque part rend son flux en finissant : un budget épuisé plus loin
     #: garde la preuve du lot, et un rouge du lot est vu avant l'échéance.
     own_part: list[str] = []
-    for name in (*sorted(changed_tests), *own_diff, *witnesses):
+    for name in (*direct_callers, *sorted(changed_tests), *own_diff, *witnesses):
         if name not in own_part:
             own_part.append(name)
     importer_part = [name for name in dict.fromkeys(importers)
@@ -1828,7 +1845,8 @@ def contract_fallback(prepared: Prepared, params, *, head: str, base: str,
         return None
     classes = tuple(getattr(block, "classes", ()) or ())
     rank = classes[0] if classes else "P1"
-    extra = bool(transverse or changed_tests or own_diff or importers or witnesses)
+    extra = bool(transverse or changed_tests or own_diff or importers or witnesses
+                 or direct_callers)
     fallback = {
         "cause": chosen.causes[0],
         "causes": list(chosen.causes),
@@ -1842,6 +1860,8 @@ def contract_fallback(prepared: Prepared, params, *, head: str, base: str,
         "importers_skipped": list(importers_skipped),
         "witnesses": list(witnesses),
         "witnesses_skipped": list(witnesses_skipped),
+        "callers": list(direct_callers),
+        "callers_over": list(callers_over),
         "transverse_all": not diff_read,
         "diff": "read" if diff_read else "unreadable",
         "modules": list(modules),

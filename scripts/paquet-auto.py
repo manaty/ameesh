@@ -1148,6 +1148,8 @@ class TestRun:
     #: #10223 : la série n'a pas été rejouée sur cette composition : le cache a
     #: rendu un vert d'une portée identique (valeurs : portée courte, hôte).
     reused: str = ""
+    #: #11831 : appelants laissés au gel (au-delà du budget du paquet)
+    callers_over: int = 0
     #: #4887 : rouges de voisins conservés faute de rejeu de base concluant ;
     #: consignés non attribués, la ci-full tranche.
     unattributed: list[str] = field(default_factory=list)
@@ -4381,6 +4383,34 @@ def footprint_witnesses(worktree: Path, unit: Unit, *,
                 rows.append({"module": module, "reason": "empreinte",
                              "files": files[:3]})
     return rows
+
+
+#: #11831 : raisons de module ajouté dont le rouge appartient au lot lui-même
+#: (jamais un voisin de la carte, aucun rejeu de préfixes pour le situer)
+OWNED_REASONS = ("empreinte", "appelant")
+
+
+def unit_callers(worktree: Path, unit: Unit, exclude=()) -> tuple[list[dict], int]:
+    """#11831 : les tests existants qui appellent une fonction que l'unité change.
+
+    `ameesh.callers.select` sur le delta de l'unité (`commit^1..commit`) :
+    les appelants directs dans `callers.PACKET_BUDGET_S`, du moins cher par
+    appel au plus cher, passent **en tête** de la série de l'unité, avant ses
+    tests propres (`exclude`). Rend `(lignes, nombre laissé au gel)` : ceux
+    au-delà du budget ne sont pas joués au paquet, le gel les joue
+    (`callers.at_freeze`). Une lecture impossible n'ajoute rien."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    try:
+        from ameesh import callers
+        chosen = callers.select(str(worktree), unit.commit + "^1", unit.commit,
+                                budget=callers.PACKET_BUDGET_S,
+                                exclude=exclude)
+    except Exception:  # noqa: BLE001 - sans lecture, la série reste la même
+        return [], 0
+    files = ["%s.%s" % (module, name) for module, names in chosen.symbols.items()
+             for name in names]
+    return ([{"module": "tests." + name, "reason": "appelant", "files": files}
+             for name in chosen.callers], len(chosen.over))
 
 
 def neighbor_modules(worktree: Path, composition: Composition, base_sha: str,
@@ -8457,6 +8487,8 @@ def check_local_tests(worktree: Path, composition: Composition, *,
     planned: list[tuple[Unit, list[str], list[dict], list[str], Path,
                         Path | None, TestRun | None, TestRun | None,
                         str | None]] = []
+    # #11831 : appelants laissés au gel, par lot (manifeste)
+    callers_over: dict[int, int] = {}
     prefixes: list[Path] = []
     local = local_commits(worktree)
     try:
@@ -8471,8 +8503,11 @@ def check_local_tests(worktree: Path, composition: Composition, *,
                 proper_candidates = unit_test_candidates(worktree, unit, paths)
                 witness_rows = (footprint_witnesses(worktree, unit, paths=paths)
                                 if select is not None else [])
+                # #11831 : les appelants des fonctions changées, toujours
+                caller_rows, callers_over[unit.lot] = unit_callers(
+                    worktree, unit, exclude=proper_candidates)
                 rows = neighbors.get(unit.lot, [])
-                if proper_candidates or rows or witness_rows:
+                if proper_candidates or rows or witness_rows or caller_rows:
                     try:
                         prefix_path = factory(worktree, unit.commit, unit.lot)
                         prefixes.append(prefix_path)
@@ -8492,7 +8527,7 @@ def check_local_tests(worktree: Path, composition: Composition, *,
                               if (prefix_path
                                   / (module.replace(".", "/") + ".py")).is_file()]
                     proper = _dedupe_modules(prefix_path, proper)
-                    for row in rows + witness_rows:
+                    for row in caller_rows + rows + witness_rows:
                         if row["module"] in proper:
                             continue
                         path = prefix_path / (row["module"].replace(".", "/")
@@ -8515,7 +8550,11 @@ def check_local_tests(worktree: Path, composition: Composition, *,
                         continue
                     if all(row["module"] != done["module"] for done in added):
                         added.append(row)
-            modules = proper + [row["module"] for row in added]
+            # #11831 : les appelants d'abord, puis les tests propres et le reste
+            modules = ([row["module"] for row in added
+                        if row["reason"] == "appelant"] + proper
+                       + [row["module"] for row in added
+                          if row["reason"] != "appelant"])
             if not modules:
                 # #7740 : 0 module joué n'est jamais une inclusion verte.
                 log("tests unité #%d : aucun module direct sélectionné (non "
@@ -8729,6 +8768,7 @@ def check_local_tests(worktree: Path, composition: Composition, *,
          scope), run in zip(planned, results):
         run.added = added
         run.direct = list(modules)
+        run.callers_over = callers_over.get(unit.lot, 0)
         runs.append(run)
         # #10223 : le vert tout juste joué entre au cache, à sa portée ; une
         # série rendue par le cache n'y est pas réécrite.
@@ -8745,8 +8785,10 @@ def check_local_tests(worktree: Path, composition: Composition, *,
             # #7740 : un témoin d'empreinte (migration, stockage, alertes de
             # pause) est une preuve du lot lui-même, pas un voisin de la
             # carte : son rouge s'attribue au lot, sans rejeu de base.
+            # #11831 : un appelant d'une fonction que l'unité change aussi ;
+            # il passe par le rejeu de base #8262 avant tout retrait.
             neighbor = {row["module"].split(".", 1)[1] for row in added
-                        if row["reason"] != "empreinte"}
+                        if row["reason"] not in OWNED_REASONS}
             mine |= {row["module"].split(".", 1)[1] for row in added
                      if row["reason"] != "carte" or shared.get(row["module"]) == 1}
             pending.append((unit, run, found, proper_names, mine, neighbor))
@@ -9458,8 +9500,30 @@ def _direct_lines(composition: Composition, tests: list[TestRun]) -> list[str]:
                 len(direct), run.seconds,
                 ", %d test(s)" % run.tests if run.tests else "")
         rows.append("| #%d | %d | %s |" % (unit.lot, len(direct), state))
-    return ["", "Modules directs par lot (#4887, #7740) :", "",
-            "| lot | modules directs | joués jusqu'au bout |", "|---|---|---|"] + rows
+    lines = ["", "Modules directs par lot (#4887, #7740) :", "",
+             "| lot | modules directs | joués jusqu'au bout |", "|---|---|---|"] + rows
+    return lines + _caller_lines(composition, tests)
+
+
+def _caller_lines(composition: Composition, tests: list[TestRun]) -> list[str]:
+    """#11831 : par lot, combien d'appelants de ses fonctions changées ont été
+    joués en tête de sa série, et combien sont laissés au gel."""
+    by_label = {run.label: run for run in tests}
+    bits = []
+    for unit in composition.units:
+        run = by_label.get("unité #%d" % unit.lot)
+        if run is None:
+            continue
+        head = sum(1 for row in run.added if row.get("reason") == "appelant")
+        over = int(getattr(run, "callers_over", 0) or 0)
+        if head or over:
+            bits.append("#%d : %d joué(s)%s" % (
+                unit.lot, head if run.finished else 0,
+                (", %d au gel" % over) if over else ""))
+    if not bits:
+        return ["", "Appelants des fonctions changées (#11831) : aucun."]
+    return ["", "Appelants des fonctions changées (#11831), en tête de série : "
+            + " ; ".join(bits) + "."]
 
 
 def _direct_note(composition: Composition, tests: list[TestRun]) -> str:

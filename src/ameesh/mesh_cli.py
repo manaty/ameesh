@@ -4286,6 +4286,19 @@ def _cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                             limit=freeze_deadline)))
                 if line:
                     print(line)
+                # #11831 : les appelants des fonctions changées que le budget
+                # du paquet ne joue pas sont joués ici, sous `ameesh heavy` ;
+                # un rouge renvoie le lot en build, hors composition.
+                from . import callers
+                try:
+                    line = callers.freeze_line(callers.at_freeze(
+                        cfg, db, args.id, row.get("sha") or args.sha or "",
+                        repo=args.repo or ""))
+                except Exception as exc:  # noqa: BLE001 - le gel est écrit
+                    line = "appelants : NON CONCLUANTS — %s: %s" % (
+                        type(exc).__name__, str(exc)[:200])
+                if line:
+                    print(line)
             return 0
         print(USAGE_HINT % "unknown work subcommand", file=sys.stderr)
         return 2

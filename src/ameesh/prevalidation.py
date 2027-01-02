@@ -475,6 +475,13 @@ class Selection:
                                                     item.get("seconds"))
                                       for item in left[:4]),
                             " (+%d)" % (len(left) - 4) if len(left) > 4 else ""))
+            #: #11831 : les appelants des fonctions changées, joués en tête ;
+            #: ceux au-delà du budget sont joués au gel (`ameesh heavy`).
+            callers = len(self.fallback.get("callers") or ())
+            over = len(self.fallback.get("callers_over") or ())
+            if callers or over:
+                line += "; %d appelant(s) en tête%s" % (
+                    callers, (", %d joué(s) au gel" % over) if over else "")
             detail.append(line)
         if excluded:
             detail.append(
@@ -674,7 +681,8 @@ def _verdict_parts(selection: Selection) -> dict[str, list[dict]]:
     n'ayant qu'un lot et des contrats."""
     fallback = selection.fallback or {}
     own: set[str] = set()
-    for key in ("changed_tests", "own_impacted", "witnesses", "importers"):
+    for key in ("changed_tests", "own_impacted", "witnesses", "importers",
+                "callers"):
         own |= {str(name) for name in (fallback.get(key) or ())}
     groups: dict[str, list[dict]] = {kind: [] for kind in VERDICT_KINDS}
     for part in selection.parts:
