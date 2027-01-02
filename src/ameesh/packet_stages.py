@@ -33,8 +33,8 @@ n'existe encore) sous le préfixe `packet-age: ` :
    porteur (étape 1), le pilote est sollicité pour désigner un autre
    composeur ;
 3. écarte le lot bloquant : pour un porteur horaire recomposable, un membre
-   dont le gel a bougé depuis la composition (ou nommé par la dernière marque
-   `auto-merge held`/`not-armed` citant un membre) est exclu par
+   dont le gel a bougé depuis la composition (ou nommé par le dernier état
+   `auto-merge held`/`not-armed` pertinent du gel courant) est exclu par
    `scripts/paquet-horaire.py recompose --exclude` sur la tête gelée
    (`--expect-head`). Sans bloquant identifiable ou hors porteur horaire,
    l'échéance est portée au pilote (échec fermé : aucun retrait inventé) et
@@ -220,18 +220,39 @@ def _blocking_member(db, carrier: dict, members: list[dict],
     return None
 
 
-def _auto_merge_blocking(db, carrier: int, members: set[int]) -> int | None:
-    """Le membre nommé par la dernière marque `auto-merge held`/`not-armed`."""
+def _auto_merge_blocking(db, carrier: int, members: set[int],
+                         frozen: str) -> int | None:
+    """Le membre nommé par le dernier état `auto-merge` pertinent du gel courant.
+
+    Seules les marques qui portent la tête gelée comptent (un `held`/`not-armed`
+    d'un gel antérieur ou d'un autre épisode ne survit pas) et seul le dernier
+    état pertinent (`armed`, `disarmed`, `merged`, `held`, `not-armed`) fait
+    foi : une mention ancienne d'un membre encore présent ne l'accuse plus si
+    le blocage a été résolu ou réarmé.
+    """
+    from . import packet_automerge
+    tail = _text(frozen).lower()
+    if not tail:
+        return None
     notes = work.events_noted(db, int(carrier), _AUTO_MERGE_PREFIX, 0.0) or ()
-    for ev in reversed(list(notes)):
-        note = _text(ev.get("note"))
-        if not (note.startswith("auto-merge held")
-                or note.startswith("auto-merge not-armed")):
+    last = None
+    for ev in notes:
+        mark = packet_automerge.MARK_RE.match(_text(ev.get("note")))
+        if not mark:
             continue
-        for match in _MEMBER_REF.finditer(note):
-            ident = int(match.group(1))
-            if ident in members:
-                return ident
+        if not packet_head.same_commit(mark.group("sha"), tail):
+            continue
+        state = mark.group("state")
+        if state in ("held", "not-armed"):
+            last = (state, mark.group("why") or "")
+        else:
+            last = (state, "")
+    if last is None or last[0] not in ("held", "not-armed"):
+        return None
+    for match in _MEMBER_REF.finditer(last[1]):
+        ident = int(match.group(1))
+        if ident in members:
+            return ident
     return None
 
 
@@ -457,7 +478,7 @@ def inspect(cfg, db, watch, thresholds_map: dict[str, float], *,
         if level <= 0:
             continue
         try:
-            blocking = _auto_merge_blocking(db, ident, member_ids)
+            blocking = _auto_merge_blocking(db, ident, member_ids, frozen)
             if blocking is None:
                 blocking = _blocking_member(db, row, members, cache)
         except Exception:  # noqa: BLE001 - bloquant illisible : doute

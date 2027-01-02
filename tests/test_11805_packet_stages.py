@@ -236,9 +236,43 @@ class InspectTest(unittest.TestCase):
                            "#13 review missing" % A}]
         with mock.patch.object(packet_stages.work, "events_noted", return_value=events):
             self.assertEqual(
-                packet_stages._auto_merge_blocking(None, 22, {12, 13}), 13)
+                packet_stages._auto_merge_blocking(None, 22, {12, 13}, A), 13)
         with mock.patch.object(packet_stages.work, "events_noted", return_value=[]):
-            self.assertIsNone(packet_stages._auto_merge_blocking(None, 22, {12, 13}))
+            self.assertIsNone(
+                packet_stages._auto_merge_blocking(None, 22, {12, 13}, A))
+
+    def test_auto_merge_blocking_is_bounded_to_current_freeze_and_last_state(self):
+        # Un held d'un gel antérieur ne bloque pas le gel courant.
+        old = [{"note": "auto-merge held repo=x/y pr=4 sha=%s base=main — "
+                        "#13 review missing" % B}]
+        with mock.patch.object(packet_stages.work, "events_noted", return_value=old):
+            self.assertIsNone(
+                packet_stages._auto_merge_blocking(None, 22, {12, 13}, A))
+        # Le dernier état pertinent fait foi : un réarmement efface le held.
+        rearmed = old + [
+            {"note": "auto-merge held repo=x/y pr=4 sha=%s base=main — "
+                     "#13 review missing" % A},
+            {"note": "auto-merge armed repo=x/y pr=4 sha=%s base=main "
+                     "required=tests" % A}]
+        with mock.patch.object(packet_stages.work, "events_noted", return_value=rearmed):
+            self.assertIsNone(
+                packet_stages._auto_merge_blocking(None, 22, {12, 13}, A))
+        # Un dernier held sans membre nommé n'accuse pas un ancien membre.
+        reheld = old + [
+            {"note": "auto-merge held repo=x/y pr=4 sha=%s base=main — "
+                     "#13 review missing" % A},
+            {"note": "auto-merge not-armed repo=x/y pr=4 sha=%s — "
+                     "another cause" % A}]
+        with mock.patch.object(packet_stages.work, "events_noted", return_value=reheld):
+            self.assertIsNone(
+                packet_stages._auto_merge_blocking(None, 22, {12, 13}, A))
+        # Le dernier état courant nommant un membre le désigne.
+        current = old + [
+            {"note": "auto-merge not-armed repo=x/y pr=4 sha=%s — "
+                     "blocked by #12" % A}]
+        with mock.patch.object(packet_stages.work, "events_noted", return_value=current):
+            self.assertEqual(
+                packet_stages._auto_merge_blocking(None, 22, {12, 13}, A), 12)
 
     def test_green_counts_the_pr_suite_of_a_covered_packet(self):
         # tête couverte par sa PR : la suite part en `pull_request`, le
