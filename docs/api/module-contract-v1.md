@@ -1,6 +1,6 @@
 # External module public contract, version 1
 
-Contract revision: **1.38, 14 December 2026**. Scope: an
+Contract revision: **1.39, 2 January 2027**. Scope: an
 installed external module and its client processes. Reference:
 [#5827](https://github.com/manaty/ameesh/issues/5827),
 first document tranche [#5856](https://github.com/manaty/ameesh/issues/5856).
@@ -191,6 +191,7 @@ already catching the database class keeps working; it is additive to
 1.36.
 Revision 1.38 adds per-host action availability (#10518, manaty/ameesh#7634). A newer canon
 can name actions that an older installation does not yet serve.
+Revision 1.39 adds `ameesh capabilities --json` (#11795, manaty/ameesh#8733): the read-only `ameesh-capabilities/1` document of the installed package (version, installed commit SHA, named capabilities and published schemas), and the canon requirement `extensions.ameesh.requires_ameesh` (a PEP 440 specifier; an executor whose installed ameesh does not satisfy it refuses every attribution before assigning any lot, review proposal or backlog item, with a visible reason); additive to 1.38.
 
 The [Contoso mapping](../design/contoso-public-contract-mapping.md) records the concrete
 consumer and the missing surfaces. This document defines the supported boundary;
@@ -1433,6 +1434,29 @@ identifiers, classes and policy structures still fail validation.
 Check the local installation with `ameesh doctor` or `ameesh canon check --json`.
 Use `ameesh canon check --strict` to require all declared actions before rollout.
 The component report lists fresh host diagnostics under `action_warnings`.
+
+## Capabilities and required ameesh version (#11795)
+
+`ameesh capabilities --json` prints one deterministic JSON object with schema
+`ameesh-capabilities/1`: `version` is the installed package version (the same
+value `ameesh --version` reports and `requires_ameesh` is compared against),
+`sha` is the installed commit when the installation records one and `""` when
+unknown (never guessed), `capabilities` lists the named capabilities this
+version provides in sorted order, and `schemas` lists the identifiers of the
+versioned JSON schemas published by its public surfaces in sorted order. The
+read opens no database and reads no credential; exit 0 whenever the document
+is printed.
+
+A mesh's canon may require a minimum package version in
+`extensions.ameesh.requires_ameesh` of `federation.yaml`: a non-empty PEP 440
+specifier (`>=2.66`, `>=2.66,<3`, `~=2.66`, `==2.66.*`). The key is optional:
+when absent, behaviour is unchanged. A malformed value is a canon validation
+error (`requires-ameesh-invalid`) and can never be satisfied. An executor
+whose installed package does not satisfy the requirement refuses every
+attribution — team lots, review/correction proposals and backlog items —
+before assigning anything, and records the visible reason (its runner log and
+the L165 refusal journal on unassigned items, reason `version`). A compliant
+version is taken normally; the requirement changes no other workflow.
 
 <!-- contract-revision-sections: the packet composer folds the sections of the
 pending revision fragments here, in manifest order. Do not remove this anchor
