@@ -402,6 +402,12 @@ COMPOSITION_RED_RC = 5
 #: autre code sont des pannes et restent rc 1 côté composeur (§16).
 FREEZE_CHECKS_RED_RE = re.compile(
     r"freeze refused \(checks-red\): \S+ of [0-9a-f]+ exited 1:")
+#: #11813 : refus de gel `migration-gap` (freeze_checks.migration_gap) : une
+#: unité porte un numéro de migration sous la tête de la cible ou qui y
+#: laisse un trou. Contenu composé, pas panne du composeur (h-20270102-02 :
+#: 0676 de #11708 sur `main` à 0678) ; rouge de composition, pas de §16.
+FREEZE_MIGRATION_GAP_RE = re.compile(
+    r"freeze refused \(migration-gap\): migration \S+: number \d+ ")
 #: #10687 : code de sortie de `scripts/freeze-checks.py` quand seuls des
 #: contrôles ont dépassé leur délai (non concluants, canon §3), sans aucun
 #: rouge par le contenu ; miroir de `ameesh.freeze_checks.INCONCLUSIVE_RC`.
@@ -9798,10 +9804,12 @@ def freeze_carrier(worktree: Path, carrier: int, head: str, note: str) -> str:
     if proc.returncode != 0:
         output = _output(proc)
         message = "gel du porteur #%d refusé : %s" % (carrier, _tail(output))
-        if FREEZE_CHECKS_RED_RE.search(output):
+        if (FREEZE_CHECKS_RED_RE.search(output)
+                or FREEZE_MIGRATION_GAP_RE.search(output)):
             # #10465 : un contrôle de gel rouge (freeze-checks) juge le
             # contenu composé, pas le composeur : rouge de composition
             # (#6272), le pilote est prévenu, aucun lot d'empreinte §16.
+            # #11813 : de même un trou ou un retard de numéro de migration.
             raise CompositionRed(message)
         raise PaquetAutoError(message)
     return _output(proc)
