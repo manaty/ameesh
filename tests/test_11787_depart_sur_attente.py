@@ -51,13 +51,33 @@ class DecideTest(unittest.TestCase):
     def test_project_date_a_j_plus_1_depart_avant_j_moins_lead(self):
         due = NOW + 24 * H
         linked = lot(projects=(pd.ProjectDate("field-capture", "m1", due),))
-        decision = pd.decide(RULES, facts(linked), now=NOW)
+        # B1 mty-amh-qa-01 : ni 28 h ni 5 h avant, seulement à J − lead (4 h)
+        for early in (28 * H, 5 * H):
+            with self.subTest(early=early):
+                self.assertFalse(pd.decide(RULES, facts(linked), now=due - early).departs)
+        decision = pd.decide(RULES, facts(linked), now=due - 4 * H)
         self.assertEqual(decision.reasons[0].kind, "project-delivery")
         self.assertEqual(decision.reasons[0].due_ts, due - 4 * H)
         self.assertIn("Project field-capture", pd.describe(decision, ZONE))
-        # une date lointaine : l'attente maximale suffit, pas de départ
-        far = lot(projects=(pd.ProjectDate("field-capture", "m1", NOW + 60 * H),))
-        self.assertFalse(pd.decide(RULES, facts(far), now=NOW).departs)
+        # en retard : le départ tient toujours
+        self.assertTrue(pd.decide(RULES, facts(linked), now=due + H).departs)
+
+    def test_prevision_sans_date_laisse_lire_la_cible(self):
+        from unittest import mock
+        target = {"precision": "day", "value": "2027-01-03"}
+        status = {"delivery_milestone": "m1", "milestones": [
+            {"id": "m1", "initial_target": target, "forecast": {"precision": "unknown"},
+             "actual": None}]}
+        with mock.patch("ameesh.storage.postgres.roadmap_project_links.work_rows",
+                        return_value=[{"project_id": "p", "lot_id": 3801, "milestone": None},
+                                      {"project_id": "q", "lot_id": 3807, "milestone": None}]), \
+                mock.patch("ameesh.roadmap_project_lifecycle.read",
+                           side_effect=lambda db, ident: status if ident == "p"
+                           else {"milestones": []}):
+            dates, linked = pd.project_links(None, [3801, 3807], ZONE)
+        self.assertEqual(dates[3801][0].due_ts, pd.period_start(target, ZONE))
+        self.assertNotIn(3807, dates)
+        self.assertEqual(linked, {3801, 3807})
 
     def test_24_h_depassees_depart_max_wait(self):
         decision = pd.decide(RULES, facts(lot(), lot(3807, ready_ts=NOW - 25 * H)), now=NOW)
@@ -78,6 +98,9 @@ class DecideTest(unittest.TestCase):
         linked = lot(projects=(pd.ProjectDate("p", "m", NOW + 900 * H),))
         decision = pd.decide(RULES, facts(linked, prod_request_ts=soon), now=NOW)
         self.assertEqual(decision.reasons[0].kind, "prod-request")
+        # B2 mty-amh-qa-01 : lié à un Project sans date acceptée
+        undated = pd.decide(RULES, facts(lot(linked=True), prod_request_ts=soon), now=NOW)
+        self.assertEqual(undated.reasons[0].kind, "prod-request")
 
     def test_raison_non_declaree_ne_fait_pas_partir(self):
         rules = mechanics.PacketDeparture(mode="named-wait", reasons=("max-wait",))

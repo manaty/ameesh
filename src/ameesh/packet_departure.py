@@ -14,10 +14,9 @@ canon les déclare :
   paquet et de release exclus), ou incident de prod ouvert
   (`prod_request.open_incident`) ; départ immédiat ;
 * `project-delivery` : un lot prêt lié à une fiche `type: Project` dont le
-  jalon a une date acceptée (cible ou prévision, non livré). Le départ doit
-  avoir eu lieu `project_lead_hours` avant la date ; il est donc pris dès que
-  la seule attente maximale le manquerait (`maintenant + max_wait_hours ≥
-  date − project_lead_hours`), jamais plus tôt, sans paramètre inventé ;
+  jalon a une date acceptée (cible ou prévision, non livré) ; départ dès
+  `date − project_lead_hours` (décision #276870 a : 4 h avant une livraison),
+  et toujours après elle si le lot est en retard ;
 * `human-request` : un lot prêt dont la source nomme un humain
   (`human:<nom>`, « demande owner », « demande humaine ») ou qu'une décision
   signée d'un humain a tranché ;
@@ -72,6 +71,8 @@ class ReadyLot:
     #: depuis quand le lot est prêt, None : inconnu (compté comme ancien)
     ready_ts: float | None = None
     projects: tuple[ProjectDate, ...] = ()
+    #: lié à une fiche Project, datée ou non (point 4 du lot : prod-request)
+    linked: bool = False
 
 
 @dataclass(frozen=True)
@@ -133,7 +134,7 @@ def decide(rules: mechanics.PacketDeparture, facts: Facts, *, now: float) -> Dec
     if "project-delivery" in declared:
         for lot in facts.ready:
             for item in lot.projects:
-                if now + wait >= item.due_ts - lead:
+                if now >= item.due_ts - lead:
                     out.append(Reason("project-delivery", "Project %s, jalon %s (lot %d)"
                                       % (item.project, item.milestone, lot.lot),
                                       item.due_ts - lead))
@@ -143,7 +144,7 @@ def decide(rules: mechanics.PacketDeparture, facts: Facts, *, now: float) -> Dec
                 out.append(Reason("human-request", "%s (lot %d)" % (lot.human, lot.lot),
                                   lot.due_ts))
     if "prod-request" in declared and facts.prod_request_ts is not None:
-        linked = [lot.lot for lot in facts.ready if lot.projects]
+        linked = [lot.lot for lot in facts.ready if lot.linked or lot.projects]
         if linked and facts.prod_request_ts - now <= lead:
             out.append(Reason("prod-request", "demande de prod %s (lots %s)"
                               % (facts.project or "du projet",
@@ -235,16 +236,18 @@ def human_of(item: dict) -> str:
     return ""
 
 
-def project_dates(db, lots, zone: ZoneInfo) -> dict[int, tuple[ProjectDate, ...]]:
-    """Les dates acceptées, non livrées, des Projects liés aux lots donnés.
+def project_links(db, lots, zone: ZoneInfo) -> tuple[dict[int, tuple[ProjectDate, ...]],
+                                                    set[int]]:
+    """Les dates acceptées, non livrées, des Projects liés aux lots donnés, et
+    l'ensemble des lots liés (datés ou non).
 
     Un lien porte son jalon ; sans jalon, celui de livraison, sinon le
-    prochain. Une lecture illisible ne donne aucune date (jamais une garde)."""
+    prochain. Une prévision sans date (`unknown`) laisse lire la cible."""
     from . import roadmap_project_lifecycle as lifecycle
     from .storage.postgres import roadmap_project_links as links
     wanted = {int(lot) for lot in lots}
     if not wanted:
-        return {}
+        return {}, set()
     by_project: dict[str, list[tuple[int, str | None]]] = {}
     for row in links.work_rows(db, None, active_only=True):
         lot = row.get("lot_id")
@@ -260,10 +263,12 @@ def project_dates(db, lots, zone: ZoneInfo) -> dict[int, tuple[ProjectDate, ...]
             item = milestones.get(ident)
             if not item or item.get("actual") or item.get("initial_target") is None:
                 continue
-            due = period_start(item.get("forecast") or item.get("initial_target"), zone)
+            due = (period_start(item.get("forecast"), zone)
+                   or period_start(item.get("initial_target"), zone))
             if due is not None:
                 out.setdefault(lot, []).append(ProjectDate(project, str(ident), due))
-    return {lot: tuple(items) for lot, items in out.items()}
+    linked = {lot for pairs in by_project.values() for lot, _ident in pairs}
+    return {lot: tuple(items) for lot, items in out.items()}, linked
 
 
 def next_prod_request(setting, now: float) -> float | None:
@@ -293,7 +298,7 @@ def gather(db, *, project: str, ready, zone: ZoneInfo, now: float,
     from . import packet_watch, prod_request, work
     ids = [int(lot) for lot in ready]
     since = packet_watch.ready_since(db, ids)
-    dates = project_dates(db, ids, zone)
+    dates, linked = project_links(db, ids, zone)
     lots = []
     for lot in ids:
         item = work.get(db, lot) or {}
@@ -305,7 +310,7 @@ def gather(db, *, project: str, ready, zone: ZoneInfo, now: float,
             lot=lot, priority=int(item.get("priority") or 2),
             human=human_of(dict(item, events=events)),
             due_ts=item.get("due_ts"), ready_ts=since.get(lot),
-            projects=dates.get(lot, ())))
+            projects=dates.get(lot, ()), linked=lot in linked))
     return Facts(ready=tuple(lots), target_red=target_red,
                  incident=prod_request.open_incident(db, project) or "",
                  prod_request_ts=next_prod_request(prod_setting, now), project=project,
