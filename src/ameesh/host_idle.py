@@ -934,9 +934,20 @@ def snapshot(cfg, db, canons, readings, *, now=None, listing=None, controls=None
         # #11709 : les lots dormants (attribués, jamais démarrés depuis 2 h)
         # ne retiennent plus leur hôte ; une seule marque par lecture, le même
         # prédicat que le balayage `unstarted.sweep`.
-        dormant = unstarted.marks(
-            [lot for rows in lots.values() if rows is not None for lot in rows],
-            agents, now=now, holds=holds)
+        open_lots = [lot for rows in lots.values() if rows is not None
+                     for lot in rows]
+        dormant = unstarted.marks(open_lots, agents, now=now, holds=holds)
+        if dormant:
+            # #11746 : les attentes déclarées (dépendance, engagement, paquet,
+            # décision) sont relues pour les seuls candidats, comme le
+            # balayage ; une lecture en échec garde l'hôte (aucune marque).
+            pre = [lot for lot in open_lots if int(lot['id']) in dormant]
+            try:
+                waits = planned_waits.read(db, pre, now=now, holds={})
+            except Exception:  # noqa: BLE001 - doubt keeps the host held
+                waits = None
+            dormant = (set() if waits is None else unstarted.marks(
+                pre, agents, now=now, holds=holds, waits=waits))
     except Exception:  # unavailable inputs must prevent an idle verdict
         agents = None
         gate = None

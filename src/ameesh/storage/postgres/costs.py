@@ -170,7 +170,11 @@ class TurnCosts(interface.TurnCosts):
             "SELECT id, work_item_id, agent, harness, model, effort,"
             "       usd::float8 AS usd, void_reason,"
             "       extract(epoch from coalesce(started_at, recorded_at))::float8"
-            "         AS at_ts"
+            "         AS at_ts,"
+            # #11746 : l'instant le plus récent du tour (début ou écriture) ;
+            # un tour long daté par son début paraîtrait ancien.
+            "       extract(epoch from greatest(started_at, recorded_at))::float8"
+            "         AS last_ts"
             "  FROM turn_costs"
             " WHERE work_item_id = ANY(%s::bigint[])"
             " ORDER BY work_item_id, coalesce(started_at, recorded_at), id",
