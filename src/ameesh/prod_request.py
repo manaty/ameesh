@@ -32,10 +32,11 @@ aucune demande, au dépôt de la nouvelle s'il en porte une (retirée avec
 """
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -48,6 +49,13 @@ NOTHING_NEW = "rien de nouveau"
 INCIDENT = "incident de prod en cours"
 NEGATIVE = "test négatif sur la version"
 REASONS = (NOTHING_NEW, INCIDENT, NEGATIVE)
+#: #11806 : la branche de production n'est pas encore ancêtre de la tête de
+#: release et aucun merge pinned n'a pu être préparé avant le go
+PRODUCTION_ANCESTRY = "production pas ancêtre de la tête de release"
+
+
+class ProdRequestError(RuntimeError):
+    """The release head is not ready for a production go."""
 
 
 def day_key(project: str, day: str) -> str:
@@ -233,6 +241,78 @@ def candidates(release, provider, db, branch: str) -> tuple[Candidate, ...]:
         out.append(Candidate(proof["version"], proof["sha"], proof["lot"],
                              key=tuple(provider.version_key(proof["version"])), proof=proof))
     return tuple(out)
+
+
+def _git_checkout(repo: str) -> bool:
+    if not repo or not os.path.isdir(repo):
+        return False
+    from . import release_cutoff as rc
+    return rc._git(repo, "rev-parse", "--git-dir").returncode == 0
+
+
+def resolve_release_head(release, provider, candidate: Candidate) -> Candidate:
+    """#11806: read the release branch head when it carries the attested tree.
+
+    A pinned-main merge advances the release branch without changing its
+    tree; the branch head is then the production head while the attestation
+    stays bound to the same content."""
+    if not _git_checkout(release.repo):
+        return candidate
+    hook = getattr(provider, "release_head", None)
+    if not callable(hook):
+        return candidate
+    from . import release_cutoff as rc
+    try:
+        head = hook(release, candidate.version, candidate.sha)
+    except Exception as exc:  # noqa: BLE001 — unreadable head refuses, never guesses
+        raise ProdRequestError(str(exc)) from exc
+    if not head or head == candidate.sha:
+        return candidate
+    if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
+        raise ProdRequestError("release head is not a full commit SHA: %r" % (head,))
+    if not rc.same_tree(release.repo, candidate.sha, head):
+        raise ProdRequestError(
+            "release branch head %s differs from the attested tree %s"
+            % (head[:12], candidate.sha[:12]))
+    return replace(candidate, sha=head)
+
+
+def prepare_production_head(release, provider, candidate: Candidate, branch: str) -> str:
+    """#11806: the final head a prod-go must name.
+
+    When the production branch is already an ancestor this is the candidate
+    head. Otherwise the release model prepares the pinned-main merge and the
+    final head must contain the production branch with the attested tree;
+    without that preparation the request is refused."""
+    if not _git_checkout(release.repo):
+        return candidate.sha
+    from . import release_cutoff as rc, prod_go
+    try:
+        production = prod_go.production_commit(release.repo, release.remote, branch)
+    except prod_go.ProdGoError as exc:
+        raise ProdRequestError(str(exc)) from exc
+    if rc.is_ancestor(release.repo, production, candidate.sha):
+        return candidate.sha
+    hook = getattr(provider, "pin_production_head", None)
+    if not callable(hook):
+        raise ProdRequestError(
+            "production branch %s (%s) is not an ancestor of release head %s"
+            % (branch, production[:12], candidate.sha[:12]))
+    try:
+        final = hook(release, candidate.version, candidate.sha, branch, production)
+    except Exception as exc:  # noqa: BLE001 — a failed preparation refuses the go
+        raise ProdRequestError(str(exc)) from exc
+    if not isinstance(final, str) or not re.fullmatch(r"[0-9a-f]{40}", final):
+        raise ProdRequestError("prepared release head is not a full commit SHA")
+    if not rc.is_ancestor(release.repo, production, final):
+        raise ProdRequestError(
+            "prepared release head %s does not contain production branch %s"
+            % (final[:12], branch))
+    if not rc.same_tree(release.repo, candidate.sha, final):
+        raise ProdRequestError(
+            "merge pinned %s changes the attested tree; new staging attestation required"
+            % branch)
+    return final
 
 
 def negative_tests(release, candidate: Candidate | None) -> dict:
@@ -451,6 +531,19 @@ def run_project(cfg, db, release, doc, *, now: float, provider=None,
     provider = provider or rc.release_provider(release.model)
     incident = open_incident(db, name)
     found = () if incident else candidates(release, provider, db, branch)
+    if found and apply:
+        index = max(range(len(found)), key=lambda i: found[i].key)
+        try:
+            resolved = resolve_release_head(release, provider, found[index])
+        except ProdRequestError as exc:
+            refused = Plan("skip", day, PRODUCTION_ANCESTRY, str(exc),
+                           candidate=found[index])
+            record(db, name, refused, version=found[index].version)
+            return {"project": name, "action": "skip", "day": day,
+                    "line": refused.line(name), "refused": True}
+        if resolved.sha != found[index].sha:
+            found = tuple(resolved if i == index else item
+                          for i, item in enumerate(found))
     newest = max(found, key=lambda c: c.key) if found else None
     facts = Facts(candidates=found, pending=pending_requests(db, name, now),
                   incident=incident,
@@ -477,6 +570,15 @@ def run_project(cfg, db, release, doc, *, now: float, provider=None,
     if not requester:
         raise ValueError("release.projects.%s.report: no requester for the prod request"
                          % name)
+    try:
+        final_sha = prepare_production_head(release, provider, candidate, branch)
+    except ProdRequestError as exc:
+        refused = Plan("skip", day, PRODUCTION_ANCESTRY, str(exc), candidate=candidate)
+        record(db, name, refused, version=candidate.version)
+        return {"project": name, "action": "skip", "day": day,
+                "line": refused.line(name), "refused": True}
+    if final_sha != candidate.sha:
+        candidate = replace(candidate, sha=final_sha)
     lot = go_lot(db, release, provider, name, candidate)
     close_replaced(cfg, db, release, provider, name, candidate, lot,
                    requester=requester, now=now)

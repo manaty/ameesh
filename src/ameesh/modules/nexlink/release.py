@@ -274,6 +274,72 @@ def tagged_at(project, sha):
     return {value for value, commit in release_tags(project).items() if commit == sha}
 
 
+def release_head(project, version, sha):
+    """#11806: the release branch head when it carries the attested tree.
+
+    The tag stays on the frozen candidate; a pinned-main merge advances the
+    release branch while preserving its tree. The attested SHA and the branch
+    head then designate the same content, so the prod-go covers the branch
+    head (tree comparison, like release-pr-proof)."""
+    remote_ref = "refs/heads/release/" + version
+    proc = rc._git(project.repo, "ls-remote", project.remote, remote_ref, check=True)
+    found = proc.stdout.split()[0] if proc.stdout.strip() else ""
+    if not found or found == sha:
+        return sha
+    if rc._git(project.repo, "cat-file", "-e", found + "^{commit}").returncode:
+        tracking = "refs/remotes/%s/release/%s" % (project.remote, version)
+        rc._git(project.repo, "fetch", "--no-tags", project.remote,
+                "+%s:%s" % (remote_ref, tracking), check=True)
+    if not rc.same_tree(project.repo, sha, found):
+        # a substantive branch move is not a pinned-main ancestry-only change
+        raise rc.ReleaseError(
+            "Nexlink release %s: branch head %s tree differs from the attested %s"
+            % (version, found[:12], sha[:12]))
+    return found
+
+
+def pin_production_head(project, version, sha, production_branch, production_sha):
+    """#11806: merge the production branch into the release head when needed.
+
+    Creates the pinned-main merge commit, requires the attested tree to stay
+    identical, and fast-forwards the release branch to that head. The caller
+    deposits the prod-go on the returned head. A new tree would need a new
+    staging attestation, so it is refused rather than silently promoted."""
+    if rc.is_ancestor(project.repo, production_sha, sha):
+        return sha
+    remote_ref = "refs/heads/release/" + version
+    proc = rc._git(project.repo, "ls-remote", project.remote, remote_ref, check=True)
+    found = proc.stdout.split()[0] if proc.stdout.strip() else ""
+    if found != sha:
+        raise rc.ReleaseError(
+            "Nexlink release %s: branch %s is at %s, not the attested head %s"
+            % (version, remote_ref, found[:12] or "absent", sha[:12]))
+    folder, path = rc._worktree(project.repo, sha)
+    try:
+        merge = rc._git(path, "-c", "user.name=ameesh release", "-c",
+                        "user.email=ameesh-release@localhost", "merge", "--no-ff",
+                        "--no-edit", "-m",
+                        "Nexlink release %s: merge pinned %s"
+                        % (version, production_branch), production_sha)
+        if merge.returncode:
+            detail = " ".join((merge.stderr or merge.stdout or "").split())[-300:]
+            raise rc.ReleaseError(
+                "Nexlink release %s: merge pinned %s conflicts: %s"
+                % (version, production_branch, detail or "failed"))
+        merged = rc.commit_of(path, "HEAD")
+        if not rc.same_tree(project.repo, sha, merged):
+            raise rc.ReleaseError(
+                "Nexlink release %s: merge pinned %s changes the attested tree; "
+                "new staging attestation required"
+                % (version, production_branch))
+        rc._git(project.repo, "push",
+                "--force-with-lease=%s:%s" % (remote_ref, sha),
+                project.remote, "%s:%s" % (merged, remote_ref), check=True)
+        return merged
+    finally:
+        rc._drop_worktree(project.repo, folder, path)
+
+
 #: #7856: the merge candidate of a cutoff, before and after the slot marker.
 _LEGACY_CANDIDATE = "Nexlink cutoff: merge pinned main"
 _CUTOFF_MARKER = re.compile(r"(?m)^cutoff-at:[ \t]*(\d+)[ \t]*$")

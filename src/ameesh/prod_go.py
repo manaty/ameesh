@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import os
 import re
 import time
 
@@ -87,6 +88,90 @@ def max_hours(cfg):
     return value
 
 
+def _configured_location(cfg, project, *, repo=""):
+    """The local checkout and remote of `project`, or None when unknown.
+
+    An explicit `repo` is a checkout or a configured GitHub slug
+    (`migrations.checkout_for`). Otherwise the project's release declaration
+    is authoritative, then a radar checkout. A path that is not a local
+    directory is never guessed."""
+    from . import migrations, radar, release_cutoff
+    if repo:
+        if os.path.isdir(repo):
+            return os.path.abspath(repo), "origin"
+        checkout = migrations.checkout_for(repo, cfg)
+        if checkout:
+            return checkout, "origin"
+    if cfg is None:
+        return None
+    try:
+        entry = release_cutoff.projects(cfg).get(project)
+    except Exception:  # noqa: BLE001 — no release block is not a repo error here
+        entry = None
+    if entry is not None and os.path.isdir(getattr(entry, "repo", "")):
+        return entry.repo, getattr(entry, "remote", "origin") or "origin"
+    try:
+        entry = radar.settings_of(cfg).projects.get(project)
+    except Exception:  # noqa: BLE001 — no radar block is not an error here
+        entry = None
+    if entry is not None:
+        path = str(getattr(entry, "repo", "") or "")
+        if path and os.path.isdir(path):
+            return path, "origin"
+    return None
+
+
+def _production_branch(cfg, project):
+    """The compiled production branch of `project`, or "" when none."""
+    document = mechanics.configured(cfg)
+    getter = getattr(document, "production_branch", None)
+    if not callable(getter):
+        return ""
+    return getter(project) or ""
+
+
+def production_commit(repo, remote, branch, *, fetch=False):
+    """The published commit of the production branch, never a guessed ref."""
+    from . import release_cutoff as rc
+    if fetch:
+        try:
+            rc.fetch(repo, remote, branch)
+        except Exception:  # noqa: BLE001 — a tracking ref may already be current
+            pass
+    for ref in ("refs/remotes/%s/%s" % (remote, branch),
+                "refs/heads/%s" % branch, branch):
+        proc = rc._git(repo, "rev-parse", "--verify", "%s^{commit}" % ref)
+        if proc.returncode == 0 and (proc.stdout or "").strip():
+            return proc.stdout.strip()
+    raise ProdGoError("production branch %s is unreadable in %s" % (branch, repo))
+
+
+def check_production_ancestor(repo, remote, branch, sha, *, fetch=False):
+    """Refuse a production head that does not contain the production branch."""
+    from . import release_cutoff as rc
+    prod = production_commit(repo, remote, branch, fetch=fetch)
+    if not rc.is_ancestor(repo, prod, sha):
+        raise ProdGoError(
+            "production branch %s (%s) is not an ancestor of release head %s"
+            % (branch, prod[:12], str(sha)[:12]))
+    return prod
+
+
+def require_release_ancestry(cfg, project, sha, *, repo="", fetch=True):
+    """#11806: check the production branch before any prod-go is deposited.
+
+    Projects without a production branch (or without a configured local
+    checkout) are left untouched; a configured checkout must prove ancestry."""
+    location = _configured_location(cfg, project, repo=repo)
+    if location is None:
+        return None
+    branch = _production_branch(cfg, project)
+    if not branch:
+        return None
+    path, remote = location
+    return check_production_ancestor(path, remote, branch, sha, fetch=fetch)
+
+
 def validate_request(cfg, question, options, project, *, now=None):
     rule = parse(question, options)
     if rule is None:
@@ -98,6 +183,7 @@ def validate_request(cfg, question, options, project, *, now=None):
         raise ProdGoError("prod-go/1 project differs from the decision's project")
     if not now < rule["until"] <= now + max_hours(cfg) * 3600:
         raise ProdGoError("prod-go/1 until is expired or exceeds canon prod_go_max_hours")
+    require_release_ancestry(cfg, rule["project"], rule["sha"])
     return rule
 
 
@@ -176,12 +262,26 @@ def export_proof(cfg, db, decision_id, *, now=None):
             "public_key": info["public_key"], "public_key_fingerprint": info["public_key_fingerprint"]}
 
 
-def authorize(cfg, db, decision_id, *, project, sha, operation, now=None):
+def authorize(cfg, db, decision_id, *, project, sha, operation, now=None,
+              repo=""):
     proof = export_proof(cfg, db, decision_id, now=now)
     view = proof["decision"]
     rule = parse(view["question"], view["options"])
-    if rule["project"] != project or rule["sha"] != sha:
+    if rule["project"] != project:
         raise ProdGoError("production decision project/SHA differs from target")
+    # #11806: every production operation, migrations included, starts only on
+    # a head that contains the production branch; the release merge would
+    # otherwise be refused after the migrations ran.
+    require_release_ancestry(cfg, project, sha, repo=repo)
+    if rule["sha"] != sha:
+        # #11806: a pinned-main merge can move the release head without
+        # changing the signed tree (release-pr-proof compares trees too).
+        location = _configured_location(cfg, project, repo=repo)
+        if location is None:
+            raise ProdGoError("production decision project/SHA differs from target")
+        from . import release_cutoff as rc
+        if not rc.same_tree(location[0], rule["sha"], sha):
+            raise ProdGoError("production decision target tree differs from the signed SHA")
     if operation not in rule["allowed"] or view["answer"].get("option") not in rule["allowed"][operation]:
         raise ProdGoError("chosen option does not authorize production " + operation)
     return proof

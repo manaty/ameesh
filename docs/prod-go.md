@@ -35,6 +35,15 @@ puis exige une preuve autorisant `merge` sur cette tête. Une exception de
 paquet ne dispense pas de cette autorisation. Les projets déclarés sans
 branche de production restent exempts. Les fusions hors outillage ne sont pas couvertes par cette garde.
 
+Avant tout dépôt de `prod-go/1` et au début de chaque opération de production
+(déploiement, migration, fusion), la branche de production compilée doit être
+ancêtre de la tête visée ; sinon la demande est refusée ou la tête de release
+est d'abord fusionnée avec la production (merge pinned main) par le modèle de
+release quand l'arbre attesté reste identique. Le `prod-go/1` porte alors la
+tête finale. À l'autorisation, si seule l'ascendance diffère et que l'arbre est
+identique, la preuve signée couvre la nouvelle tête par comparaison d'arbres,
+comme `release-pr-proof` ; une différence de contenu ou d'ascendance refuse.
+
 La table des branches de production du `gh` généré
 (`ameesh.github_identity`, #10262) est compilée depuis le même document du
 canon appliqué : `projects.<projet>.production.branch`, lu à la racine du
