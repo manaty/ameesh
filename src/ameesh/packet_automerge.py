@@ -73,7 +73,7 @@ import subprocess
 import tempfile
 from urllib.parse import quote, unquote
 
-from . import fire, land, packet_parallel, roadmap_release, storage, work
+from . import fire, land, open_lots_cap, packet_parallel, roadmap_release, storage, work
 
 #: une tête de porteur de paquet (§12) ; `integration/paquet-h-…`, `…-nexlink`
 CARRIER_PREFIX = "integration/"
@@ -1657,7 +1657,9 @@ def _note_inherited_incident(db, row: dict, *, slug: str, base: str, number: int
                     workflow=run.get("workflow") or "", url=run.get("url") or "",
                     tests=proof["tests"],
                     attribution={"status": "unknown"}) + "\n\n" + occurrence,
-                actor=actor)
+                actor=actor,
+                # #11708 : incident CI, exception de panne au plafond
+                cap_exception=open_lots_cap.panne_source(source))
         except Exception:  # noqa: BLE001 - l'incident existe déjà (même fermé)
             try:
                 rows = storage.of(db).work.by_issue_ref(source) or []

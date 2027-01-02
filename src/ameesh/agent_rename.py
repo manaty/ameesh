@@ -233,6 +233,11 @@ KEPT = (
     # gate up by this spelling, and a rename must not rewrite the history of
     # who lift an incident.
     "work_creation_gate.lifted_by",
+    # #11708 : l'auteur d'une demande refusée au plafond et celui qui l'a
+    # reprise en lot sont des traces d'historique du panier de débordement,
+    # jamais un lien d'identité ; un renommage ne réécrit pas qui a demandé.
+    "work_open_cap_overflow.actor",
+    "work_open_cap_overflow.promoted_by",
 ) + dev_tables.KEPT
 
 #: Noms de colonnes qui peuvent désigner une identité d'agent quelque part

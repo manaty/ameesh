@@ -2911,8 +2911,14 @@ class WorkItems(Domain):
             parent_lot: int | None = None, unique_execution: bool = False,
             unique_ref: str | None = None,
             external_executor: str | None = None,
-            footprint: list | None = None, footprint_unknown: bool = False) -> dict:
-        """#4173 : `footprint`, l'empreinte d'intake écrite avec le lot ; un lot
+            footprint: list | None = None, footprint_unknown: bool = False,
+            open_cap: dict | None = None) -> dict:
+        """#11708 : `open_cap` (`open_lots_cap.resolve`) est la garde du plafond
+        de lots ouverts du projet, relue sous son verrou dans la transaction de
+        l'INSERT (`OpenLotsCapExceeded`, rien n'est écrit) ; son exception est
+        journalisée sur le lot créé.
+
+        #4173 : `footprint`, l'empreinte d'intake écrite avec le lot ; un lot
         créé attribué dont elle chevauche celle d'un lot en cours du même dépôt
         lève `FootprintOverlap` (rien n'est écrit). #4818 : avec
         `footprint_unknown` (analyse d'impact inconnue), la politique du dépôt
@@ -4559,7 +4565,7 @@ class WorkItems(Domain):
                     app: str = "", estimate_minutes: int | None = None,
                     estimate_source: str | None = None, estimate_by: str | None = None,
                     change_size: str | None = None, footprint: list | None = None,
-                    footprint_unknown: bool = False) -> dict:
+                    footprint_unknown: bool = False, open_cap: dict | None = None) -> dict:
         """Crée un élément de la file : un lot `improvement` en `intake`, sans
         assigné, et sa première ligne de journal ; rend le lot.
 
@@ -4584,7 +4590,8 @@ class WorkItems(Domain):
                            change_size: str | None = None,
                            estimate_required: bool = False,
                            footprint: list | None = None,
-                           footprint_unknown: bool = False) -> dict:
+                           footprint_unknown: bool = False,
+                           open_cap: dict | None = None) -> dict:
         """#2584 (canon §2 l.129) : ajoute une ligne au panier ouvert `key`
         d'un chantier, ou ouvre ce panier ; rend le panier.
 

@@ -665,6 +665,14 @@ HORS_CONTRAT = {
         "scope", "max_id", "item_count", "observed_at", "frozen_at",
         "frozen_max_id", "frozen_count", "reason", "alerted_at", "lifted_at",
         "lifted_by"},
+    # #11708 (0680) : panier de débordement du plafond de lots ouverts,
+    # état interne de la porte de création comme `work_creation_gate` ;
+    # fermé aux deux rôles superviseur, aucun GRANT ajouté.
+    "work_open_cap_overflow": {
+        "id", "project", "title", "body", "type", "source", "issue_ref",
+        "parent_lot", "actor", "cap", "open_count", "reason", "attempts",
+        "created_at", "last_at", "promoted_item_id", "promoted_at",
+        "promoted_by"},
     # #7694 (0597) : identité d'un hôte enfant porté par un pod (nom logique,
     # pod Kubernetes, template, parent, tenant, UID, TTL). État de
     # provisionnement écrit par le pourvoyeur (P4), jamais un contenu de
