@@ -237,6 +237,42 @@ class RangeDiffProofTest(unittest.TestCase):
                 finally:
                     repo.cleanup()
 
+    def conflict_case(self, lot_text, target_text, result_text):
+        repo = _GitRepo()
+        try:
+            repo.write("probe.txt", "")
+            repo.commit("base")
+            repo.checkout("old", create=True)
+            repo.write("probe.txt", lot_text)
+            old_head = repo.commit("lot")
+            repo.checkout("main")
+            repo.write("probe.txt", target_text)
+            new_base = repo.commit("target")
+            repo.checkout("new", create=True)
+            repo.write("probe.txt", result_text)
+            new_head = repo.commit("lot rebased")
+            return rpe.prove_range_diff(
+                repo.root, old_head, new_head, base=new_base)
+        finally:
+            repo.cleanup()
+
+    def test_negative_conflict_dedent_is_refused(self):
+        # B auditeur : le check() du lot déplacé hors du bloc `if x:` garde
+        # les mêmes jetons mais perd son indentation : refusé.
+        proof = self.conflict_case(
+            "    check()\n", "if x:\n", "if x:\ncheck()\n")
+        self.assertFalse(proof["ok"], proof)
+        self.assertIn("probe.txt", proof["reason"])
+
+    def test_negative_conflict_lot_line_joined_to_comment_is_refused(self):
+        # B auditeur : la ligne REVOKE du lot recollée sur le commentaire de
+        # la cible garde les mêmes jetons mais devient un commentaire : refusé.
+        proof = self.conflict_case(
+            "REVOKE ALL ON t FROM anon;\n", "-- target note\n",
+            "-- target note REVOKE ALL ON t FROM anon;\n")
+        self.assertFalse(proof["ok"], proof)
+        self.assertIn("probe.txt", proof["reason"])
+
     def test_negative_extra_file_is_refused(self):
         case = _build_case(self.repo, extra=True)
         proof = self.proof(case)

@@ -355,6 +355,102 @@ def _decode_lines(lines) -> Optional[str]:
         return None
 
 
+def _line_list(lines) -> Optional[list]:
+    """Les lignes UTF-8 telles quelles, fins de ligne comprises."""
+    text = _decode_lines(lines)
+    return None if text is None else text.splitlines(keepends=True)
+
+
+def _line_parts(line: str):
+    body = line.rstrip("\r\n")
+    return body, line[len(body):]
+
+
+def _line_changes(base_lines, side_lines) -> list:
+    """Les lignes ajoutées ou modifiées de `side` par rapport à `base`."""
+    import difflib
+    matcher = difflib.SequenceMatcher(a=base_lines, b=side_lines, autojunk=False)
+    changed = []
+    for tag, _i1, _i2, j1, j2 in matcher.get_opcodes():
+        if tag in ("replace", "insert"):
+            changed.extend(side_lines[j1:j2])
+    return changed
+
+
+def _neighbour_split(base_lines, ours_line: str, theirs_line: str):
+    """#11818 (B auditeur) : la ligne du lot reportée en ligne voisine, avec
+    son indentation et son texte ajouté d'origine (#11711). Seule exception
+    admise à la préservation ligne par ligne ; `None` sinon."""
+    ours_body, _ours_end = _line_parts(ours_line)
+    theirs_body, theirs_end = _line_parts(theirs_line)
+    leading = re.match(r"[ \t]*", theirs_body).group(0)
+    candidates = set()
+    for base_line in base_lines:
+        base_body, _base_end = _line_parts(base_line)
+        if not base_body.strip():
+            continue
+        if not (theirs_body.startswith(base_body)
+                and len(theirs_body) > len(base_body)
+                and ours_body.startswith(base_body)
+                and len(ours_body) > len(base_body)):
+            continue
+        added = theirs_body[len(base_body):]
+        if not added.strip() or not ours_body[len(base_body):].strip():
+            continue
+        candidates.add(leading + added.lstrip(" \t") + theirs_end)
+    return next(iter(candidates)) if len(candidates) == 1 else None
+
+
+def _lines_preserved(ours_lines, base_lines, theirs_lines, result_lines) -> bool:
+    """#11818 : la résolution garde les lignes du lot et de la cible telles
+    quelles (structure et espaces compris), sauf la ligne voisine fusionnée
+    du cas #11711 (#neighbour_split). Un jeton recollé, réindenté ou joint à
+    une autre ligne est refusé."""
+    ours = _line_list(ours_lines)
+    base = _line_list(base_lines)
+    theirs = _line_list(theirs_lines)
+    result = _line_list(result_lines)
+    if None in (ours, base, theirs, result):
+        return False
+    ours_changed = _line_changes(base, ours)
+    theirs_changed = _line_changes(base, theirs)
+    available = Counter(result)
+    for line in ours_changed:
+        if available[line] <= 0:
+            return False
+        available[line] -= 1
+    missing_theirs = []
+    for line in theirs_changed:
+        if available[line] > 0:
+            available[line] -= 1
+        else:
+            missing_theirs.append(line)
+    possible = []
+    for line in missing_theirs:
+        options = []
+        for ours_line in ours_changed:
+            split = _neighbour_split(base, ours_line, line)
+            if split is not None and split not in options:
+                options.append(split)
+        possible.append(options)
+
+    def assign(index) -> bool:
+        if index == len(possible):
+            exact = set(ours) | set(theirs)
+            return all(line in exact for line in available.elements())
+        for candidate in possible[index]:
+            if available[candidate] <= 0:
+                continue
+            available[candidate] -= 1
+            if assign(index + 1):
+                available[candidate] += 1
+                return True
+            available[candidate] += 1
+        return False
+
+    return assign(0)
+
+
 def _conflict_admissible(ours_lines, base_lines, theirs_lines, result_lines) -> bool:
     """Le conflit est résolu en gardant les deux côtés, la cible additive.
 
@@ -362,7 +458,9 @@ def _conflict_admissible(ours_lines, base_lines, theirs_lines, result_lines) -> 
     cible ne doit qu'ajouter des jetons (portée #11811 : une ligne ajoutée par
     la cible, voisine d'une ligne du lot, est conservée) ; le résultat doit
     être un entrelacement exact des jetons du lot et des jetons ajoutés par
-    la cible, sans perte ni invention."""
+    la cible, sans perte ni invention. #11818 : les lignes changées du lot
+    (et de la cible) gardent leur structure et leurs espaces, sauf la ligne
+    voisine fusionnée du cas #11711."""
     ours_text = _decode_lines(ours_lines)
     base_text = _decode_lines(base_lines)
     theirs_text = _decode_lines(theirs_lines)
@@ -386,7 +484,9 @@ def _conflict_admissible(ours_lines, base_lines, theirs_lines, result_lines) -> 
         return False
     if not _is_subsequence(added, result):
         return False
-    return Counter(result) == Counter(theirs) + Counter(added)
+    if Counter(result) != Counter(theirs) + Counter(added):
+        return False
+    return _lines_preserved(ours_lines, base_lines, theirs_lines, result_lines)
 
 
 def _split_conflicts(output: bytes):
