@@ -4362,8 +4362,10 @@ class Notifier:
         # #9994 : un gel vu avant cette passe mécanique la coupe.
         if self._hold_tripped():
             return
-        from . import capacity_replan
+        from . import capacity_replan, capacity_target
         capacity_replan.tick(self.cfg, db, now=now, dry_run=self.dry_run, log=self.log)
+        capacity_target.tick(self.cfg, db, now=now, dry_run=self.dry_run,
+                             log=self.log)
         if not getattr(self.cfg, "github", None):
             return
         from . import plan_github
@@ -7996,9 +7998,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--only", action="append", metavar="PASS[,PASS]",
                         default=None,
                         help="L165: run only these passes (%s; repeatable, "
-                             "comma-separated); requires --once. #3885: "
+                             "comma-separated); without --once it loops "
+                             "(resident pass loop, #11710). #3885: "
                              "`fingerprints` runs only under `ameesh role run`"
                              % ", ".join(ONLY_PASSES + ROLE_ONLY_PASSES))
+    parser.add_argument("--role-lease", metavar="ROLE", default=None,
+                        help="#11710: resident role pass; re-read this role's "
+                             "lease before every pass and exit 0 when this host "
+                             "is no longer entitled (used by the role loop)")
     parser.add_argument("--skip", action="append", metavar="PASS[,PASS]",
                         default=None,
                         help="L165/#3327: exclude these mechanical passes from "
@@ -8188,9 +8195,6 @@ def cmd_notify(cfg: Config, ncfg: NotifyConfig, args) -> int:
         skip = _skip_set(getattr(args, "skip", None))
     except ValueError as exc:
         print("ameesh notify: %s" % exc, file=sys.stderr)
-        return 2
-    if only is not None and not args.once:
-        print("ameesh notify: --only requires --once", file=sys.stderr)
         return 2
     if only is not None and skip:
         print("ameesh notify: --only and --skip are exclusive", file=sys.stderr)
@@ -8445,6 +8449,19 @@ def cmd_notify(cfg: Config, ncfg: NotifyConfig, args) -> int:
                     db = db_mod.connect(cfg)
                     db_mod.require_schema(db)
                 migrations.require_compatible_writer(db)
+                role_lease = str(getattr(args, "role_lease", None) or "").strip()
+                if role_lease:
+                    from . import role_run
+                    host = (getattr(cfg, "host", None) or "").strip()
+                    epoch_raw = (os.environ.get(role_run.ENV_EPOCH) or "").strip()
+                    try:
+                        epoch = int(epoch_raw) if epoch_raw else None
+                    except ValueError:
+                        epoch = None
+                    pass_name = (os.environ.get(role_run.ENV_PASS) or "").strip()
+                    if not role_run.entitled(db, role_lease, host,
+                                             pass_name=pass_name, epoch=epoch):
+                        return 0
                 if alerts_pass:
                     # #9994 : ne pas prendre le bail si un gel est déjà vu
                     # dans cette fenêtre (le prendre serait une écriture

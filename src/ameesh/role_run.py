@@ -592,6 +592,46 @@ def holder(db, name: str, host: str, *, epoch: int | None = None) -> bool:
                 and not report.get("code"))
 
 
+def entitled(db, name: str, host: str, *, pass_name: str = "",
+             epoch: int | None = None) -> bool:
+    """#11710: is this host still entitled to run a resident pass loop?
+
+    The same gate as `role run`, re-read on each pass of a resident
+    `notify --only` loop so a lease that moves stops the old child instead of
+    letting two hosts run the same mechanical pass. The delegated `alerts`
+    pass follows `_alerts_delegation`; the other passes require a live lease
+    on `host` (and its epoch when given). Unreadable/missing role is not
+    entitled; a database error propagates (doubt never means entitled).
+    """
+    if not host:
+        return False
+    try:
+        report = live(db, name)
+    except RoleError:
+        return False
+    if report.get("stopped"):
+        return False
+    if pass_name == "alerts" and report.get("releve") == "election":
+        try:
+            delegation = _alerts_delegation(db, report, host=host)
+        except Exception:  # noqa: BLE001 - unreadable delegation: not entitled
+            return False
+        if delegation.get("delegate") != host:
+            return False
+        if delegation.get("delegate") != report.get("host"):
+            return True           # delegated pass carries no holder epoch
+        if epoch is not None and (report.get("epoch") is None
+                                  or int(report["epoch"]) != int(epoch)):
+            return False
+        return bool(report["held"])
+    if not (report["held"] and report["host"] == host):
+        return False
+    if epoch is not None and (report.get("epoch") is None
+                              or int(report["epoch"]) != int(epoch)):
+        return False
+    return True
+
+
 def role_host_authorized(cfg) -> bool:
     """Is this process a timer of the role on the host it designates?
 
@@ -723,7 +763,7 @@ def run(cfg, args, *, credentials=()) -> int:
                                      code=report.get("code") or "",
                                      detail=report.get("detail") or ""),
                              ensure_ascii=False, sort_keys=True), file=stream)
-        else:
+        elif not (getattr(args, "loop", None) and result == "standby"):
             print("role %s on %s: %s%s%s" % (
                 report.get("role") or name, host, result,
                 " (alerts delegated)" if report.get("delegated") else "",
@@ -969,6 +1009,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-left", type=float, default=0.0,
                         help="refuse to start below S seconds of lease left "
                              "(default 0; ignored by a delegated pass)")
+    parser.add_argument("--loop", dest="loop", type=float, default=None,
+                        help="resident gate (#11710): stay alive, sleep S "
+                             "seconds between gate reads and command runs")
     parser.add_argument("--dry-run", action="store_true",
                         help="print the decision; run nothing")
     parser.add_argument("--json", action="store_true",
@@ -1002,6 +1045,16 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # configuration illisible : rien ne tourne
         print("ameesh role run: %s" % exc, file=sys.stderr)
         return 1
+    if getattr(args, "loop", None) is not None:
+        interval = max(0.05, float(args.loop))
+        try:
+            while True:
+                code = run(cfg, args)
+                if code == 2:
+                    return code
+                time.sleep(interval)
+        except KeyboardInterrupt:
+            return 0
     try:
         return run(cfg, args)
     except RoleError as exc:

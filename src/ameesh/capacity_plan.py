@@ -961,6 +961,157 @@ def _compute(snapshot, quantity="p50"):
     return out
 
 
+def target_holds(date, period):
+    """Does a p80 local day (`YYYY-MM-DD`) hold an accepted roadmap period?"""
+    if not isinstance(period, dict) or not isinstance(date, str) or not date:
+        return False
+    precision = period.get("precision")
+    if precision == "day":
+        value = period.get("value")
+        return isinstance(value, str) and bool(value) and date <= value
+    if precision == "month":
+        value = period.get("value")
+        return isinstance(value, str) and bool(value) and date[:7] <= value
+    if precision == "window":
+        end = period.get("end")
+        return isinstance(end, str) and bool(end) and date <= end
+    return False
+
+
+def _card_day(value):
+    """A Project card `target` that is an ISO day (`YYYY-MM-DD`), or None."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if len(text) < 10:
+        return None
+    day = text[:10]
+    try:
+        datetime.strptime(day, "%Y-%m-%d")
+    except ValueError:
+        return None
+    return day
+
+
+def roadmap_constraint(roadmap):
+    """The accepted delivery target of one roadmap Project, or its card target.
+
+    #11710 cadrage: the date compared is the `accept-target` of the Project's
+    delivery milestone (`initial_target`, written by `accept-target`), never a
+    proposal or a forecast. A missing accepted delivery target falls back to
+    the Project card's `target` note when it is an ISO day, and says so in the
+    returned note (motif). Returns `(constraint, note)`; `constraint` is
+    `{"milestone", "target", "source"}` or None.
+    """
+    if not isinstance(roadmap, dict):
+        return None, "no roadmap project configured"
+    delivery = roadmap.get("delivery_milestone")
+    by_id = {str(row.get("id")): row for row in roadmap.get("milestones") or ()
+             if isinstance(row, dict) and row.get("id")}
+    source = by_id.get(str(delivery)) if delivery else None
+    period = (source or {}).get("initial_target")
+    if isinstance(period, dict) and period.get("precision") in (
+            "day", "month", "window"):
+        return ({"milestone": str(delivery), "target": period,
+                 "source": "accept-target"}, "")
+    day = _card_day(roadmap.get("card_target"))
+    if day is not None:
+        return ({"milestone": str(delivery) if delivery else "card",
+                 "target": {"precision": "day", "value": day},
+                 "source": "card"},
+                "delivery milestone missing an accepted target: "
+                "card target %s used" % day)
+    return None, "no accepted delivery target and no usable card target"
+
+
+def _accepted_constraints(snapshot):
+    """The accepted delivery constraint of a snapshot, as a list."""
+    constraint, _note = roadmap_constraint(snapshot.get("roadmap"))
+    return [constraint] if constraint is not None else []
+
+
+def _late_milestones(constraints, delivery, milestones, portfolio):
+    """Late accepted milestones for one projected capacity."""
+    by_id = {str(row.get("id")): row for row in milestones or ()}
+    late = []
+    for item in constraints:
+        ident = str(item.get("milestone"))
+        period = item.get("target")
+        source = by_id.get(ident)
+        if source is None and (ident == delivery or delivery is None):
+            source = portfolio
+        p80 = ((source or {}).get("p80") or {}).get("date")
+        if not target_holds(p80, period):
+            late.append({"milestone": ident, "target": period, "p80": p80,
+                         "source": item.get("source")})
+    return late
+
+
+def _target_capacity(snapshot, out):
+    """#11710: smallest declared capacity whose p80 holds accepted dates.
+
+    The hosts are tried as nested prefixes in their declared placement order
+    (the caller orders them governance first, burst last, `host_priority`);
+    the capacity is the retained hosts with their declared slots, and `agents`
+    counts the total slots. The date of each Project is the accepted delivery
+    target, falling back to the Project card's `target` with an explicit
+    reason; an accepted date the full declared capacity cannot hold is
+    reported as `over-capacity` (the owner alert of #11705), never silently
+    lowered.
+    """
+    roadmap = snapshot.get("roadmap")
+    constraint, note = roadmap_constraint(roadmap)
+    constraints = [constraint] if constraint is not None else []
+    if not constraints:
+        return {"status": "no-accepted-date", "found": False,
+                "reason": note}
+    delivery = (roadmap or {}).get("delivery_milestone")
+    hosts = [deepcopy(host) for host in snapshot.get("hosts") or ()
+             if isinstance(host, dict) and host.get("name")]
+    full_late = _late_milestones(constraints, delivery,
+                                 out.get("milestones", []), out.get("portfolio"))
+    if full_late:
+        return {"status": "over-capacity", "found": False,
+                "reason": ("the full declared capacity does not hold the "
+                           "accepted dates" + ("; " + note if note else "")),
+                "late": full_late, "accepted": constraints}
+    if not hosts:
+        return {"status": "no-accepted-date", "found": False,
+                "reason": "no declared host to size the capacity"}
+    calendar = _calendars(snapshot.get("members"))
+    chosen = hosts
+    for size in range(1, len(hosts) + 1):
+        if size == len(hosts):
+            break                         # the full capacity already holds
+        candidate = deepcopy(snapshot)
+        candidate["hosts"] = deepcopy(hosts[:size])
+        try:
+            p50 = _compute(candidate, "p50")
+            p80 = _compute(candidate, "p80")
+        except PlanningError:
+            # a host pin or reservation this smaller capacity cannot admit:
+            # it does not hold the accepted date, try the next capacity
+            continue
+        milestones, portfolio = _milestone_forecast(
+            candidate, {row["id"]: row for row in p50["lots"]},
+            {row["id"]: row for row in p80["lots"]}, calendar)
+        if not _late_milestones(constraints, delivery, milestones, portfolio):
+            chosen = hosts[:size]
+            break
+    target_hosts = [{"name": str(host["name"]),
+                     "slots": integer(host["slots"], "host slots")}
+                    for host in chosen]
+    reason = "smallest declared capacity holding the accepted delivery date"
+    if note:
+        reason += "; " + note
+    return {"status": "found", "found": True, "reason": reason,
+            "target": {"hosts": target_hosts,
+                       "hosts_count": len(target_hosts),
+                       "agents": sum(row["slots"] for row in target_hosts)},
+            "accepted": constraints,
+            "late": []}
+
+
 def forecast(snapshot, *, previous=None):
     """Recompute and publish a JSON view; optionally size extra slots.
 
@@ -981,6 +1132,7 @@ def forecast(snapshot, *, previous=None):
     out.update(milestones=milestones, portfolio=portfolio,
                reference=_reference_status(snapshot),
                proposals=proposals, proposal_notes=notes)
+    out["capacity_target"] = _target_capacity(snapshot, out)
     warnings = list(out.get("warnings", [])) + list(high.get("warnings", []))
     for field, code in (("roadmap_warning", "roadmap-host-fallback"),
                         ("roadmap_error", "roadmap-unreadable")):
@@ -1140,7 +1292,8 @@ def _roadmap_project(db, cfg, project):
         return None, "roadmap project %s: %s" % (key, exc)
     return {"id": key, "revision": definition["revision"],
             "version": status["version"], "milestones": status["milestones"],
-            "delivery_milestone": status["delivery_milestone"]}, None
+            "delivery_milestone": status["delivery_milestone"],
+            "card_target": definition.get("target")}, None
 
 
 
@@ -1201,6 +1354,18 @@ def project_snapshot(db, project, settings, *, canons=None, cfg=None):
             reserved = slot_reservations.of_host(canons, str(host["name"]))
             if reserved:
                 host["reservations"] = reserved
+    # #11710 : l'ordre de placement (gouvernance d'abord, burst en dernier,
+    # charge de l'hôte en départage) est aussi l'ordre des paliers de capacité
+    # cible et l'ordre d'attribution des créneaux.
+    if len(out.get("hosts") or ()) > 1:
+        try:
+            from . import host_priority
+            placement = host_priority.priority(
+                None, db=db, cfg=cfg, canons=canons,
+                hosts=[str(host.get("name")) for host in out["hosts"]])
+            out["hosts"].sort(key=lambda host: placement["key"](host.get("name")))
+        except Exception:  # noqa: BLE001 - un ordre de priorité ne casse pas le plan
+            pass
     overrides = {integer(r["id"], "lot override"): r for r in out.pop("lots", [])}
     # #11418 : sous `chained_sublots`, un prérequis gelé d'un sous-lot enchaîné
     # ne le retient plus (même lecture que la prise)

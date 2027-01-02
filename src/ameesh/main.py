@@ -218,6 +218,11 @@
         same output and exit code, local fallback;
   ameesh placement check [--agent A] [--capability C]
         allowed or refused placements, and eligible hosts (C: declared host capability);
+  ameesh capacity target [--json] [--now EPOCH]
+        #11710: smallest declared capacity (hosts, agent places and CI
+        runners kept apart) holding the accepted delivery dates of the
+        configured Projects, their p80, reason and under-utilisation;
+        schema ameesh-capacity-target/1; read-only;
   ameesh plan <accept|add|cancel|done|export|get|import|list|propose|show|update|validate>
         add "what" --due DATE [--proposed] [--key K]; update eN;
         import FILE [--apply] [--update]; export [--project P]; validate [FILE];
@@ -718,6 +723,10 @@ def _dispatch(argv: list[str] | None) -> int:
         # L96 : feuille de route (engagements, propositions, Gantt)
         from . import roadmap
         return roadmap.main(rest)
+    if command == "capacity":
+        # #11710 : capacité cible (gouvernance, hôtes d'agents, CI à part)
+        from . import capacity_target
+        return capacity_target.main(rest)
     if command == "memory":
         from . import persona_memory
         return persona_memory.main(rest)

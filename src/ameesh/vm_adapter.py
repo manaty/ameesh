@@ -1023,7 +1023,7 @@ def _parked_id(lot, parked):
 
 def wake_due(host, control, listing, lots, controls, holds, *, now, horizon, target,
              ci=None, prevalidation=None, startable=(), due=None, frozen=None,
-             held_lots=()):
+             held_lots=(), governance=None, burst=None, loads=None):
     """Only necessary capacity: immediate work, scheduled wake, CI queue,
     a due prevalidation (#8537), or a startable unassigned lot (#8419).
 
@@ -1063,7 +1063,9 @@ def wake_due(host, control, listing, lots, controls, holds, *, now, horizon, tar
     # declared admission, as every other reader already treats it.
     known = {h for a in listing for h in (a.get('admitted_hosts') or ())}
     if host_release.return_targets(control, listing, controls, known_hosts=known,
-                                   holds=holds, startable=startable, due=due):
+                                   holds=holds, startable=startable, due=due,
+                                   governance=governance, burst=burst,
+                                   loads=loads):
         return True
     return adapter_wake_due(host, control, listing, lots, controls, holds,
                             now=now, horizon=horizon, frozen=frozen,
@@ -2157,10 +2159,15 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
         # #9718: the same per-lot due map as the drain guard, so a lot waiting
         # on someone else does not cancel the drain at the first tick.
         author_due = host_release.due_map(store, listing, host)
+        from . import host_priority
+        placement = host_priority.priority(
+            None, db=tx, cfg=cfg, listing=listing, now=now)
         due = wake_due(host, control, listing, lots, controls, holds, now=now,
                        horizon=delay, target=target, ci=ci,
                        prevalidation=prevalidation, startable=startable,
-                       due=author_due, frozen=frozen, held_lots=held_lots)
+                       due=author_due, frozen=frozen, held_lots=held_lots,
+                       governance=placement["governance"],
+                       burst=placement["burst"], loads=placement["loads"])
         if due or control.get('return_requested_ts') is not None or control['mode'] == 'returning':
             deadline = control.get('return_ts')
             deadline_only = (due and isinstance(deadline, (float, int))
@@ -2171,7 +2178,10 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
                                               prevalidation=prevalidation,
                                               startable=startable,
                                               due=author_due, frozen=frozen,
-                                              held_lots=held_lots))
+                                              held_lots=held_lots,
+                                              governance=placement["governance"],
+                                              burst=placement["burst"],
+                                              loads=placement["loads"]))
             if deadline_only:
                 for row in q.pending_all(host):
                     if row['state'] == 'idle-drained' and current(control, row):

@@ -2024,6 +2024,18 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
         return family_of(row.get("harness"), document.families) not in (
             document.auto_take_excluded_families(now))
 
+    # #11710 : priorité de placement lue une fois par passage — hôte de
+    # gouvernance d'abord, hôtes ordinaires ensuite, burst en dernier, la
+    # charge de l'hôte (load1/cœurs, PSI) départageant dans une classe.
+    placement: dict = {}
+
+    def placement_key(host):
+        if not placement:
+            from . import host_priority
+            placement.update(host_priority.priority(
+                None, db=db, cfg=cfg, canons=canons, listing=listing, now=now))
+        return placement["key"](host)
+
     def candidates(threshold: float, skip=(), waiting_free: bool = False) -> list:
         out = []
         for row in sous_utilisation.idle_agents(listing, now, threshold,
@@ -2046,8 +2058,11 @@ def auto_take(cfg, db, *, now: float | None = None, idle_s: float = DEFAULT_TAKE
             if is_paid(row) and balance_low:
                 continue
             out.append(row)
-        # forfaits d'abord, puis le repos le plus long
-        out.sort(key=lambda r: (is_paid(r), sous_utilisation.idle_since(r), r["name"]))
+        # #11710 : forfaits d'abord, puis la priorité d'hôte (gouvernance,
+        # ordinaire, burst ; charge de l'hôte en départage), puis le repos le
+        # plus long, puis le nom.
+        out.sort(key=lambda r: (is_paid(r), placement_key(r.get("host")),
+                                sous_utilisation.idle_since(r), r["name"]))
         return out
 
     def within_budget(row) -> bool:

@@ -610,6 +610,10 @@ def _fresh_reading(cfg, db, host, *, now, after=None):
 #: #10935: prefix of the refusal recorded when a host holds a governance role
 #: with no ready candidate on another host; `alerts()` matches it too.
 GOVERNANCE_BLOCKED_PREFIX = "governance: "
+#: #11710: prefix of the refusal recorded when the only agent carrying a
+#: declared role or capability (e.g. the delegated composer `composition` /
+#: `integrate`) lives on the host about to be stopped; it must be moved first.
+UNIQUE_CAPACITY_BLOCKED_PREFIX = "unique role/capacity: "
 
 
 def _reading_is_fresh(cfg, reading, now):
@@ -918,6 +922,116 @@ def governance_drain_blocker(db, host, *, cfg=None, canons=None, listing=None,
             % (host, "; ".join(blocked)))
 
 
+def _declared_tokens(value) -> set:
+    """Read a registry `roles`/`capabilities` projection as lowercase tokens."""
+    if value is None:
+        return set()
+    if isinstance(value, str):
+        import json
+        text = value.strip()
+        if not text:
+            return set()
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            parsed = [part for part in text.split(",")]
+        value = parsed
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return {str(item).strip().lower() for item in value
+                if str(item).strip()}
+    return set()
+
+
+def _canon_declared_tokens(canons) -> dict:
+    """`{token: [agent names]}` declared by the canon Agent cards (#11710).
+
+    The canon is the declaration source (a registry row is only its synced
+    projection): a test or a local registry without Agent cards declares no
+    unique role or capability. Duplicate cards of the same agent count once.
+    """
+    holders: dict = {}
+    for canon in canons or ():
+        for agent in getattr(canon, "agents", ()) or ():
+            name = str(getattr(agent, "title", "") or "").strip()
+            if not name:
+                continue
+            tokens = set()
+            for value in (getattr(agent, "roles", None),
+                          getattr(agent, "capabilities", None)):
+                tokens |= _declared_tokens(value)
+            for token in tokens:
+                holders.setdefault(token, set()).add(name)
+    return {token: sorted(names) for token, names in holders.items()}
+
+
+def unique_capacity_drain_blocker(db, host, *, listing=None, canons=()):
+    """#11710: why draining `host` would leave a role or capability with no
+    holder elsewhere, or None.
+
+    Canon/mesh rule relayed by mesh-design: before stopping a host, ameesh
+    verifies that no unique role or capability remains there (the example is
+    the delegated composer `mty-amh-impl-01`, role `composition`, capability
+    `integrate`, on AG1) and moves it first.
+
+    A token is unique when exactly one Agent card of the canon declares it as
+    a role or a capability. Its sole holder blocks the drain only while an
+    active (non-retired, non-ephemeral, non-stopped) registry row of that
+    holder lives on `host` and is admitted on no other host: the operator can
+    move it first (add another admitted host or change its placement). An
+    unreadable listing is doubt and refuses the drain; no loaded canon
+    declares nothing unique.
+    """
+    if listing is None:
+        try:
+            from . import storage
+            listing = storage.of(db).operations.listing()
+        except Exception as exc:  # noqa: BLE001 - doubt refuses the drain
+            return (UNIQUE_CAPACITY_BLOCKED_PREFIX
+                    + "listing unreadable: %s" % exc)
+    host = str(host or "")
+    declared = _canon_declared_tokens(canons)
+    unique = {token: names[0] for token, names in declared.items()
+              if len(names) == 1}
+    if not unique:
+        return None
+    rows: dict = {}
+    for row in listing or ():
+        if not isinstance(row, dict):
+            continue
+        if row.get("retired_ts") is not None or row.get("ephemeral"):
+            continue
+        if str(row.get("status") or "").strip().lower() == "stopped":
+            continue
+        name = str(row.get("name") or "")
+        if name:
+            rows.setdefault(name, []).append(row)
+    blocked = []
+    for token, name in sorted(unique.items()):
+        for row in rows.get(name, ()):
+            if str(row.get("host") or "") != host:
+                continue
+            admitted = row.get("admitted_hosts") or ()
+            if isinstance(admitted, str):
+                text = admitted.strip()
+                if text.startswith("[") or text.startswith("{"):
+                    inner = text.strip("[]{}")
+                    admitted = [part.strip().strip('"')
+                                for part in inner.split(",")]
+                else:
+                    admitted = [part.strip() for part in text.split(",")]
+            others = {str(other) for other in admitted
+                      if other and str(other) != host}
+            if others:
+                continue
+            blocked.append("%s=%s" % (token, name))
+            break
+    if not blocked:
+        return None
+    return (UNIQUE_CAPACITY_BLOCKED_PREFIX
+            + "only holder(s) on %s must be moved before the drain: %s"
+            % (host, ", ".join(blocked)))
+
+
 def auto_drain_blocker(footprint, control, *, hook, held=None):
     """Why a burst host must not be drained automatically, or None.
 
@@ -1150,15 +1264,24 @@ def _free_placed_agent(row):
                 or row.get("restart_requested_ts") is not None)
 
 
-def _best_wake_host(counts):
-    """The host with the most free agents for a project; the name breaks ties."""
+def _best_wake_host(counts, *, key=None):
+    """The host to wake: placement priority first (`#11710`), then the most
+    free agents for the project, then a stable name."""
     if not counts:
         return None
-    return sorted(counts, key=lambda host: (-counts[host], host))[0]
+    if key is None:
+        return sorted(counts, key=lambda host: (-counts[host], host))[0]
+
+    def order(host):
+        priority = key(host)
+        # `key` is `(rank, load, name)` from `host_priority`
+        return (priority[0], priority[1], -counts[host], priority[2])
+    return sorted(counts, key=order)[0]
 
 
-def _unassigned_wake_hosts(listing, controls, startable, *, known_hosts, holds):
-    """#8419: `{project: host}` — the one host a startable lot wakes.
+def _unassigned_wake_hosts(listing, controls, startable, *, known_hosts, holds,
+                           governance=None, burst=None, loads=None):
+    """#8419/#11710: `{project: host}` — the one host a startable lot wakes.
 
     A lot wakes **one** host, not every stopped host that could take it: among
     the automatic withdrawals holding a free placed agent for the lot's
@@ -1166,14 +1289,18 @@ def _unassigned_wake_hosts(listing, controls, startable, *, known_hosts, holds):
     ties). An idle agent already on an open host is capacity for that project,
     so nothing is woken: the open host takes the lot.
 
-    An agent admitted on another open host is left to the relocation path,
-    like the assigned-work branch. A lot without a known project wakes the
-    host with the most free agents only when no open idle capacity exists at
-    all (a missing project is never guessed into an arbitrary one).
+    #11710: the governance host is woken first, then the other agent hosts,
+    and a burst host only last; the host load breaks ties inside a class. The
+    governance host is also readable from the listing itself (elected rows),
+    and the burst classes / loads are passed when the caller read them.
     """
-    from . import file_decoupage, sous_utilisation
+    from . import file_decoupage, host_priority, sous_utilisation
     if not startable:
         return {}
+    if governance is None:
+        governance = host_priority.governance_hosts_from_listing(listing)
+    wake_key = host_priority.ranker(
+        governance=governance, burst=burst or (), loads=loads or {})
     open_hosts = _open_hosts(controls, known_hosts, holds)
     # The open-capacity read must not count the drained hosts as open: they
     # are not in `_open_hosts`, and a host outside `known_hosts` still carries
@@ -1218,14 +1345,16 @@ def _unassigned_wake_hosts(listing, controls, startable, *, known_hosts, holds):
         project = projects_mod.lot_project(lot)
         if project is None:
             if not open_projects:
-                chosen.setdefault(None, _best_wake_host(totals))
+                chosen.setdefault(None, _best_wake_host(totals, key=wake_key))
         elif project not in open_projects:
-            chosen.setdefault(project, _best_wake_host(counts.get(project, {})))
+            chosen.setdefault(project, _best_wake_host(counts.get(project, {}),
+                                                       key=wake_key))
     return {project: host for project, host in chosen.items() if host}
 
 
 def return_targets(control, listing, controls, *, known_hosts, holds,
-                   startable=(), due=None, frozen_actions=None):
+                   startable=(), due=None, frozen_actions=None,
+                   governance=None, burst=None, loads=None):
     """Agents whose pending work can only run on this withdrawn host.
 
     An elected role moves by election, never by waking a drained host. An
@@ -1269,8 +1398,9 @@ def return_targets(control, listing, controls, *, known_hosts, holds,
     mail_key = "urgent_unread" if _dated_manual_drain(control) else "unread"
     wake_projects: set = set()
     if control.get("automatic") and startable:
-        chosen = _unassigned_wake_hosts(listing, controls, startable,
-                                        known_hosts=known_hosts, holds=holds)
+        chosen = _unassigned_wake_hosts(
+            listing, controls, startable, known_hosts=known_hosts, holds=holds,
+            governance=governance, burst=burst, loads=loads)
         wake_projects = {project for project, chosen_host in chosen.items()
                          if chosen_host == host}
     out = []
@@ -2011,9 +2141,12 @@ def _auto_drain_due(cfg, db, canons, host, *, hook, control, listing, holds,
     # at mesh rest, a stopped/idle-drained burst candidate with a lifecycle
     # hook) is no automatic withdrawal due either: the scanner would refuse it
     # too.
-    return governance_drain_blocker(
-        db, host, cfg=cfg, canons=canons, listing=listing, holds=holds,
-        now=now) is None
+    if governance_drain_blocker(
+            db, host, cfg=cfg, canons=canons, listing=listing, holds=holds,
+            now=now) is not None:
+        return False
+    return unique_capacity_drain_blocker(
+        db, host, listing=listing, canons=canons) is None
 
 
 def adapter_lot_hosts(cfg, db, listing, *, canons, now=None):
@@ -2243,8 +2376,15 @@ def _advance(cfg, api, db, row, *, controls, listing, canons, canon_unknown,
     # guard. The aggregate `actionable_lots` counts lots that do not owe the
     # agent a gesture, and waking on them cancels an accepted drain.
     due = due_map(storage.of(db), listing, host)
+    from . import host_priority
+    placement = host_priority.priority(
+        None, db=db, cfg=cfg, canons=canons, listing=listing, hosts=known,
+        now=now)
     targets = return_targets(row, listing, controls, known_hosts=known,
-                             holds=holds, startable=startable, due=due)
+                             holds=holds, startable=startable, due=due,
+                             governance=placement["governance"],
+                             burst=placement["burst"],
+                             loads=placement["loads"])
     # #10053: a dated manual drain is an operator window, like the ordinary
     # mail rule of #8129. The two capacity causes a packet can create -- a CI
     # job waiting on this host's runners, a prevalidation demand on its freeze
@@ -2465,6 +2605,12 @@ def _auto_drain(cfg, api, db, host, *, owner, listing, canons, holds, controls,
     if governance is not None:
         api.note_release_blocked(host, owner=owner, reason=governance,
                                  source="governance")
+        return None
+    unique = unique_capacity_drain_blocker(db, host, listing=listing,
+                                            canons=canons)
+    if unique is not None:
+        api.note_release_blocked(host, owner=owner, reason=unique,
+                                 source="unique-capacity")
         return None
     api.note_release_blocked(host, owner=owner)
     # #8553 (B de cx2): a declared lending host proves its guest shell and
