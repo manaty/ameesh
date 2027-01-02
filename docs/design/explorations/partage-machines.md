@@ -115,7 +115,7 @@ to give capacity back to a guest.
 
 **Mechanisms, resource by resource.**
 
-| Resource | Firm, enforced by the kernel | Kept by the guard | Only relative |
+| Resource | Upper bound enforced by the kernel | Kept by the guard | Only relative |
 |---|---|---|---|
 | CPU | `cpu.max` of the parent (`L`) and of each guest | cap of guest j: `L − Σ_{i≠j} G_i` while the others ask for their guarantee, otherwise `m_j` | `cpu.weight` between guests, in proportion to `g`, above the guarantees only |
 | memory | `memory.max` of the parent and of each guest | the same cap; memory held above it is freed by the reclaim tiers (draining, then stop) | `memory.low` between guests, a tiebreaker for kernel reclaim, never a promise |
@@ -126,16 +126,52 @@ to give capacity back to a guest.
 use**, against principle 1, and could push the owner's applications into
 the global OOM killer.
 
-**Reaction time.** The guard re-evaluates every 5 s. A guest that asks for
-its guarantee gets it back:
+**What is promised: conditional objectives, not guarantees.** The guard
+cannot promise a delay or a threshold. It promises to **act** as soon as it
+sees a shortfall, and to say so when the objective is missed. The charter
+sets two objectives per machine: `T_cpu`, the time in which a guest that
+asks for its CPU guarantee gets it back, and `T_mem`, the same for memory.
+Defaults belong to the study, not to this note. The objectives only hold
+under these hypotheses:
 
-- for CPU, within one evaluation cycle (about 10 s), because lowering
-  another guest's `cpu.max` takes effect at once;
-- for memory, within `drain_seconds + 30 s` at most, the time the other
-  guest needs to drain or be stopped (contract, tiers 3 and 4).
+1. the guard is alive and its state is fresh (contract, section 5.3);
+2. the shortfall comes from another guest, inside `ameesh-guests.slice`;
+3. the borrower obeys `draining` in time, or can be stopped;
+4. the memory to take back can actually be freed: page cache and
+   reclaimable memory, or processes the guard can stop.
 
-The note promises exactly this: `G_i(t)` within that delay. It does not
-promise `g_i` when the owner is using the machine.
+**Observable limits.** Even under these hypotheses, some things escape the
+guard, and the note does not hide them:
+
+- **Load outside the hierarchy.** The owner's applications, system services
+  and the kernel itself compete with every guest. `L(t)` follows them only
+  at the pace of the measure, so a guest can get less than `G_i(t)` until
+  the next decision.
+- **The measure.** The guard samples every 5 s and decides on 10 s and
+  60 s averages. A spike shorter than that is not seen. A PSI average below
+  a threshold does not prove that no task waited.
+- **Memory.** Lowering a guest's `memory.max` below its use first makes the
+  kernel reclaim, which costs I/O to everyone, and then OOM-kills **inside
+  that guest's slice**. Anonymous memory is only freed when its processes
+  stop. Memory the kernel keeps for itself (slab, page tables) is
+  attributed late, or not at all.
+- **CPU.** `cpu.max` caps a borrower at once, but the scheduler shares by
+  period. A guest that gets its quota back still shares the CPUs with the
+  owner's applications.
+
+**Behaviour when an objective is missed, or under pressure.**
+
+| Observed | What the guard does | What is recorded |
+|---|---|---|
+| a guest asks for its guarantee and does not measure it after `T_cpu` or `T_mem`, while another guest is above its own `G` | it goes up one tier on that borrower, up to stopping it | `guarantee_unmet`, cause `guest`, in the register |
+| same shortfall, while no guest is above its `G` | the shortfall comes from outside the hierarchy: the guard lowers `L(t)` and recomputes every `G`, and never punishes a guest that is not over its share | `guarantee_unmet`, cause `owner` or `system` |
+| the borrower does not acknowledge `drained` by its deadline | stop (contract, tier 4); an OOM kill, if there is one, stays in the borrower's slice | `reclaim_forced` |
+| the owner's use crosses a `reclaim` threshold | every guest goes down the tiers at once (reduce, then drain, then stop), whatever its guarantee | the contract's reason (`app_memory`, `app_cpu`, …) |
+| the guard dies, or its state is stale | every guest closes by default (contract, principle 4) | nothing new: each guest already logs a closed gate |
+| the same guest misses its objective again and again over the charter's window | nothing more automatic | a signal to the machine's responsible human, through each mesh's channel |
+
+A single missed objective is never escalated to a human: it is recorded,
+and the guard keeps acting.
 
 **Order of withdrawal when capacity shrinks.** When `L(t)` falls, or when a
 guest claims its guarantee, the guard takes back capacity in the reverse
@@ -152,16 +188,20 @@ every guest is stopped.
 
 **Verifiable scenarios.** These become the golden sets of the study, in the
 style of `tests/dore/capacity_guard/`. Each is checked on the guests'
-measured use, not on the state the guard writes.
+**measured** use and on the register, not on the state the guard writes.
+An expected result holds under the hypotheses above. When a hypothesis
+fails, the expected result is the recorded entry of the failure table.
 
-| # | Start | Event | Expected, and within what delay |
+| # | Start | Event | Expected |
 |---|---|---|---|
-| S1 | `L` = 6 CPU, `g` = 2 / 2, A idle, B uses 5 on a loan | A asks for 2 CPU | within about 10 s, B's `cpu.max` is at most 4 and A measures at least 2 CPU |
-| S2 | `L` = 20 GiB, `g` = 6 / 6, B holds 13 GiB (7 on loan) | A asks for its 6 GiB | B gets `draining` (reason `reclaimed`); within `drain_seconds + 30 s`, B's `memory.max` is at most 14 GiB and A allocates 6 GiB without an OOM kill |
-| S3 | `L` = 20 GiB, `g` = 6 / 6, both at their guarantee | the owner's use brings `L` down to 8 GiB | loans end first; then `G` = 4 / 4; a guest above 4 GiB is drained; the owner's use never crosses a `reclaim` threshold because of a guest |
+| S1 | `L` = 6 CPU, `g` = 2 / 2, A idle, B uses 5 on a loan | A asks for 2 CPU | B's `cpu.max` falls to at most 4 at the next decision; A measures at least 2 CPU within `T_cpu`, or the register shows `guarantee_unmet` with its cause |
+| S2 | `L` = 20 GiB, `g` = 6 / 6, B holds 16 GiB (10 on loan) | A asks for its 6 GiB | B's cap becomes 14 GiB, so 2 GiB must come back: B gets `draining` (reason `reclaimed`), then is stopped if it has not drained by its deadline; within `T_mem`, B measures at most 14 GiB and A allocates 6 GiB, or the register shows `guarantee_unmet` or `reclaim_forced`; no OOM kill outside B's slice |
+| S3 | `L` = 20 GiB, `g` = 6 / 6, A and B at 6 GiB each, B also holds 4 GiB on loan | the owner's use brings `L` down to 8 GiB | B's loan ends first; then `G` = 4 / 4, and both guests are brought down to 4 GiB by the tiers; the owner's use never crosses a `reclaim` threshold because of a guest |
 | S4 | both guests active | owner pause, or battery below the threshold | every guest is `draining`, then `stopped`; reservations falling in the pause lapse (section 9) |
-| S5 | A at its guarantee, B holds a `normal` reservation above its own | A books an `incident` reservation, within its allowance | B's reservation is cut back, and A's incident capacity is granted within the delays above; past the allowance, A's request is treated as `normal` |
+| S5 | A at its guarantee, B holds a `normal` reservation above its own | A books an `incident` reservation, within its allowance | B's reservation is cut back and A's incident capacity is granted, within the objectives; past the allowance, A's request is treated as `normal` |
 | S6 | a guest, under its own identity | tries to raise its `cpu.max` or `memory.max`, or to read the other guest's gate or files | refused (`ProtectControlGroups`, permissions of the gate directories, `ProtectProc=invisible`) |
+| S7 | `g` = 2 / 2, both guests at their guarantee | the owner starts a build that takes every CPU | no guest is above its `G`: the guard lowers `L`, records `guarantee_unmet` with cause `owner`, and neither guest is stopped for it |
+| S8 | B holds memory above its cap, and ignores `draining` | its deadline passes | B is stopped (tier 4); `reclaim_forced` is recorded; an OOM kill, if any, is in B's slice only |
 
 ### 4. Reservations with a time limit
 
@@ -276,6 +316,8 @@ says "no state is shared".
   its full guarantee first?
 - **Incidents**: who may declare an incident reservation, and how large the
   per-guest allowance is.
+- **Objectives**: the first values of `T_cpu` and `T_mem` for the HP and
+  `pc-smichea`, and the window over which repeated misses are signalled.
 - **Past consumption**: the length of the sliding window.
 - **Osage**: does the Osage mesh run ameesh (so the same guest code), or
   another executor that would follow only the contract and its golden sets?
