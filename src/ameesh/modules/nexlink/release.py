@@ -659,6 +659,37 @@ def tree_proof_text(sha, proof):
             % (sha[:12], proof["head"][:12], runs or "no run on the head"))
 
 
+def reused_tree_proof(project, pending):
+    """#11861: the frozen candidate tree is a develop commit already qualified.
+
+    A cutoff frozen on a develop head green by itself (`head == base`, no
+    `tree_green`) or by its inherited tree proof (`tree_green`) has the head's
+    tree when `main` adds nothing. Its final-tree CI would prove that exact
+    tree again: the engine reuses the develop proof and dispatches no part,
+    leaving the runners to the train carrying new work. Returns the reused
+    proof or None; a different tree keeps the normal plan and dispatch rank.
+    """
+    sha, head, base = pending.get("sha"), pending.get("head"), pending.get("base")
+    if not (isinstance(sha, str) and sha and isinstance(head, str) and head
+            and head == base):
+        return None
+    inherited = pending.get("tree_green")
+    if isinstance(inherited, dict):
+        reference = inherited.get("head") or head
+        runs = inherited.get("runs") or []
+    else:
+        reference, runs = head, []
+    if not rc.same_tree(project.repo, sha, reference):
+        return None
+    tree = inherited.get("tree") if isinstance(inherited, dict) else None
+    tree = tree or rc._out(project.repo, "rev-parse", "--verify",
+                           "%s^{tree}" % sha).strip()
+    if not tree:
+        return None
+    return {"head": reference, "tree": tree,
+            "runs": [dict(row) for row in runs if isinstance(row, dict)]}
+
+
 def snapshot(project, *, fallback=True):
     """`(head, base, main, reading, proof)` of develop. `fallback=False`
     (#9861, review #51223: `packet-merge`): no release of an older green
@@ -2731,7 +2762,16 @@ def frozen_ci_evidence(pending, sha):
     would test the same code. The ledger is written before each dispatch and
     updated with its run, so it is the release engine's own proof (the same
     one `failing_ci_parts` reads).
+
+    #11861: a candidate whose tree was already qualified on develop dispatched
+    no final-tree part; its reused tree proof is the candidate's proof.
     """
+    reuse = pending.get("ci_reuse")
+    if isinstance(reuse, dict) and pending.get("sha") == sha:
+        return [{"workflow": row.get("workflow"),
+                 "id": row.get("id") or row.get("databaseId"),
+                 "url": row.get("url")}
+                for row in reuse.get("runs") or () if isinstance(row, dict)]
     parts = [part for part in pending.get("ci_parts") or () if isinstance(part, dict)]
     if not parts:
         raise rc.ReleaseError(
@@ -3321,8 +3361,14 @@ def _handoff_instructions(project, pending, *, landing=False):
                           for row in rows)))
     when = datetime.datetime.fromtimestamp(float(pending["handoff"]["deadline"]),
                                            datetime.timezone.utc)
-    proof = ("CI de la tête gelée verte ; delta d'atterrissage (version + notes) "
-             "sans CI relancée" if landing else "CI de l'arbre final verte")
+    if landing:
+        proof = ("CI de la tête gelée verte ; delta d'atterrissage (version + notes) "
+                 "sans CI relancée")
+    elif pending.get("ci_reuse"):
+        proof = ("arbre de la tête gelée déjà qualifié sur develop "
+                 "(preuve réutilisée, aucune part d'arbre final dispatchée)")
+    else:
+        proof = "CI de l'arbre final verte"
     apply_commands = ["scripts/migrate.sh %s apply %03d" %
                       ("staging" if row["target"] == "hub" else "content-staging",
                        row["version"]) for row in rows]
@@ -4023,6 +4069,15 @@ def execute(cfg, db, project, *, now, force=False, no_staging=False, version=Non
         ensure_ref(project, "refs/heads/" + pending["integration"], pending["sha"],
                    slot=slot, save=save, version=pending.get("version") or "")
         fetch(project, pending["integration"])
+        if (not pending.get("ci_reuse")
+                and not any(str(key).startswith("ci/")
+                            for key in (pending.get("dispatches") or {}))):
+            reused = reused_tree_proof(project, pending)
+            if reused is not None:
+                pending["ci_reuse"] = reused
+                pending["ci_parts"] = []
+                pending["ci_max_inflight"] = 1
+                save()
         if "ci_parts" not in pending:
             planned = ci_plan(project, pending)
             pending["ci_parts"] = planned["parts"]
