@@ -298,6 +298,18 @@ class MilestoneForecastTest(unittest.TestCase):
         self.assertIn("capacity-plan-", proposal["decision_id"])
         self.assertEqual(out["milestones"][0]["proposal"], proposal)
 
+    def test_six_roadmaps_each_produce_a_proposal(self):
+        roadmaps = [{"id": "acme/project-%s" % i, "revision": "rev-%s" % i,
+                     "version": i, "milestones": [{"id": "phase-1"}],
+                     "delivery_milestone": "phase-1"} for i in range(6)]
+        data = snapshot([lot(1, package_id="phase-1")], packages=PACKAGES,
+                        members={"alice": ALICE}, roadmaps=roadmaps)
+        out = plan.forecast(data)
+        self.assertEqual(len(out["proposals"]), 6)
+        self.assertEqual([p["revision"] for p in out["proposals"]],
+                         ["rev-%s" % i for i in range(6)])
+        self.assertEqual(len(out["milestones"][0]["proposals"]), 6)
+
 
 class ProjectSnapshotTest(unittest.TestCase):
     def test_live_members_packages_reference_and_roadmap_are_read(self):

@@ -547,9 +547,20 @@ def _proposals(snapshot, milestones, portfolio):
     roadmap project is read by `project_snapshot` from the live portfolio, or
     supplied directly in a standalone snapshot.
     """
-    roadmap = snapshot.get("roadmap")
-    if not isinstance(roadmap, dict) or not roadmap.get("id"):
-        return [], []
+    roadmaps = snapshot.get("roadmaps")
+    if roadmaps is None:
+        roadmaps = [snapshot.get("roadmap")]
+    docs, notes = [], []
+    for roadmap in roadmaps:
+        if not isinstance(roadmap, dict) or not roadmap.get("id"):
+            continue
+        project_docs, project_notes = _project_proposals(roadmap, snapshot, milestones, portfolio)
+        docs.extend(project_docs)
+        notes.extend(project_notes)
+    return docs, notes
+
+
+def _project_proposals(roadmap, snapshot, milestones, portfolio):
     project = str(roadmap["id"])
     by_id = {row["id"]: row for row in milestones}
     meta = snapshot.get("reference_meta")
@@ -582,7 +593,8 @@ def _proposals(snapshot, milestones, portfolio):
                "data": {"milestone": ident, "date": date},
                "reason": "capacity plan p50/p80 forecast (%s)" % reference}
         docs.append(doc)
-        source["proposal"] = doc
+        source.setdefault("proposal", doc)
+        source.setdefault("proposals", []).append(doc)
     return docs, notes
 
 
