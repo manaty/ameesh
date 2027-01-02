@@ -77,6 +77,12 @@ mécanique, ce que l'outillage exécute sans agent :
   `packet_stages.green_without_merge_seconds` (#11805, bloc optionnel) : les
   quatre seuils d'âge (secondes) des étapes de paquet ; bloc absent : `None`,
   la veille d'âge est désactivée, aucun seuil n'est supposé.
+- `packets.departure` (#11787, §11 bis, bloc optionnel) : `mode`
+  (`named-wait`), `reasons` (sous-ensemble de `DEPARTURE_REASONS`,
+  `nexlink-daily-prod` lu comme `prod-request`), `max_wait_hours` et
+  `project_lead_hours` (entiers positifs, défauts 24 et 4). Un paquet ne part
+  que si une raison déclarée tient. Bloc absent : `None`, le composeur garde
+  le départ dès qu'un lot est prêt ; aucune raison n'est supposée.
 - `projects.<projet>.repair_policy` (#6636, A5) : schéma `repair-policy/1`,
   interrupteur durable `paused` et règles explicites ; absent, inconnu ou
   invalide : observation seule. Aucune politique globale ni héritage.
@@ -195,7 +201,15 @@ _CONTRACT_SELECTION_KEYS = ("registry", "publish", "attestation_max_age_seconds"
 #: un nom de branche Git simple (`main`, `release/prod`) : ni `..`, ni `@{`,
 #: ni fin en `/`, `.` ou `.lock` — jamais une ref arbitraire ni un commit
 _BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
-_PACKETS_KEYS = ("cutoffs",)
+_PACKETS_KEYS = ("cutoffs", "departure")
+#: #11787 : clés du bloc optionnel `packets.departure` (départ sur attente nommée)
+_DEPARTURE_KEYS = ("mode", "reasons", "max_wait_hours", "project_lead_hours")
+#: #11787 : les raisons de départ d'un paquet, dans l'ordre où elles sont lues
+DEPARTURE_REASONS = ("incident", "project-delivery", "human-request",
+                     "prod-request", "max-wait")
+#: #11787 : l'ancien nom de `prod-request` au canon (PR manaty/home #405)
+DEPARTURE_ALIASES = {"nexlink-daily-prod": "prod-request"}
+DEPARTURE_MODES = ("named-wait",)
 #: #9861 : clés du bloc optionnel `release`
 _RELEASE_KEYS = ("trigger", "debounce_seconds")
 #: classes du plan L161f qu'un bloc `prevalidation` peut sélectionner
@@ -474,6 +488,24 @@ class PacketStages:
 
 
 @dataclass(frozen=True)
+class PacketDeparture:
+    """#11787 : `packets.departure`, le départ d'un paquet sur attente nommée.
+
+    `reasons` garde l'ordre canonique de `DEPARTURE_REASONS` ; une raison non
+    déclarée ne fait jamais partir un paquet."""
+
+    mode: str
+    reasons: tuple[str, ...]
+    max_wait_hours: int = 24
+    project_lead_hours: int = 4
+
+    def to_dict(self) -> dict:
+        return {"mode": self.mode, "reasons": list(self.reasons),
+                "max_wait_hours": self.max_wait_hours,
+                "project_lead_hours": self.project_lead_hours}
+
+
+@dataclass(frozen=True)
 class Session:
     """#4448 : le seuil de rotation de session, par harnais (canon §7).
 
@@ -656,6 +688,8 @@ class Document:
     packet_tests: PacketTests | None = None
     #: #11805 : seuils d'âge des étapes de paquet ; None = bloc absent
     packet_stages: PacketStages | None = None
+    #: #11787 : départ des paquets sur attente nommée ; None = bloc absent
+    packet_departure: PacketDeparture | None = None
     #: #3256 A : déclencheur du lot de découpage ; None = bloc absent
     queue_fill: QueueFill | None = None
     #: #4448 : seuil de rotation de session par harnais ; None = bloc absent
@@ -795,6 +829,9 @@ class Document:
             payload["packet_tests"] = self.packet_tests.to_dict()
         if self.packet_stages is not None:
             payload["packet_stages"] = self.packet_stages.to_dict()
+        if self.packet_departure is not None:
+            # #11787 : absent, la clé n'existe pas (compilation identique)
+            payload["packets"]["departure"] = self.packet_departure.to_dict()
         if self.queue_fill is not None:
             payload["file"] = self.queue_fill.to_dict()
         if self.session is not None:
@@ -873,6 +910,8 @@ class Mechanics:
     session: Session | None = None
     #: #11805 : seuils d'âge des étapes de paquet ; None = bloc absent
     packet_stages: PacketStages | None = None
+    #: #11787 : départ des paquets sur attente nommée ; None = bloc absent
+    packet_departure: PacketDeparture | None = None
 
     post_incident_bounds: object | None = None
     contract_selection: ContractSelection | None = None
@@ -1069,6 +1108,8 @@ class Mechanics:
             payload["staging"] = self.staging.to_dict()
         if self.paquet is not None:
             payload["paquet"] = self.paquet.to_dict()
+        if self.packet_departure is not None:
+            payload["packets"]["departure"] = self.packet_departure.to_dict()
         if self.contract_selection is not None:
             payload["contract_selection"] = {"registry": self.contract_selection.registry,
                                              "publish": self.contract_selection.publish}
@@ -1110,15 +1151,42 @@ def _cutoffs(value, where: str) -> tuple[str, ...]:
     return tuple(out)
 
 
-def _packets(value, where: str) -> tuple[str, ...]:
+def _packets(value, where: str, *, departure: bool = True) -> tuple[str, ...]:
     """Le bloc `packets` (#1757) : cadence explicite, jamais une durée locale.
 
     Bloc présent mais vide, clé inconnue, heure mal formée ou doublon : refus.
     L'absence du bloc n'est pas un repli — `compile_document` la traduit en
     tuple vide, et `last_packet`/`next_packet` refusent alors explicitement.
     """
-    data = _mapping(value, where, _PACKETS_KEYS)
+    # #11787 : `departure` n'est lu qu'au bloc global ; un projet qui le
+    # déclarerait serait ignoré en silence, il est refusé.
+    data = _mapping(value, where, _PACKETS_KEYS if departure else ("cutoffs",))
     return _cutoffs(data.get("cutoffs"), where + ".cutoffs")
+
+
+def _departure(value, where: str) -> PacketDeparture:
+    """#11787 : `packets.departure` ; mode et raisons requis, bornes par défaut."""
+    data = _mapping(value, where, _DEPARTURE_KEYS)
+    mode = data.get("mode")
+    if mode not in DEPARTURE_MODES:
+        raise MechanicsError("%s.mode: one of %s expected, got %r"
+                             % (where, ", ".join(DEPARTURE_MODES), mode))
+    raw = data.get("reasons")
+    if not isinstance(raw, list) or not raw:
+        raise MechanicsError("%s.reasons: a non-empty list is required" % where)
+    declared = set()
+    for item in raw:
+        name = DEPARTURE_ALIASES.get(item, item)
+        if name not in DEPARTURE_REASONS:
+            raise MechanicsError("%s.reasons: unknown reason %r (one of %s)"
+                                 % (where, item, ", ".join(DEPARTURE_REASONS)))
+        if name in declared:
+            raise MechanicsError("%s.reasons: duplicate reason %s" % (where, name))
+        declared.add(name)
+    bounds = {key: _positive_int(data[key], where + "." + key)
+              for key in ("max_wait_hours", "project_lead_hours") if key in data}
+    return PacketDeparture(mode=mode, reasons=tuple(
+        name for name in DEPARTURE_REASONS if name in declared), **bounds)
 
 
 def _release(value, where: str) -> tuple[str, int]:
@@ -1389,7 +1457,8 @@ def _overrides(value, where: str) -> tuple[ProjectOverride, ...]:
             cutoffs = _cutoffs(data["cutoffs"], scope + ".cutoffs")
         if "packets" in data:
             # bloc entier remplacé, comme `cutoffs` : jamais une fusion partielle
-            packet_cutoffs = _packets(data["packets"], scope + ".packets")
+            packet_cutoffs = _packets(data["packets"], scope + ".packets",
+                                      departure=False)
         if "build" in data:
             build = _mapping(data["build"], scope + ".build", _BUILD_KEYS)
             max_in_build = _positive_int(build.get("max_in_build"),
@@ -1776,6 +1845,10 @@ def compile_document(text: str, *, source: str = PATH) -> Document:
         packet_stages=(_packet_stages(parsed["packet_stages"],
                                       source + ".packet_stages")
                        if "packet_stages" in parsed else None),
+        packet_departure=(_departure(parsed["packets"]["departure"],
+                                     source + ".packets.departure")
+                          if isinstance(parsed.get("packets"), dict)
+                          and "departure" in parsed["packets"] else None),
         queue_fill=(_queue_fill(parsed["file"], source + ".file")
                     if "file" in parsed else None),
         auto_take=(_auto_take(parsed["auto_take"], source + ".auto_take", families)
@@ -2244,6 +2317,7 @@ def load(repo: str, commit: str, project: str, *,
         paquet=document.paquet,
         session=document.session,
         packet_stages=document.packet_stages,
+        packet_departure=document.packet_departure,
         post_incident_bounds=document.post_incident_bounds,
         contract_selection=override.contract_selection if override else None,
         repair_policy=(replace(override.repair_policy, commit=commit)

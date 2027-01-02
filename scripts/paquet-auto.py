@@ -9132,7 +9132,7 @@ def build_manifest(*, name: str, target: str, base_sha: str, carrier: int,
                    ready_count: int = 0, waiting: int = 0,
                    errors: int = 0, client_types: str = "",
                    waiting_entries: list[dict] | None = None,
-                   freeze_status: str = "green") -> str:
+                   freeze_status: str = "green", departure: str = "") -> str:
     """Le manifeste §12, lisible par `paquet-inclusion.py` (#1644/#2409).
 
     #4304/#7740 : `tests=None` — le manifeste est écrit avant les séries
@@ -9176,6 +9176,12 @@ def build_manifest(*, name: str, target: str, base_sha: str, carrier: int,
         "Porteur : **#%d**. Composeur : `scripts/paquet-auto.py` (sans agent)."
         % carrier,
         "",
+    ]
+    if departure:
+        # #11787 : raison, qui attend, pour quand (packets.departure)
+        from ameesh import packet_departure
+        lines += packet_departure.manifest_section(departure)
+    lines += [
         "## Admissions (%d unités, %d lots)" % (len(composition.units), lots),
         "",
         "| lot | source composée |",
@@ -11454,7 +11460,8 @@ def compose_packet(args: argparse.Namespace) -> int:
                 waiting=len(payload.get("waiting") or []),
                 errors=len(errors), client_types=client_note,
                 # #7989 : chaque validé en attente nommé, motif et geste.
-                waiting_entries=_validated_waiting(payload))
+                waiting_entries=_validated_waiting(payload),
+                departure=getattr(args, "departure", ""))
             # Keep metadata outside the product tree; no metadata commit.
             composition_file = Path(tmp.name) / Path(rel).name
             head = write_composition(worktree, str(composition_file), manifest_text,
@@ -12105,6 +12112,9 @@ def main(argv: list[str] | None = None) -> int:
                              "(`packet_pause`) avant de pousser ; une pause "
                              "active arrête la tentative sans poussée (sortie %d)"
                              % PAUSED_RC)
+    parser.add_argument("--departure", default="", metavar="MOTIF",
+                        help="#11787 : motif du départ (raison, qui attend, pour "
+                             "quand), écrit au manifeste")
     parser.add_argument("--no-packet-record", action="store_true",
                         help="banc : ne pas lire/écrire la base (porteur, packet record)")
     raw_argv = list(sys.argv[1:] if argv is None else argv)

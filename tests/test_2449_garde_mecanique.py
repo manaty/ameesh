@@ -167,6 +167,7 @@ POSITIVE = {
     "packet_tests.parallel": "UNIT_TESTS_PARALLEL = 4\n",
     "packet_tests.total_timeout_seconds": "TOTAL_TIMEOUT_SECONDS = 1800\n",
     "packet_tests.contracts_timeout_seconds": "CONTRACTS_TIMEOUT_SECONDS = 120\n",
+    "packets.departure": "MAX_WAIT_HOURS = 24\n",
     "packet_stages.ready_without_packet_seconds":
         "READY_WITHOUT_PACKET_SECONDS = 1800\n",
     "packet_stages.composed_without_executor_seconds":

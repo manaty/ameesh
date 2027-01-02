@@ -79,6 +79,7 @@ SCHEMA_KEYS = (
     "prod_go_max_hours",
     "cutoffs",
     "packets.cutoffs",
+    "packets.departure",
     "release.trigger",
     "release.debounce_seconds",
     "build.max_in_build",
@@ -210,6 +211,9 @@ BINDINGS = {
         "packet_stages.composed_without_executor_seconds",
     "freeze_not_head_seconds": "packet_stages.freeze_not_head_seconds",
     "green_without_merge_seconds": "packet_stages.green_without_merge_seconds",
+    # #11787 : les bornes du départ des paquets sur attente nommée
+    "max_wait_hours": "packets.departure",
+    "project_lead_hours": "packets.departure",
     "repos_part": "file.repos_part",
     "repos_s": "file.repos_s",
     "wake_mail_s": "file.wake_mail_s",
@@ -310,6 +314,9 @@ DICT_BINDINGS = {
         "packet_stages.composed_without_executor_seconds",
     "freeze_not_head_seconds": "packet_stages.freeze_not_head_seconds",
     "green_without_merge_seconds": "packet_stages.green_without_merge_seconds",
+    # #11787 : les bornes du départ des paquets sur attente nommée
+    "max_wait_hours": "packets.departure",
+    "project_lead_hours": "packets.departure",
     "repos_part": "file.repos_part",
     "repos_s": "file.repos_s",
     "wake_mail_s": "file.wake_mail_s",
@@ -641,7 +648,7 @@ def _valid_binding(key: str, value, name: str, train_context: bool,
         # #2584 : un score de valeur (1 à 100), le seuil d'un lot du canon §2
         return type(value) is int and 1 <= value <= 100
     if (key.startswith("staging.") or key.startswith("packet_tests.")
-            or key.startswith("packet_stages.")):
+            or key.startswith("packet_stages.") or key == "packets.departure"):
         # #3291 : un seuil de lots ou une marge en secondes, entiers positifs
         return type(value) is int and value > 0
     if key == "accounts.underused_loss":

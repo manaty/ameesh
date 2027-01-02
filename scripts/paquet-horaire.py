@@ -561,6 +561,14 @@ class Context:
     #: build. None : `ameesh work move` (bancs sans base). Sous `ameesh role
     #: run`, la CLI refuse le geste (session non liée, `work.corrector`).
     exclusion_move: object = None
+    #: #11787 : `packets.departure` du canon compilé ; None : bloc absent, le
+    #: paquet part dès qu'un lot est prêt (départ antérieur)
+    departure: object = None
+    #: #11787 : lit les faits du départ (`packet_departure.gather`) pour les
+    #: lots prêts et le motif de rouge de la cible ; None : aucun fait (bancs)
+    departure_facts: object = None
+    #: #11787 : le motif du départ de la composition en cours, au manifeste
+    departure_line: str = ""
 
     def alive(self, pid: int) -> bool:
         """Un processus vit-il encore sous ce pid, sur cet hôte ? (#4501)
@@ -1009,6 +1017,10 @@ def paquet_auto(ctx: Context, name: str, carrier: int, *,
         cmd += ["--keep-composition", keep_composition]
     for lot in refresh:
         cmd += ["--refresh", str(lot)]
+    motif = departure_of(ctx, carrier)
+    if motif:
+        # #11787 : le motif du départ, au manifeste
+        cmd += ["--departure", motif]
     if ctx.dry_run:
         ctx.say("[essai] %s" % " ".join(cmd))
         return Result(0, "aucun lot prêt : rien à composer (essai)\n", "")
@@ -1461,6 +1473,9 @@ def _create_carrier(ctx: Context, name: str, group: list[int], *,
         detail = (" Paquet parallèle #3256 C (%d/%d) : groupe=%s%s."
                   % (parallel, 2, ",".join(str(lot) for lot in group),
                      " premier=#%d" % first if first else ""))
+    if ctx.departure_line:
+        # #11787 : le motif du départ, écrit avec le lot
+        detail += " Départ (§11 bis) : %s." % ctx.departure_line
     cmd = [
         "work", "add", "--title", title, "--type", "evolution",
         "--app", ctx.project, "--assignee", ctx.pilot, "--priority", "1",
@@ -1488,6 +1503,9 @@ def _create_carrier(ctx: Context, name: str, group: list[int], *,
                            % auto._tail(created.text, 5))
     carrier = int(found.group(1))
     ctx.say("porteur #%d : %s" % (carrier, title))
+    if ctx.departure_line:
+        from ameesh import packet_departure
+        ctx.note(carrier, packet_departure.NOTE_PREFIX + ctx.departure_line)
     return carrier
 
 
@@ -1548,6 +1566,10 @@ def compose(ctx: Context, rows: list[dict],
     ready = ready_lots(ctx)
     if not ready:
         return "aucun lot prêt sur %s : rien à faire" % ctx.target
+    motif, refused = departure_gate(ctx, ready)
+    if refused:
+        return refused
+    ctx.departure_line = motif
     held = deferred(ctx, rows)
     if held:
         return held
@@ -1662,6 +1684,62 @@ def compose(ctx: Context, rows: list[dict],
                 raise
             results.append("#%d : %s" % (carrier, exc))
     return "\n".join(results)
+
+
+def target_red_motif(ctx: Context) -> str:
+    """#11787 : le rouge de la cible en une ligne ("" : verte ou illisible)."""
+    if ctx.target_red is None:
+        return ""
+    try:
+        runs = ctx.target_red() or ()
+    except Exception as error:  # noqa: BLE001 - lecture impossible : aucun motif
+        ctx.say("rouge de la cible illisible (%s) : pas de motif incident" % error)
+        return ""
+    return ", ".join("%s run %s" % (run.get("workflow") or "ci", run.get("run_id"))
+                     for run in runs)
+
+
+def departure_gate(ctx: Context, ready: list[int]) -> tuple[str, str]:
+    """#11787 (§11 bis) : (motif du départ, refus) ; un seul des deux est non vide
+    quand le canon déclare `packets.departure`.
+
+    Sans bloc, aucun refus ni motif : le départ reste celui d'avant. Des faits
+    illisibles ne retiennent rien (un paquet qui part à tort coûte une CI, un
+    paquet retenu à tort fait attendre un humain) : le départ se fait, motif
+    « faits illisibles »."""
+    if ctx.departure is None:
+        return "", ""
+    from ameesh import packet_departure
+    if ctx.departure_facts is None:
+        return "faits du départ non lus (banc) : départ", ""
+    try:
+        facts = ctx.departure_facts(ready, target_red_motif(ctx))
+    except Exception as error:  # noqa: BLE001 - jamais une garde muette
+        line = "faits du départ illisibles (%s) : départ" % auto._tail(str(error), 2)
+        ctx.say(line)
+        return line, ""
+    decision = packet_departure.decide(ctx.departure, facts, now=ctx.now)
+    line = packet_departure.describe(decision, ctx.zone)
+    if not decision.departs:
+        return "", "paquet retenu (packets.departure) : %s" % line
+    ctx.say("départ du paquet : %s" % line)
+    return line, ""
+
+
+def departure_of(ctx: Context, carrier: int) -> str:
+    """#11787 : le motif noté au journal du porteur (recomposition, reprise)."""
+    if ctx.departure is None or ctx.departure_line or ctx.dry_run:
+        return ctx.departure_line
+    from ameesh import packet_departure
+    try:
+        item = show(ctx, carrier)
+    except HoraireError:
+        return ""
+    for event in item.get("events") or ():
+        note = str(event.get("note") or "")
+        if note.startswith(packet_departure.NOTE_PREFIX):
+            return note[len(packet_departure.NOTE_PREFIX):]
+    return ""
 
 
 def last_carrier_ts(rows: list[dict], project: str, target: str) -> float:
@@ -4222,6 +4300,21 @@ def read_defer(project: str, target: str) -> dict | None:
             close()
 
 
+def read_departure_facts(project: str, ready, *, zone: ZoneInfo, red: str,
+                         prod_setting=None):
+    """#11787 : les faits du départ des lots prêts, une lecture par composition."""
+    from ameesh import packet_departure
+    db = _connect()
+    try:
+        return packet_departure.gather(db, project=project, ready=ready, zone=zone,
+                                       now=time.time(), target_red=red,
+                                       prod_setting=prod_setting)
+    finally:
+        close = getattr(db, "close", None)
+        if close:
+            close()
+
+
 def read_target_red(target: str, *, repo: str = "") -> list[dict]:
     """#10013 : les exécutions rouges de la cible, avec leurs tests en échec.
 
@@ -4699,6 +4792,9 @@ def main(argv: list[str] | None = None) -> int:
         zone, document = _zone()
         unit_tests = getattr(document, "packet_tests", None)
         parallel = getattr(document, "paquet", None)
+        departure = getattr(document, "packet_departure", None)
+        prod_setting = (document.prod_request(args.project)
+                        if hasattr(document, "prod_request") else None)
         from ameesh.packet_contract_proof import from_document
         contract_publication = from_document(document, args.project)
     except Exception as error:  # noqa: BLE001 - sans canon, aucune heure sûre
@@ -4729,7 +4825,12 @@ def main(argv: list[str] | None = None) -> int:
                   target_red=target_red,
                   # #10164 : le retrait renvoie en build en processus
                   exclusion_move=lambda lot, trace: move_excluded(
-                      lot, trace, actor=actor))
+                      lot, trace, actor=actor),
+                  # #11787 : départ sur attente nommée (packets.departure)
+                  departure=departure,
+                  departure_facts=lambda ready, red: read_departure_facts(
+                      args.project, ready, zone=zone, red=red,
+                      prod_setting=prod_setting))
     try:
         if args.command in ("compose", "recompose") and not args.attached:
             # #7824 : hors du tour, dans une unité ; l'appelant rend la main
