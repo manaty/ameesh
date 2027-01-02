@@ -513,8 +513,10 @@ def tick(cfg, db, *, now: float, rules_of, dry_run: bool = False,
     state = load_state(cfg)
     results = []
     for name, watch in declared.items():
+        rules = None
         try:
-            results.append(check(cfg, db, watch, rules_of(name), now=now, state=state,
+            rules = rules_of(name)
+            results.append(check(cfg, db, watch, rules, now=now, state=state,
                                  dry_run=dry_run))
         except Exception as exc:  # noqa: BLE001 - un projet ne fait pas tomber l'autre
             results.append({"project": name, "result": "error",
@@ -534,6 +536,17 @@ def tick(cfg, db, *, now: float, rules_of, dry_run: bool = False,
                 checked[name] = now
             results += _auto_merge(cfg, db, name, watch.app or name, gh=gh, dry_run=dry_run,
                                    checkout=watch.repo, watch=watch, state=state, now=now)
+        # #11805 : veille d'âge des étapes de paquet (bloc canon optionnel
+        # `packet_stages` ; sans bloc, aucun geste et aucun seuil supposé).
+        if rules is not None:
+            try:
+                from . import packet_stages
+                results += packet_stages.watch(cfg, db, watch, rules, now=now,
+                                               dry_run=dry_run)
+            except Exception as exc:  # noqa: BLE001 - la veille de créneau reste rendue
+                results.append({"project": name, "result": "error",
+                                "error": "packet-stages: %s: %s"
+                                         % (type(exc).__name__, exc)})
     if not dry_run:
         save_state(cfg, state)
     return results
