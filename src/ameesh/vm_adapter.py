@@ -1204,6 +1204,38 @@ def staging_hold(tx, host=None):
     return staging_watch.hold_guard(tx, host=host)
 
 
+#: #11822: prefix of the busy request's marker while a staging holds its wake.
+POWERON_HELD = 'poweron held: '
+
+
+def wake_hold(cfg, tx, q, request, host, target):
+    """#11822: the staging guard of a power-on, with its reason on the request.
+
+    Same lock and re-read as `staging_hold`. A CI host (`kind: ci`) that
+    neither the canon's staging topology nor the active sequence names takes
+    no part in it: its wake is not held (h-20270102-02, ameesh-ci-1 kept off
+    20 min by a sequence blocked on an agent VM). Agent hosts, hosts of the
+    topology, an empty or unreadable topology and an unreadable staging state
+    still hold. A held wake writes its reason on the busy request, dated by
+    the first tick that saw it (`ameesh hosts`); a committed wake intent is
+    never overwritten.
+    """
+    from . import release_cutoff, staging_watch
+    staging_watch.hold_lock(tx)
+    state = staging_watch.active_run(tx)
+    refusal = staging_watch.refusal_text(state)
+    if refusal and target.get('kind') == 'ci' and state.get('state') == 'active':
+        topology = release_cutoff.staging_topology_of(cfg)
+        if (topology.hosts and host not in topology.hosts
+                and host not in (state.get('hosts') or {})):
+            return None
+    if refusal:
+        marker = POWERON_HELD + refusal
+        if request.get('result') not in (marker, POWERON_INTENT, POWERON_SENT):
+            q.finish(request, 'pending', marker)
+    return refusal
+
+
 def stop_evidence(cfg, db, host, control, *, now, quiet_s=None, on_ts=None):
     """Revalidate native release proof and elected leader/reserve at effect time.
 
@@ -2409,7 +2441,7 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
             # `healthy`, so the staging proof never reads this host as off
             # once the wake is committed, even if the worker dies between the
             # provider call and the next commit.
-            refusal = staging_hold(tx)
+            refusal = wake_hold(cfg, tx, q, request, host, target)
             if refusal:
                 return refusal
             q.started(host)
@@ -2419,7 +2451,7 @@ def _tick_host(cfg, db, policy, host, provider, *, probe, evidence, tick_state,
         if state == 'stopped':
             if observed['off_ts'] is None or now - observed['off_ts'] < policy['min_off_s']:
                 return 'off hysteresis'
-            refusal = staging_hold(tx)
+            refusal = wake_hold(cfg, tx, q, request, host, target)
             if refusal:
                 return refusal
             # Same split as `stopped in place`: durable intent first, effect
