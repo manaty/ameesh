@@ -1724,10 +1724,13 @@ def validate(*, lot: int, plan_path: str, head: str, host: str, params,
     if not isinstance(lot, int) or isinstance(lot, bool) or lot < 0:
         raise PrevalidationError("selection-unsafe", "lot invalide: %r" % (lot,))
     name = (host or "").strip()
-    if name not in tuple(getattr(params, "hosts", ()) or ()):
-        raise PrevalidationError("no-vm", "hôte %r hors des hôtes déclarés au canon" % name)
-    allowed, why = host_allowed(name, local=local,
-                                declared=tuple(getattr(params, "hosts", ()) or ()))
+    declared = tuple(getattr(params, "hosts", ()) or ())
+    if name not in declared:
+        raise PrevalidationError(
+            "no-vm",
+            "hôte %r hors des hôtes déclarés au canon (hôtes admis : %s)"
+            % (name, ", ".join(str(item) for item in declared) or "aucun"))
+    allowed, why = host_allowed(name, local=local, declared=declared)
     if not allowed:
         raise PrevalidationError("no-vm", why)
     if deadline is not None and deadline.expired():
@@ -1876,7 +1879,9 @@ def add_parsers(work_sub, func) -> None:
     parser.add_argument("--plan", default="",
                         help="plan L161f (scripts/test-plan.py) ; absent, le plan est "
                              "calculé sur la tête avec la carte du gel (#11601)")
-    parser.add_argument("--host", required=True, help="VM agents (jamais le poste local)")
+    parser.add_argument("--host", default="",
+                        help="VM agents (jamais le poste local) ; absent, "
+                             "premier hôte déclaré au canon")
     parser.add_argument("--profile", default="",
                         help="profil d'offload du guest (dépendances et base du projet)")
     parser.add_argument("--base", default="")
@@ -1884,7 +1889,8 @@ def add_parsers(work_sub, func) -> None:
                         help="arbre du lot : contrats, tête vérifiée, plan embarqué")
     parser.add_argument("--canon-repo", default="")
     parser.add_argument("--canon-commit", default="", help="commit exact du canon relu")
-    parser.add_argument("--project", default="ameesh")
+    parser.add_argument("--project", default="",
+                        help="projet du canon ; absent, l'application du lot")
     parser.add_argument("--published-ref", default="",
                         help="référence relue au distant après le run (invalide si elle bouge)")
     parser.add_argument("--remote", default="origin")
@@ -1892,7 +1898,26 @@ def add_parsers(work_sub, func) -> None:
     parser.set_defaults(func=func)
 
 
-def _prepare_plan(cfg, db, args, params):
+def _command_project(cfg, db, args) -> str:
+    """Projet de la commande : `--project`, sinon l'application du lot (#11783).
+
+    Un lot Nexlink validé depuis un hôte dont le projet par défaut est ameesh
+    lisait le bloc `ameesh` du canon (mauvais hôtes, mauvais plan) sans que
+    personne ait passé `--project`. Le projet explicite reste prioritaire ;
+    à défaut, l'application du lot, puis le projet de l'hôte, puis la
+    convention historique `ameesh`."""
+    explicit = str(getattr(args, "project", "") or "").strip()
+    if explicit:
+        return explicit
+    app = ""
+    if db is not None:
+        from . import work
+        item = work.get(db, int(args.lot))
+        app = str((item or {}).get("app") or "").strip()
+    return app or str(getattr(cfg, "project", "") or "").strip() or "ameesh"
+
+
+def _prepare_plan(cfg, db, args, params, project: str = ""):
     """#11601 : le plan de la commande explicite, avec la carte du gel.
 
     Un plan écrit à la main par ``scripts/test-plan.py plan`` sans ``--map``
@@ -1905,11 +1930,12 @@ def _prepare_plan(cfg, db, args, params):
     from . import work
     repo = args.repo or "."
     item = work.get(db, int(args.lot)) if db is not None else None
+    project = project or str(getattr(args, "project", "") or "").strip()
     carte, cleanup = calls.map_for(calls._repo_slug(cfg, item), repo)
     try:
         prepared = calls.prepare(
             repo, args.sha, args.base or calls.target_base(repo, item),
-            map_path=carte, project=args.project,
+            map_path=carte, project=project,
             plan_script=getattr(params, "plan_script", None) or calls.DEFAULT_PLAN_SCRIPT)
     except BaseException:
         if cleanup:
@@ -1929,24 +1955,33 @@ def run(cfg, db, args) -> int:
         if not isinstance(args.lot, int) or isinstance(args.lot, bool) or args.lot <= 0:
             raise PrevalidationError("selection-unsafe", "lot invalide: %r" % (args.lot,))
         params = None
+        project = ""
         if args.canon_commit:
+            project = _command_project(cfg, db, args)
             _, params = load_parameters(args.canon_repo or args.repo or ".",
-                                        args.canon_commit, args.project)
+                                        args.canon_commit, project)
         if params is None:
             raise PrevalidationError("block-missing",
                                      "aucun canon relu fourni (--canon-commit)")
+        host = str(getattr(args, "host", "") or "").strip()
+        if not host:
+            declared = tuple(getattr(params, "hosts", ()) or ())
+            if not declared:
+                raise PrevalidationError(
+                    "no-vm", "aucun hôte déclaré au canon (--host attendu)")
+            host = str(declared[0])
         plan_path, repo, base = args.plan, args.repo or "", args.base
         prepared, cleanup = None, ""
         try:
             if not plan_path:
-                prepared, cleanup = _prepare_plan(cfg, db, args, params)
+                prepared, cleanup = _prepare_plan(cfg, db, args, params, project)
                 plan_path, repo = prepared.path, prepared.tree
                 base = base or prepared.base
             report = validate(lot=args.lot, plan_path=plan_path, head=args.sha,
-                              host=args.host, profile=getattr(args, "profile", ""),
+                              host=host, profile=getattr(args, "profile", ""),
                               params=params, base=base, repo=repo,
                               published_ref=args.published_ref, remote=args.remote,
-                              project=args.project,
+                              project=project,
                               canon_repo=args.canon_repo or args.repo or ".",
                               canon_commit=args.canon_commit)
         finally:
