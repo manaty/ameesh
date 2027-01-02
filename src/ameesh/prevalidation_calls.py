@@ -377,10 +377,31 @@ class Parameters:
     repo: str
     commit: str
     project: str
+    #: #11710 : hôtes du canon déclarés prêteurs d'invité (`runs_interface`
+    #: `guest` ou `lending`) ; le composeur les choisit par charge pour ses
+    #: séries lourdes, en plus des hôtes admis du bloc de prévalidation.
+    guest_hosts: tuple[str, ...] = ()
 
     @property
     def hosts(self) -> tuple[str, ...]:
         return tuple(getattr(self.params, "hosts", ()) or ())
+
+
+def _guest_hosts(cfg, canon) -> tuple[str, ...]:
+    """Hôtes du canon qui portent une interface invité (`guest`/`lending`)."""
+    from . import host_idle
+    out: list[str] = []
+    for host in getattr(canon, "hosts", ()) or ():
+        title = getattr(host, "title", None)
+        if not title:
+            continue
+        try:
+            interface, _origin = host_idle.runs_interface(cfg, [canon], title)
+        except Exception:  # noqa: BLE001 - un canon illisible n'ajoute rien
+            continue
+        if interface in (host_idle.RUNS_GUEST, host_idle.RUNS_LENDING):
+            out.append(str(title))
+    return tuple(dict.fromkeys(out))
 
 
 @dataclass
@@ -479,7 +500,8 @@ def parameters(cfg, project: str, *, canon_repo: str = "",
                                              str(exc)[:200]))
                 continue
             return Parameters(params=params, repo=source.repo,
-                              commit=source.commit, project=project)
+                              commit=source.commit, project=project,
+                              guest_hosts=_guest_hosts(cfg, canon))
     raise prevalidation.PrevalidationError(
         "block-missing", "; ".join(errors[:4]) or "aucun canon ne porte de bloc prevalidation")
 
@@ -2131,7 +2153,7 @@ def run(cfg, db, lot: int, *, repo: str, head: str, base: str, project: str,
         governed = int(max(1.0, min(cap or deadline.remaining(), deadline.remaining())))
         params = Parameters(params=replace(params.params, timeout_seconds=governed),
                             repo=params.repo, commit=params.commit,
-                            project=params.project)
+                            project=params.project, guest_hosts=params.guest_hosts)
     if not repo:
         raise prevalidation.PrevalidationError(
             "selection-unsafe", "aucun arbre ne porte la tête %s" % (head or "?")[:12])
@@ -2393,7 +2415,8 @@ def _run_hosts(prepared: Prepared, params: Parameters, *, lot: int, head: str,
             governed = int(max(1.0, min(cap or remaining, remaining)))
             attempt = Parameters(
                 params=replace(params.params, timeout_seconds=governed),
-                repo=params.repo, commit=params.commit, project=params.project)
+                repo=params.repo, commit=params.commit, project=params.project,
+                guest_hosts=params.guest_hosts)
         try:
             report = check(
                 lot=lot, plan_path=prepared.path, head=head, host=host,
@@ -2852,7 +2875,7 @@ def gate_train(cfg, *, repo: str, head: str, base: str, canon_repo: str = "",
                        TRAIN_RUN_TIMEOUT)
         params = Parameters(params=replace(params.params, timeout_seconds=governed),
                             repo=params.repo, commit=params.commit,
-                            project=params.project)
+                            project=params.project, guest_hosts=params.guest_hosts)
         tooling(repo, head, params, deadline=deadline)
         carte, cleanup = map_for(repo_slug, repo, explicit=map_path,
                                  deadline=deadline)

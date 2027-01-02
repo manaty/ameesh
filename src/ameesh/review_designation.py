@@ -280,6 +280,9 @@ class Candidate:
     available: bool = True
     load: int = 0
     model: str = ""
+    #: #11710 : charge de l'hôte (load1/cœurs + PSI, plus bas = plus léger),
+    #: départage après la charge de l'agent, avant le nom
+    host_load: float = 0.0
 
     def eligible(self, *, forbidden_names, forbidden_families, families) -> bool:
         name = (self.name or "").strip()
@@ -671,6 +674,7 @@ def reviewer_eligibility(row: Mapping) -> tuple[bool, str]:
 
 
 def candidates_from_registry(rows: Iterable[Mapping], *, loads: Optional[Mapping] = None,
+                             host_loads: Optional[Mapping] = None,
                              project: str = "", families,
                              closed_hosts: Iterable[str] = (),
                              unreadable_profiles: Optional[list] = None,
@@ -722,6 +726,16 @@ def candidates_from_registry(rows: Iterable[Mapping], *, loads: Optional[Mapping
     relief = {str(value or "").strip().lower() for value in relief or ()} - {""}
     unproductive = {str(value or "").strip() for value in unproductive or ()} - {""}
     loads = loads or {}
+    # #11710 : la charge de l'hôte (lue par l'appelant, `host_priority`) est
+    # un départage de plus dans une même famille, jamais une disponibilité.
+    host_score = {}
+    for host, value in (host_loads or {}).items():
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if number == number and number >= 0:  # not NaN, nonnegative
+            host_score[str(host)] = number
     wanted = (project or "").strip()
     closed = {str(value).strip() for value in closed_hosts or () if str(value).strip()}
     out = []
@@ -760,7 +774,10 @@ def candidates_from_registry(rows: Iterable[Mapping], *, loads: Optional[Mapping
         out.append(Candidate(name=name, family=family,
                              available=available,
                              load=max(load, 0),
-                             model=model))
+                             model=model,
+                             host_load=host_score.get(
+                                 str(row.get("host") or ""),
+                                 float("inf") if host_score else 0.0)))
     return out
 
 
@@ -1173,7 +1190,7 @@ def _by_delta_select(*, required: int, authors, candidates, families, already,
 
     def order(candidate):
         return (preferred_order.get(candidate.name, len(preferred_order)),
-                _advance_of(candidate, pace), candidate.load, candidate.name)
+                _advance_of(candidate, pace), candidate.load, candidate.host_load, candidate.name)
 
     eligible = [c for c in candidates or ()
                 if c.eligible(forbidden_names=forbidden_names | seat_names,
@@ -1520,7 +1537,7 @@ def select(*, required: int, authors: Iterable = (), candidates: Iterable = (),
 
     def order(candidate):
         return (preferred_order.get(candidate.name, len(preferred_order)),
-                _advance_of(candidate, pace), candidate.load, candidate.name)
+                _advance_of(candidate, pace), candidate.load, candidate.host_load, candidate.name)
     # a single candidate per family: the applicable pace first (cx3 B/P1: a
     # Fable bucket must not make a less-loaded Fable agent hide a further
     # behind Opus agent of the same family), then the least loaded, then the

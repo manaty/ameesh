@@ -10,7 +10,7 @@ _COLUMNS = ("id, type, object, project, data,"
             " extract(epoch from created_at)::float8 as ts")
 
 # #5045/#5602: retain durable pause and capacity-plan checkpoints.
-_DISPOSABLE = ("not (e.type in ('packet.pause', 'capacity.plan') and not exists ("
+_DISPOSABLE = ("not (e.type in ('packet.pause', 'capacity.plan', 'capacity.target') and not exists ("
                "select 1 from ameesh_events newer where newer.type = e.type"
                " and newer.object = e.object and newer.id > e.id))")
 

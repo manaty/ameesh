@@ -331,3 +331,35 @@ the exit code is 1. The exit code is 0 when every project was read.
 per invocation (`plan_cli.MAX_PLAN_PROJECTS`); more is refused before any
 read. `--capacity-plan` still takes a single `--project`. With a single
 `--project`, output and exit code are unchanged.
+
+## Smallest capacity holding accepted dates (#11710)
+
+`ameesh capacity target --json` reads every `project_planning.<projet>` entry
+with a `capacity_plan` settings file and prints a document of schema
+`ameesh-capacity-target/1` (`--now` fixes the reading instant). It is
+read-only and contains no invented lot:
+
+* the accepted date of each Project is the `accept-target` of its delivery
+  milestone (`initial_target`), compared with the p80 of that same milestone
+  on the milestone's local day; when the delivery milestone has no accepted
+  target, the Project card `target` is used as a fallback and the reason says
+  so;
+* `hosts` is the smallest declared capacity, in placement order (governance
+  first, ordinary hosts next, burst last, lighter host load breaking ties),
+  that holds every accepted date; a full capacity still late is reported
+  `over-capacity`, never silently lowered;
+* each retained host carries its `slots`, its `agent_places` by harness and
+  account, its utilisation rate, and its reason when under-used; `agents` is
+  the total number of retained agent places;
+* `ci_runners` lists the measured CI runners and `ci` summarises their hosts
+  and places apart from agent hosts, with their utilisation;
+* `p80` maps each Project to its delivery milestone p80 date, target and
+  whether it holds; `reason` explains the choice and `under_utilisation` lists
+  each retained resource (host, CI, account gauge) with free capacity and its
+  reason.
+
+The `issues` notification pass recomputes the target and records one durable
+`capacity.target` event (object `capacity-target`) only when the retained
+resources, CI runners, p80 dates or reason change; utilisation alone does not
+change the event fingerprint. `backlog.auto_take`, `host_release` and the VM
+adapter use the same placement order when choosing or waking hosts.

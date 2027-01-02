@@ -104,14 +104,17 @@ class RenderTest(unittest.TestCase):
         "ci", "ci", 60, "ameesh — CI watches under the elected role lease (EP5)")
 
     def test_service_runs_the_pass_under_the_role_lease(self):
+        # #11710 : passe courte = boucle résidente, le bail est relu à chaque
+        # passage (`--role-lease`), plus de relance par passage.
         text = role_timers.render_service(self.spec, role="mesh-design",
                                           bin_path="/opt/ameesh/bin/ameesh")
-        self.assertIn("ExecStart=/opt/ameesh/bin/ameesh role run mesh-design -- "
-                      "/opt/ameesh/bin/ameesh notify --once --only ci", text)
+        self.assertIn("ExecStart=/opt/ameesh/bin/ameesh role run mesh-design "
+                      "--loop 15 -- /opt/ameesh/bin/ameesh notify --interval 60 "
+                      "--only ci --role-lease mesh-design", text)
         self.assertIn("EnvironmentFile=%h/.config/ameesh/env", text)
         self.assertIn("EnvironmentFile=-%h/.config/ameesh/notify.env", text)
-        self.assertIn("Type=oneshot", text)
-        self.assertIn("TimeoutStartSec=10min", text)
+        self.assertIn("Type=simple", text)
+        self.assertIn("Restart=on-failure", text)
 
     def test_coherence_service_runs_the_pass_with_its_own_bound(self):
         spec = role_timers.TimerSpec(
@@ -121,6 +124,7 @@ class RenderTest(unittest.TestCase):
                                           bin_path="/opt/ameesh/bin/ameesh")
         self.assertIn("--only coherence", text)
         self.assertIn("TimeoutStartSec=30min", text)
+        self.assertIn("Type=oneshot", text)
 
     def test_timer_wakes_the_service_and_installs_as_a_user_timer(self):
         text = role_timers.render_timer(self.spec)

@@ -1509,6 +1509,19 @@ def _loads(db, *, unreadable: Optional[list] = None) -> dict:
     return out
 
 
+def _host_loads(db, *, now: Optional[float] = None) -> dict:
+    """#11710 : `{hôte: score de charge}` du dernier relevé, vide si illisible.
+
+    Un relevé absent ne bloque jamais la désignation : la charge de l'hôte
+    n'est qu'un départage (`host_priority.load_score`).
+    """
+    from . import host_priority
+    try:
+        return host_priority.load_scores(db, now=now)
+    except Exception:  # noqa: BLE001 - un relevé illisible reste neutre
+        return {}
+
+
 def pending_reviews(db, agent: Optional[str] = None) -> list:
     """The reviews still owed, oldest designation first (#3033), in one read.
 
@@ -1844,7 +1857,8 @@ def _candidates(listing: Sequence[Mapping], *, loads: Mapping, project: str, fam
                 unreadable_profiles: Optional[list] = None,
                 relief: Sequence[str] = (),
                 unproductive: Sequence[str] = (),
-                runner_liveness: Optional[rd.RunnerLiveness] = None) -> list:
+                runner_liveness: Optional[rd.RunnerLiveness] = None,
+                host_loads: Optional[Mapping] = None) -> list:
     """The project's candidates, its pilot removed.
 
     The project's agents plus the agents of another team that declare it under
@@ -1863,7 +1877,9 @@ def _candidates(listing: Sequence[Mapping], *, loads: Mapping, project: str, fam
     a candidate whose own runner proof is missing, stale or from another host
     is unavailable, even if its host serves other live runners.
     """
-    candidates = rd.candidates_from_registry(listing, loads=loads, project=project,
+    candidates = rd.candidates_from_registry(listing, loads=loads,
+                                             host_loads=host_loads,
+                                             project=project,
                                              families=families,
                                              closed_hosts=closed_hosts,
                                              unreadable_profiles=unreadable_profiles,
@@ -2582,6 +2598,7 @@ def prepare(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
     # pas la même lecture et une donnée absente ne doit pas disparaître.
     profile_unreadable: list = []
     candidates = _candidates(listing, loads=_loads(db, unreadable=unreadable),
+                             host_loads=_host_loads(db),
                              project=project, families=families, pilot=notify,
                              closed_hosts=closed_hosts,
                              unreadable_profiles=profile_unreadable,
@@ -3968,10 +3985,11 @@ def _wake_sleeping_reviewers(tx, item: Mapping, freeze: Mapping,
                     if isinstance(row, Mapping)
                     and str((row or {}).get("name") or "").strip() not in excluded]
     try:
-        listing, loads, closed = _guarded(
+        listing, loads, closed, host_loads = _guarded(
             tx, lambda: (registry.overview(tx), _loads(tx),
-                         alert_briefs.claims_closed_hosts(tx)),
-            (None, None, None))
+                         alert_briefs.claims_closed_hosts(tx),
+                         _host_loads(tx)),
+            (None, None, None, None))
     except Exception:  # noqa: BLE001 - lecture impossible : aucune levée
         return inputs
     if listing is None:
@@ -4021,7 +4039,8 @@ def _wake_sleeping_reviewers(tx, item: Mapping, freeze: Mapping,
         # de base est celui du gel (retraits compris) ; on n'y remplace que
         # les entrées des dormeurs, jamais le registre entier.
         awake_candidates = _candidates(
-            awake_listing, loads=loads, project=project, families=families,
+            awake_listing, loads=loads, host_loads=host_loads,
+            project=project, families=families,
             pilot=pilot, closed_hosts=closed,
             unproductive=getattr(inputs, "unproductive", ()),
             runner_liveness=runner_liveness)
@@ -6326,7 +6345,8 @@ def resume_waiting(cfg, db, *, memo: Optional[dict] = None,
                 pools[project] = {
                     candidate.name: candidate.family
                     for candidate in _candidates(
-                        listing, loads={}, project=project, families=families,
+                        listing, loads={}, host_loads=_host_loads(db),
+                        project=project, families=families,
                         pilot=_notify(cfg, db, project, listing),
                         closed_hosts=closed, relief=_pace_relief(cfg, db),
                         unproductive=unproductive,

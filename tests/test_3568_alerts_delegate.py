@@ -725,9 +725,9 @@ class AlertsUnitTest(unittest.TestCase):
 
     def test_the_alerts_service_declares_its_delegated_pass(self):
         text = self.render("alerts")
-        self.assertIn("role run mesh-design --pass alerts -- "
-                      "%s notify --once --only alerts" % role_timers.DEFAULT_BIN,
-                      text)
+        self.assertIn("role run mesh-design --pass alerts --loop 15 -- "
+                      "%s notify --interval 30 --only alerts --role-lease "
+                      "mesh-design" % role_timers.DEFAULT_BIN, text)
 
     def test_the_observation_services_keep_the_lease_only_gate(self):
         for name in ("issues", "github-watch", "ci"):

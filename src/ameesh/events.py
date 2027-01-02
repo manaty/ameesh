@@ -91,6 +91,12 @@ alike); the insertion emits `pg_notify('ameesh_events', id)`. Types:
   mail.export          a v0 mailbox export: actor, boxes, rows, decision requests
                        kept pending, live-executor override (no table: written by
                        `mesh_cli.cmd_export_v0`, #6534)
+  capacity.target      the smallest declared capacity (hosts, agent places and
+                       CI runners kept apart) holding the accepted delivery
+                       dates of the configured Projects, with their p80, its
+                       reason and its under-utilisation; only written when the
+                       target itself changes (#11710, no table: written by
+                       `capacity_target.tick`)
   packet.pause         a pause with a deadline (alert or automatic end) of the hourly packet tick, or its end
                        (no table: written by `paquet-horaire.py pause|resume`,
                        read by its tick and `role timers --check`, #4361)
@@ -166,7 +172,7 @@ TYPES = ("incident.detached", "lot.updated", "turn.started", "turn.ended", "turn
          "git.lock_removed",
          "mail.export", "packet.pause", "auditor.pass", "auditor.report",
          "auditor.report_skipped", "packet.client_types", "packet.defer",
-         "repair.sweep")
+         "repair.sweep", "capacity.target")
 RETENTION_ENV = "AMEESH_EVENTS_RETENTION_DAYS"
 RETENTION_DAYS = 365
 #: the table refuses to delete an event younger than this (migration 0396)

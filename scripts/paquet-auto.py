@@ -4104,10 +4104,22 @@ class Tooling:
     project: str = ""
     #: #8437 : les hôtes admis du bloc (`hosts`), candidats au déport des séries
     hosts: tuple[str, ...] = ()
+    #: #11710 : hôtes du canon qui portent une interface invité (`guest`/
+    #: `lending`), candidats au déport par charge en plus du bloc `hosts`.
+    guest_hosts: tuple[str, ...] = ()
 
     @property
     def declared(self) -> bool:
         return bool(self.parts_script) and self.parts_script != DEFAULT_PARTS_SCRIPT
+
+    def offload_candidates(self) -> tuple[str, ...]:
+        """Les hôtes candidats au déport, sans doublon, dans l'ordre déclaré."""
+        out: list[str] = []
+        for host in (*self.hosts, *self.guest_hosts):
+            name = str(host or "").strip()
+            if name and name not in out:
+                out.append(name)
+        return tuple(out)
 
 
 LEGACY_TOOLING = Tooling()
@@ -4127,7 +4139,11 @@ def resolve_tooling(project: str, *, log=print) -> Tooling:
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
         from ameesh import config, prevalidation_calls
-        params = prevalidation_calls.parameters(config.load(), project).params
+        resolved = prevalidation_calls.parameters(config.load(), project)
+        params = resolved.params
+        guest_hosts = tuple(
+            str(host) for host in (getattr(resolved, "guest_hosts", ()) or ())
+            if str(host).strip())
     except (Exception, SystemExit) as exc:  # noqa: BLE001 — absence = convention
         log("outils de contrats : convention d'ameesh (bloc de %s illisible : %s)"
             % (project, _one_line(str(exc))[:200]))
@@ -4139,7 +4155,8 @@ def resolve_tooling(project: str, *, log=print) -> Tooling:
                    parts_script=str(getattr(params, "parts_script", None) or ""),
                    contracts=contracts, project=project,
                    hosts=tuple(str(host) for host in (getattr(params, "hosts", ()) or ())
-                               if str(host).strip()))
+                               if str(host).strip()),
+                   guest_hosts=guest_hosts)
 
 
 def _contract_names(worktree: Path, rel: str) -> list[str]:
@@ -4911,29 +4928,68 @@ def run_tests(worktree: Path, label: str, modules: list[str], *,
         return TestRun(label=label, modules=[], returncode=0, output="",
                        seconds=0.0)
     start = time.monotonic()
-    if heavy and offload:
-        # #8437 : l'hôte admis le moins chargé joue la série ; repli local si
-        # aucun n'est prêt ou s'il refuse le job avant de le jouer
-        host = offload_host()
-        if host and not guest_excluded(modules):
+    tried_hosts: set[str] = set()
+
+    def time_left() -> int | None:
+        """Temps restant avant l'échéance globale, ou avant la borne murale."""
+        now = time.monotonic()
+        clock = _PREPARE_CLOCK.get()
+        live_deadline = (clock.current() if clock is not None else deadline)
+        if live_deadline is not None:
+            return max(0, int(live_deadline - now))
+        if wall is not None:
+            return max(0, int(wall - (now - start)))
+        return None
+
+    def try_offload(attempt_wall: int | None = None) -> TestRun | None:
+        """#8437/#11710 : les hôtes candidats, l'un après l'autre.
+
+        Un hôte qui refuse le job avant de le jouer est écarté et la série
+        part aussitôt sur le suivant, sous la même échéance ; le repli local
+        n'arrive qu'une fois les candidats épuisés.
+        """
+        current_wall = wall if attempt_wall is None else attempt_wall
+        last_unstarted: TestRun | None = None
+        while heavy and offload and not guest_excluded(modules):
+            host = offload_host()
+            if not host or host in tried_hosts:
+                return last_unstarted
+            tried_hosts.add(host)
             result = run_tests_offloaded(worktree, label, modules, host=host,
-                                         timeout=timeout, wall=wall,
+                                         timeout=timeout, wall=current_wall,
                                          failfast=failfast, deadline=deadline)
             if result is not None:
-                return result
-            clock = _PREPARE_CLOCK.get()
-            live_deadline = (clock.current() if clock is not None
-                             else deadline)
-            if wall is not None:
-                wall = int(wall - (time.monotonic() - start))
-                if wall <= 0 or (live_deadline is not None
-                                 and time.monotonic() >= live_deadline):
-                    return save_test_log(TestRun(
+                if not result.not_started:
+                    return result
+                # #11710 : série non lancée faute de créneau sur cet hôte
+                # (pas un rouge) : il est écarté et la série repart aussitôt
+                # sur le candidat suivant tant que l'échéance le permet.
+                last_unstarted = result
+                offload_down(host, result.not_started)
+                left = time_left()
+                if left is not None:
+                    if left <= 0:
+                        return last_unstarted
+                    current_wall = left
+                continue
+            left = time_left()
+            if left is not None:
+                if left <= 0:
+                    return last_unstarted or save_test_log(TestRun(
                         label=label, modules=list(modules), returncode=None,
                         output="déport refusé, borne totale atteinte avant le "
                                "repli local : série non jouée (#8437)",
                         seconds=time.monotonic() - start, timed_out=True,
                         not_started="déport refusé, délai global atteint"))
+                current_wall = left
+        return last_unstarted
+
+    if heavy and offload:
+        # #8437 : l'hôte admis le moins chargé joue la série ; repli local si
+        # aucun n'est prêt ou s'ils refusent le job avant de le jouer
+        offloaded = try_offload()
+        if offloaded is not None:
+            return offloaded
     cmd = [project_python(worktree), "-m", "unittest", "-q",
            *(["-f"] if failfast else []), *modules]
     env = python_env(worktree)
@@ -4972,13 +5028,24 @@ def run_tests(worktree: Path, label: str, modules: list[str], *,
                 seconds=time.monotonic() - start, timed_out=True))
         if proc is None:
             if wall is not None and ready is not None and not ready.exists():
-                return save_test_log(TestRun(
+                run = save_test_log(TestRun(
                     label=label, modules=list(modules), returncode=None,
                     output="borne totale des tests par unité atteinte après "
                            "%d s : créneau non obtenu avant l'échéance, série "
                            "non lancée (#4463, #11540)" % wall,
                     seconds=time.monotonic() - start, timed_out=True,
                     not_started="créneau non obtenu avant l'échéance globale"))
+                # #11710 : une série non lancée faute de créneau sur cet hôte
+                # repart aussitôt sur un autre hôte si l'échéance le permet,
+                # au lieu de rester non concluante en attendant.
+                left = time_left()
+                if run.not_started and heavy and offload \
+                        and not guest_excluded(modules) \
+                        and left is not None and left >= 1:
+                    retried = try_offload(left)
+                    if retried is not None:
+                        return retried
+                return run
             if wall is not None:
                 output = ("borne totale des tests par unité atteinte après %d s "
                           "(%s) : série arrêtée (#4463)"
@@ -5139,7 +5206,8 @@ def offload_host(tooling: Tooling | None = None) -> str:
         now = time.monotonic()
         if _OFFLOAD["at"] is not None and now - _OFFLOAD["at"] < OFFLOAD_CHOICE_TTL_S:
             return _OFFLOAD["host"]
-        hosts = [host for host in tooling.hosts if host not in _OFFLOAD["down"]]
+        hosts = [host for host in tooling.offload_candidates()
+                 if host not in _OFFLOAD["down"]]
         try:
             host, why = choose_offload_host(_offload_readings(hosts)) if hosts \
                 else ("", "hôtes admis indisponibles pour ce lancement")
@@ -5161,7 +5229,7 @@ def offload_skipped(tooling: Tooling) -> str:
         return "lanceur de contrats déclaré par %s" % (tooling.project or "le projet")
     if not tooling.project:
         return "aucun projet (--pause-project absent)"
-    if not tooling.hosts:
+    if not tooling.offload_candidates():
         return "aucun hôte admis dans le bloc prevalidation de %s" % tooling.project
     if shutil.which("ameesh") is None:
         return "ameesh absent du PATH (%s)" % (os.environ.get("PATH") or "vide")
