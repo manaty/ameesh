@@ -17,7 +17,7 @@ from unittest import mock
 
 from ameesh import canon_cli, canon_host_versions, freeze_gate, mechanics
 
-from test_l1616_mechanics import MECHANICS
+from tests.test_l1616_mechanics import MECHANICS
 
 CATCHUP = MECHANICS.replace("projects: {}\n", """projects: {}
 deployed:
