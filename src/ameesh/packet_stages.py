@@ -34,7 +34,8 @@ n'existe encore) sous le préfixe `packet-age: ` :
    composeur ;
 3. écarte le lot bloquant : pour un porteur horaire recomposable, un membre
    dont le gel a bougé depuis la composition (ou nommé par le dernier état
-   `auto-merge held`/`not-armed` pertinent du gel courant) est exclu par
+   `auto-merge held`/`not-armed` pertinent du gel courant, tête et date du gel
+   comprises) est exclu par
    `scripts/paquet-horaire.py recompose --exclude` sur la tête gelée
    (`--expect-head`). Sans bloquant identifiable ou hors porteur horaire,
    l'échéance est portée au pilote (échec fermé : aucun retrait inventé) et
@@ -221,22 +222,28 @@ def _blocking_member(db, carrier: dict, members: list[dict],
 
 
 def _auto_merge_blocking(db, carrier: int, members: set[int],
-                         frozen: str) -> int | None:
+                         frozen: str, frozen_at: float) -> int | None:
     """Le membre nommé par le dernier état `auto-merge` pertinent du gel courant.
 
-    Seules les marques qui portent la tête gelée comptent (un `held`/`not-armed`
-    d'un gel antérieur ou d'un autre épisode ne survit pas) et seul le dernier
-    état pertinent (`armed`, `disarmed`, `merged`, `held`, `not-armed`) fait
-    foi : une mention ancienne d'un membre encore présent ne l'accuse plus si
-    le blocage a été résolu ou réarmé.
+    Seules les marques qui portent la tête gelée ET postérieures au gel courant
+    comptent : un `held`/`not-armed` d'un autre gel, même sur le même SHA après
+    un regel, ne survit pas à l'épisode. Seul le dernier état pertinent
+    (`armed`, `disarmed`, `merged`, `held`, `not-armed`) fait foi : une mention
+    ancienne d'un membre encore présent ne l'accuse plus si le blocage a été
+    résolu ou réarmé. Sans date de gel ou de marque lisible, aucun bloquant
+    n'est prouvé (l'appelant échoue fermé vers le pilote).
     """
     from . import packet_automerge
     tail = _text(frozen).lower()
-    if not tail:
+    cutoff = _finite(frozen_at)
+    if not tail or cutoff is None or cutoff <= 0:
         return None
-    notes = work.events_noted(db, int(carrier), _AUTO_MERGE_PREFIX, 0.0) or ()
+    notes = work.events_noted(db, int(carrier), _AUTO_MERGE_PREFIX, cutoff) or ()
     last = None
     for ev in notes:
+        stamp = _finite(ev.get("created_ts"))
+        if stamp is None or stamp < cutoff:
+            continue
         mark = packet_automerge.MARK_RE.match(_text(ev.get("note")))
         if not mark:
             continue
@@ -439,9 +446,10 @@ def inspect(cfg, db, watch, thresholds_map: dict[str, float], *,
         if merged:
             continue
 
+        frozen_at = _finite(row.get("frozen_at")) or 0.0
+
         # étape 3 : gel ≠ tête
         if branch_head and not packet_head.same_commit(frozen, branch_head):
-            frozen_at = _finite(row.get("frozen_at")) or 0.0
             head_at = _finite(row.get("branch_head_ts")) or 0.0
             anchor_ts = max(frozen_at, head_at)
             if anchor_ts > 0 and anchor_ts <= now:
@@ -478,7 +486,8 @@ def inspect(cfg, db, watch, thresholds_map: dict[str, float], *,
         if level <= 0:
             continue
         try:
-            blocking = _auto_merge_blocking(db, ident, member_ids, frozen)
+            blocking = _auto_merge_blocking(db, ident, member_ids, frozen,
+                                            frozen_at)
             if blocking is None:
                 blocking = _blocking_member(db, row, members, cache)
         except Exception:  # noqa: BLE001 - bloquant illisible : doute

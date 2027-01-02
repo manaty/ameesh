@@ -233,46 +233,135 @@ class InspectTest(unittest.TestCase):
 
     def test_auto_merge_held_mark_names_the_blocking_member(self):
         events = [{"note": "auto-merge held repo=x/y pr=4 sha=%s base=main — "
-                           "#13 review missing" % A}]
+                           "#13 review missing" % A, "created_ts": 110.0}]
         with mock.patch.object(packet_stages.work, "events_noted", return_value=events):
             self.assertEqual(
-                packet_stages._auto_merge_blocking(None, 22, {12, 13}, A), 13)
+                packet_stages._auto_merge_blocking(None, 22, {12, 13}, A, 100.0), 13)
         with mock.patch.object(packet_stages.work, "events_noted", return_value=[]):
             self.assertIsNone(
-                packet_stages._auto_merge_blocking(None, 22, {12, 13}, A))
+                packet_stages._auto_merge_blocking(None, 22, {12, 13}, A, 100.0))
 
     def test_auto_merge_blocking_is_bounded_to_current_freeze_and_last_state(self):
         # Un held d'un gel antérieur ne bloque pas le gel courant.
         old = [{"note": "auto-merge held repo=x/y pr=4 sha=%s base=main — "
-                        "#13 review missing" % B}]
+                        "#13 review missing" % B, "created_ts": 110.0}]
         with mock.patch.object(packet_stages.work, "events_noted", return_value=old):
             self.assertIsNone(
-                packet_stages._auto_merge_blocking(None, 22, {12, 13}, A))
+                packet_stages._auto_merge_blocking(None, 22, {12, 13}, A, 100.0))
         # Le dernier état pertinent fait foi : un réarmement efface le held.
         rearmed = old + [
             {"note": "auto-merge held repo=x/y pr=4 sha=%s base=main — "
-                     "#13 review missing" % A},
+                     "#13 review missing" % A, "created_ts": 110.0},
             {"note": "auto-merge armed repo=x/y pr=4 sha=%s base=main "
-                     "required=tests" % A}]
+                     "required=tests" % A, "created_ts": 120.0}]
         with mock.patch.object(packet_stages.work, "events_noted", return_value=rearmed):
             self.assertIsNone(
-                packet_stages._auto_merge_blocking(None, 22, {12, 13}, A))
+                packet_stages._auto_merge_blocking(None, 22, {12, 13}, A, 100.0))
         # Un dernier held sans membre nommé n'accuse pas un ancien membre.
         reheld = old + [
             {"note": "auto-merge held repo=x/y pr=4 sha=%s base=main — "
-                     "#13 review missing" % A},
+                     "#13 review missing" % A, "created_ts": 110.0},
             {"note": "auto-merge not-armed repo=x/y pr=4 sha=%s — "
-                     "another cause" % A}]
+                     "another cause" % A, "created_ts": 120.0}]
         with mock.patch.object(packet_stages.work, "events_noted", return_value=reheld):
             self.assertIsNone(
-                packet_stages._auto_merge_blocking(None, 22, {12, 13}, A))
+                packet_stages._auto_merge_blocking(None, 22, {12, 13}, A, 100.0))
         # Le dernier état courant nommant un membre le désigne.
         current = old + [
             {"note": "auto-merge not-armed repo=x/y pr=4 sha=%s — "
-                     "blocked by #12" % A}]
+                     "blocked by #12" % A, "created_ts": 110.0}]
         with mock.patch.object(packet_stages.work, "events_noted", return_value=current):
             self.assertEqual(
-                packet_stages._auto_merge_blocking(None, 22, {12, 13}, A), 12)
+                packet_stages._auto_merge_blocking(None, 22, {12, 13}, A, 100.0), 12)
+
+    def test_auto_merge_blocking_is_bounded_to_freeze_episode_on_same_sha(self):
+        # Regel sur le même SHA : un held antérieur au gel courant reste le
+        # dernier état pour cette tête mais ne prouve aucun blocage de
+        # l'épisode courant.
+        old = [{"note": "auto-merge held repo=x/y pr=4 sha=%s base=main — "
+                        "#13 review missing" % A, "created_ts": 100.0}]
+        with mock.patch.object(packet_stages.work, "events_noted", return_value=old):
+            self.assertIsNone(
+                packet_stages._auto_merge_blocking(None, 22, {12, 13}, A, 200.0))
+        # Un held postérieur au regel nomme le bloquant courant.
+        fresh = old + [
+            {"note": "auto-merge held repo=x/y pr=4 sha=%s base=main — "
+                     "#12 review missing" % A, "created_ts": 210.0}]
+        with mock.patch.object(packet_stages.work, "events_noted",
+                               return_value=fresh) as noted:
+            self.assertEqual(
+                packet_stages._auto_merge_blocking(None, 22, {12, 13}, A, 200.0), 12)
+            self.assertEqual(noted.call_args.args[3], 200.0)
+        # Date de gel ou de marque illisible : aucun bloquant inventé (doute
+        # escaladé au pilote par l'appelant).
+        with mock.patch.object(packet_stages.work, "events_noted", return_value=fresh):
+            self.assertIsNone(
+                packet_stages._auto_merge_blocking(None, 22, {12, 13}, A, None))
+        undated = [{"note": "auto-merge held repo=x/y pr=4 sha=%s base=main — "
+                            "#12 review missing" % A}]
+        with mock.patch.object(packet_stages.work, "events_noted", return_value=undated):
+            self.assertIsNone(
+                packet_stages._auto_merge_blocking(None, 22, {12, 13}, A, 200.0))
+
+    def test_refreeze_same_sha_ignores_held_before_current_freeze(self):
+        self.ready_rows = []
+        self.carriers = {
+            22: {"id": 22, "app": "ameesh", "state": "intake",
+                 "branch": "integration/paquet-h-20270102-03",
+                 "source": "paquet-horaire"},
+        }
+        self.details = {
+            22: {"id": 22, "app": "ameesh", "state": "intake", "assignee": "exec",
+                 "started_ts": self.now - 5000, "delegated_by": None,
+                 "frozen_sha": A, "frozen_at": self.now - 200,
+                 "branch_head": A, "branch_head_ts": self.now - 200,
+                 "source": "paquet-horaire",
+                 "branch": "integration/paquet-h-20270102-03"},
+        }
+        self.carrier_members = [
+            {"package_id": 22, "work_item_id": 13, "recorded_ts": self.now - 900,
+             "frozen_sha": C, "head_sha": A}]
+        self.runs = {22: [
+            {"workflow": "tests", "head_sha": A, "status": "success",
+             "run_id": 2, "run_attempt": 1, "concluded_ts": self.now - 400,
+             "superseded_by": None, "event": "push"}]}
+        old_held = [{"note": "auto-merge held repo=x/y pr=4 sha=%s base=main — "
+                             "#13 review missing" % A,
+                     "created_ts": self.now - 300}]
+        store = types.SimpleNamespace(
+            work=types.SimpleNamespace(items=self.rows),
+            ci=types.SimpleNamespace(
+                for_lot=lambda lot, limit: self.runs.get(int(lot), ())),
+        )
+
+        def run(events):
+            with mock.patch("ameesh.storage.of", return_value=store), \
+                    mock.patch.object(packet_stages, "_pilots", return_value={"pilot"}), \
+                    mock.patch.object(packet_stages, "_merged", return_value=False), \
+                    mock.patch.object(packet_stages.work, "get",
+                                      side_effect=lambda db, ident: self.details.get(int(ident))), \
+                    mock.patch.object(packet_stages.work, "events_noted",
+                                      return_value=events), \
+                    mock.patch("ameesh.packet_watch.ready_since",
+                               side_effect=lambda db, ids: self.ready_since), \
+                    mock.patch("ameesh.packet_link.memberships",
+                               return_value=self.carrier_members):
+                found = packet_stages.inspect(None, object(), watch(), THRESHOLDS,
+                                              now=self.now)
+            return {f.stage: f for f in found}.get("green_without_merge")
+
+        before = run(old_held)
+        self.assertIsNotNone(before)
+        self.assertEqual(before.level, 3)
+        self.assertIsNone(before.blocking)
+        self.assertFalse(before.recomposable)
+        after = run(old_held + [{
+            "note": "auto-merge held repo=x/y pr=4 sha=%s base=main — "
+                    "#13 review missing" % A,
+            "created_ts": self.now - 100}])
+        self.assertIsNotNone(after)
+        self.assertEqual(after.blocking, 13)
+        self.assertTrue(after.recomposable)
 
     def test_green_counts_the_pr_suite_of_a_covered_packet(self):
         # tête couverte par sa PR : la suite part en `pull_request`, le
