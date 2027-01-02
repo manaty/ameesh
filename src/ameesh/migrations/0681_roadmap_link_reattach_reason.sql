@@ -17,9 +17,13 @@
 --    un `detach` ou un `verify` ne portent jamais de motif.
 -- 2. La garde d'insertion (0649) admet ce seul chemin et conserve toutes ses
 --    autres vérifications : autorité, liaison L41, canon, jalon connu,
---    approbation déléguée, décision signée. Une `verify` sur une proposition
---    d'une autre révision est refusée : il faut d'abord ré-attacher avec un
---    motif, ce qui empêche d'effacer l'écart sans geste explicite.
+--    approbation déléguée, décision signée. Une ré-attache préserve le jalon
+--    et la vérification du lien : un jalon omis garde le précédent, un jalon
+--    différent est refusé ; un humain garde `verified`, une proposition d'agent
+--    reste `proposed` et un agent ne ré-attache jamais un lien vérifié. Une
+--    `verify` sur une proposition d'une autre révision est refusée : il faut
+--    d'abord ré-attacher avec un motif, ce qui empêche d'effacer l'écart sans
+--    geste explicite.
 --
 -- Additive : une colonne nullable et la fonction de garde remplacée (le
 -- trigger 0637 l'appelle par son nom). Le code N-1 n'écrit jamais `reason` ;
@@ -213,9 +217,17 @@ BEGIN
         USING NEW.project_id, NEW.relation, NEW.lot_id, NEW.package_id, NEW.package_canon;
     prior := proposal.action;
     prior_state := proposal.verification;
+    -- #11801 : une ré-attache ne déplace ni n'efface le jalon du lien ; un
+    -- jalon omis conserve celui de l'attache précédente.
+    IF NEW.action = 'attach' AND prior IN ('attach', 'verify')
+       AND NEW.milestone IS NOT NULL
+       AND NEW.milestone IS DISTINCT FROM proposal.milestone THEN
+        RAISE EXCEPTION 'project link reattachment keeps the milestone';
+    END IF;
     -- #9802 : `detach` closes the attachment; `verify` keeps the milestone the
     -- proposal named. A forge cannot move a verified lot to another phase.
-    IF NEW.action = 'verify' THEN
+    IF NEW.action = 'verify'
+       OR (NEW.action = 'attach' AND prior IN ('attach', 'verify')) THEN
         NEW.milestone := proposal.milestone;
     ELSIF NEW.action = 'detach' THEN
         NEW.milestone := NULL;
@@ -240,6 +252,10 @@ BEGIN
         END IF;
         IF NEW.reason IS NULL OR btrim(NEW.reason) = '' THEN
             RAISE EXCEPTION 'project link reattachment requires a reason';
+        END IF;
+        IF NOT human AND prior_state = 'verified' THEN
+            RAISE EXCEPTION 'agent cannot re-attach a verified link'
+                USING ERRCODE = 'insufficient_privilege';
         END IF;
     ELSIF NEW.action = 'attach' AND NEW.reason IS NOT NULL THEN
         RAISE EXCEPTION 'a reason only accompanies a reattachment to a new revision';

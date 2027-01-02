@@ -71,7 +71,11 @@ with its `attached_revision` and a `scope_gap` listing the changed fields.
 Until the link is re-attached to the current revision with a top-level `reason`
 and a new decision ID, `observe` and `deliver` are refused; the attachment
 revision is exposed by `portfolio get`, `portfolio affected`, `portfolio gantt`
-and `ameesh work show` (#11801). No automatic relaunch or detachment occurs.
+and `ameesh work show` (#11801). Re-attachment preserves the link's milestone
+(an omitted milestone keeps the existing one, a different one is refused) and
+its verification: a human re-attachment keeps a verified link verified, and an
+agent cannot re-attach a verified link. No automatic relaunch or detachment
+occurs.
 
 Optional `products` and `documents` are lists of opaque references such as
 `{type: document, ref: runbook-17, revision: "4"}`. Each entry requires

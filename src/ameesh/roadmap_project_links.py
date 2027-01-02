@@ -70,8 +70,9 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
     and its active L41 binding; no signed decision is then used (#9898).
     Exactly one of the two authorizations verifies, and only `verify`.
     `attach` on an open link is a re-attachment to the project's newer canonical
-    revision and requires `reason`; it records that reason with the new
-    attachment revision.
+    revision and requires `reason`; it preserves the link's milestone (an
+    omitted milestone keeps the existing one, a different one is refused) and
+    an agent cannot re-attach a verified link.
     """
     if action not in ("attach", "detach", "verify") or relation not in ("contribution", "prerequisite"):
         raise LinkError("expected attach/detach/verify and contribution/prerequisite")
@@ -129,8 +130,10 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
                     or command != tuple(receipt[k] for k in ("revision", "version", "action",
                                                              "relation", "target_kind", "target_id",
                                                              "signed_decision", "approval"))
-                    or (action == "attach" and (receipt.get("milestone") != milestone
-                                                or receipt.get("reason") != reason))):
+                    or (action == "attach" and (
+                        receipt.get("reason") != reason
+                        or (milestone is not None and receipt.get("milestone") != milestone)
+                        or (reason is None and receipt.get("milestone") != milestone)))):
                 raise LinkError("request ID already used for a different change")
             return receipt
         if not project["active"] or project["revision"] != expected_revision:
@@ -174,6 +177,8 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
             raise LinkError("target unavailable")
         canon = targets[0]["canon"]
         attached = store.attached_canons(tx, project_id, relation, lot_id, package_id)
+        reattach = False
+        prior_milestone = None
         if action == "attach":
             if canon in attached:
                 prior = store.latest_state(tx, project_id, relation, lot_id, package_id, canon)
@@ -181,6 +186,12 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
                     raise LinkError("link already attached")
                 if reason is None:
                     raise LinkError("re-attaching a link to a new revision requires a reason")
+                if not human and prior["verification"] == "verified":
+                    raise LinkError("agent cannot re-attach a verified link")
+                if milestone is not None and milestone != prior.get("milestone"):
+                    raise LinkError("a re-attachment keeps the link's milestone")
+                reattach = True
+                prior_milestone = prior.get("milestone")
             elif reason is not None:
                 raise LinkError("a reason only accompanies a reattachment to a new revision")
         if action == "attach" and target_kind == "package" and targets[0]["canon_ambiguous"]:
@@ -212,7 +223,7 @@ def change_link(db, project_id, *, target_kind, target_id, relation, action, act
                 raise LinkError("agent cannot detach a verified link")
         effective_milestone = None
         if action == "attach":
-            effective_milestone = milestone
+            effective_milestone = prior_milestone if reattach else milestone
         elif action == "verify" and previous_state:
             effective_milestone = previous_state.get("milestone")
         # #9898 : only the agent's approval path journals a delegated event.
