@@ -659,15 +659,24 @@ def tree_proof_text(sha, proof):
             % (sha[:12], proof["head"][:12], runs or "no run on the head"))
 
 
-def reused_tree_proof(project, pending):
-    """#11861: the frozen candidate tree is a develop commit already qualified.
+def workflow_display_name(project, sha, workflow):
+    """The GitHub workflow name of `.github/workflows/<workflow>` at `sha`."""
+    text = rc._out(project.repo, "show",
+                   "%s:.github/workflows/%s" % (sha, workflow))
+    named = re.search(r"(?m)^name:\s*(.+?)\s*$", text)
+    return named.group(1).strip("'\"") if named else ".github/workflows/" + workflow
 
-    A cutoff frozen on a develop head green by itself (`head == base`, no
-    `tree_green`) or by its inherited tree proof (`tree_green`) has the head's
-    tree when `main` adds nothing. Its final-tree CI would prove that exact
-    tree again: the engine reuses the develop proof and dispatches no part,
-    leaving the runners to the train carrying new work. Returns the reused
-    proof or None; a different tree keeps the normal plan and dispatch rank.
+
+def reused_tree_proof(project, pending):
+    """#11861: green runs of the candidate's tree already qualified on develop.
+
+    A cutoff frozen on a develop head green by itself (`head == base`) or by
+    its inherited tree proof (`tree_green`) carries the head's tree when
+    `main` adds nothing. `tree_green` holds its green runs; a directly green
+    head contributes its own latest green runs per workflow. The runs are a
+    proof only for the workflows that actually ran green on that same tree:
+    the final-tree plan still runs, dropping only those parts (never the SQL
+    parts anchored on main). An empty proof is refused (None).
     """
     sha, head, base = pending.get("sha"), pending.get("head"), pending.get("base")
     if not (isinstance(sha, str) and sha and isinstance(head, str) and head
@@ -676,9 +685,10 @@ def reused_tree_proof(project, pending):
     inherited = pending.get("tree_green")
     if isinstance(inherited, dict):
         reference = inherited.get("head") or head
-        runs = inherited.get("runs") or []
+        runs = [dict(row) for row in inherited.get("runs") or ()
+                if isinstance(row, dict)]
     else:
-        reference, runs = head, []
+        reference, runs = head, None
     if not rc.same_tree(project.repo, sha, reference):
         return None
     tree = inherited.get("tree") if isinstance(inherited, dict) else None
@@ -686,8 +696,51 @@ def reused_tree_proof(project, pending):
                            "%s^{tree}" % sha).strip()
     if not tree:
         return None
-    return {"head": reference, "tree": tree,
-            "runs": [dict(row) for row in runs if isinstance(row, dict)]}
+    if runs is None:
+        try:
+            suite = rc.suite_reading(project, reference)
+        except (rc.ReleaseError, subprocess.SubprocessError, OSError):
+            return None
+        runs = [{"workflow": workflow, "id": run.get("id"),
+                 "url": run.get("url")}
+                for workflow, run in sorted(_latest_runs(suite).items())
+                if workflow and run.get("conclusion") == "success"]
+    if not runs:
+        return None
+    return {"head": reference, "tree": tree, "runs": runs}
+
+
+def reused_ci_plan(project, pending, parts):
+    """#11861: drop from the final-tree plan only parts already proven green.
+
+    The plan itself is kept: it covers every suite due on the main→candidate
+    delta and the SQL parts anchored on main. A part is reused only when it
+    is not anchored (`anchor_input`) and the same workflow has a green run in
+    the head's tree proof. Returns `(remaining_parts, reuse_proof)`; the
+    remaining parts keep their planner order, and an empty proof is refused.
+    """
+    proof = reused_tree_proof(project, pending)
+    if proof is None or not parts:
+        return list(parts), None
+    proven = {str(run.get("workflow") or "") for run in proof["runs"]}
+    kept, reused = [], []
+    for part in parts:
+        workflow = str(part.get("workflow") or "")
+        name = workflow_display_name(project, pending["sha"], workflow)
+        if part.get("anchor_input") or name not in proven:
+            kept.append(part)
+        else:
+            reused.append((part, name))
+    if not reused:
+        return list(parts), None
+    names = {name for _part, name in reused}
+    runs = [dict(run) for run in proof["runs"]
+            if str(run.get("workflow") or "") in names]
+    if not runs:
+        return list(parts), None
+    return kept, {"head": proof["head"], "tree": proof["tree"],
+                  "workflows": [part["workflow"] for part, _name in reused],
+                  "runs": runs}
 
 
 def snapshot(project, *, fallback=True):
@@ -2763,20 +2816,29 @@ def frozen_ci_evidence(pending, sha):
     updated with its run, so it is the release engine's own proof (the same
     one `failing_ci_parts` reads).
 
-    #11861: a candidate whose tree was already qualified on develop dispatched
-    no final-tree part; its reused tree proof is the candidate's proof.
+    #11861: a candidate whose tree was already qualified on develop may have
+    # reused some plan parts; their tree-proof runs join the dispatched runs.
     """
+    evidence = []
     reuse = pending.get("ci_reuse")
-    if isinstance(reuse, dict) and pending.get("sha") == sha:
-        return [{"workflow": row.get("workflow"),
-                 "id": row.get("id") or row.get("databaseId"),
-                 "url": row.get("url")}
-                for row in reuse.get("runs") or () if isinstance(row, dict)]
+    if reuse is not None:
+        if (not isinstance(reuse, dict) or pending.get("sha") != sha
+                or not isinstance(reuse.get("runs"), list)
+                or not reuse.get("runs")):
+            raise rc.ReleaseError(
+                "retag landing: the reused tree proof is empty or belongs "
+                "to another candidate")
+        for row in reuse["runs"]:
+            if not isinstance(row, dict):
+                raise rc.ReleaseError(
+                    "retag landing: the reused tree proof is malformed")
+            evidence.append({"workflow": row.get("workflow"),
+                             "id": row.get("id") or row.get("databaseId"),
+                             "url": row.get("url")})
     parts = [part for part in pending.get("ci_parts") or () if isinstance(part, dict)]
-    if not parts:
+    if not parts and not evidence:
         raise rc.ReleaseError(
             "retag landing: the frozen candidate has no final CI plan")
-    evidence = []
     for part in parts:
         workflow = str(part.get("workflow") or "")
         attempt = (pending.get("dispatches") or {}).get("ci/" + workflow)
@@ -4069,19 +4131,13 @@ def execute(cfg, db, project, *, now, force=False, no_staging=False, version=Non
         ensure_ref(project, "refs/heads/" + pending["integration"], pending["sha"],
                    slot=slot, save=save, version=pending.get("version") or "")
         fetch(project, pending["integration"])
-        if (not pending.get("ci_reuse")
-                and not any(str(key).startswith("ci/")
-                            for key in (pending.get("dispatches") or {}))):
-            reused = reused_tree_proof(project, pending)
-            if reused is not None:
-                pending["ci_reuse"] = reused
-                pending["ci_parts"] = []
-                pending["ci_max_inflight"] = 1
-                save()
         if "ci_parts" not in pending:
             planned = ci_plan(project, pending)
-            pending["ci_parts"] = planned["parts"]
+            parts, reuse = reused_ci_plan(project, pending, planned["parts"])
+            pending["ci_parts"] = parts
             pending["ci_max_inflight"] = planned["max_inflight"]
+            if reuse is not None:
+                pending["ci_reuse"] = reuse
             save()
         ready = True
         # Honor the release planner's live-parts limit; existing attempts are observed
