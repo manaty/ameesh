@@ -1332,7 +1332,7 @@ def _budget_held(cfg, db, rows: list) -> dict:
 
 
 def footprint_blockers(db, waiting_lots: list, lots: list, *,
-                       store=None) -> dict:
+                       store=None, occupant_rows: list | None = None) -> dict:
     """#4699 : `{lot: [bloqueurs]}` des lots d'intake sans porteur que la garde
     d'empreinte (#3185) retient — la lecture partagée par le débit (#4561) et
     `idle_capacity`, jamais une copie.
@@ -1399,11 +1399,24 @@ def footprint_blockers(db, waiting_lots: list, lots: list, *,
     from . import work_footprints
     policies = work_footprints.policies_of(
         db, {str(lot.get("app") or "") for lot in waiting_lots})
+    # #11743 : la décision unique d'occupation (hold, réveil daté non échu,
+    # build dormant, attente humaine) — une lecture pour tous les lots.
+    # `occupant_rows` déjà lues (mêmes lignes que `lots`) évitent une relecture
+    # dans la file (`stagnation.describe`).
+    try:
+        if occupant_rows is not None:
+            released = work_footprints.non_blocking_occupants(
+                db, occupant_rows)
+        else:
+            released = work_footprints.non_blocking_open_lots(db)
+    except Exception:  # noqa: BLE001 — lecture en panne : garde prudente
+        released = set()
     out: dict = {}
     for lot in waiting_lots:
         blockers = slo.footprint_blockers(
             lot, lots, paths, policies, declared.get(int(lot["id"]), ()),
-            dependencies=dependencies, chained=chained.get(int(lot["id"]), ()))
+            dependencies=dependencies, chained=chained.get(int(lot["id"]), ()),
+            released=released)
         if blockers:
             out[int(lot["id"])] = blockers
     return out

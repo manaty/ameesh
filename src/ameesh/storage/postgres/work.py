@@ -28,7 +28,7 @@ from .work_dev import DevWork
 from .provenance import Provenance as _DevProvenance
 from .external_executors import require_active as require_external_executor_active
 from .work_dependencies import (_DONE as _DEPENDENCIES_DONE, _LOCK as _DEPENDENCIES_LOCK,
-                                _UNPINNED)
+                                _UNPINNED, WorkDependencies)
 from .work_dependencies import current_verdict as _current_verdict
 from .work_dependencies import last_freeze_sha as _last_freeze_sha
 from .work_dependencies import not_blocking as _not_blocking
@@ -939,17 +939,17 @@ class WorkItems(interface.WorkItems):
             if footprint:
                 WorkItems(tx)._intake_footprint(item["id"], footprint, actor)
                 if assignee:
-                    exempted = WorkItems(tx)._footprint_guard(item["id"])
-                    if exempted:
-                        WorkItems(tx)._warn_human_wait_overlap(
-                            item["id"], "intake", exempted, actor)
+                    clearance = WorkItems(tx)._footprint_guard(
+                        item["id"], actor=actor)
+                    WorkItems(tx)._apply_footprint_clearance(
+                        item["id"], "intake", clearance, actor)
             elif assignee and type != "follow-up":
                 # #4818 : sans empreinte, le plafond de lots en vol du dépôt
                 # garde encore la création attribuée
-                exempted = WorkItems(tx)._footprint_guard(item["id"])
-                if exempted:
-                    WorkItems(tx)._warn_human_wait_overlap(
-                        item["id"], "intake", exempted, actor)
+                clearance = WorkItems(tx)._footprint_guard(
+                    item["id"], actor=actor)
+                WorkItems(tx)._apply_footprint_clearance(
+                    item["id"], "intake", clearance, actor)
             if behind is not None:
                 item["forced_behind" if forced_note else "queued_behind"] = behind
             if parent_lot is not None:
@@ -1916,31 +1916,29 @@ class WorkItems(interface.WorkItems):
             if self._dev.start_blocked(item_id, chain=chain):
                 return None
             ready_state = item["state"]
-            exempted = []
+            clearance = {"stacked": [], "released": []}
             if ready_state == lifecycle.REQUESTED:
-                # #7940 : les occupants dont un hold d'attente humaine tient
-                # depuis plus de 24 h ne retiennent plus le démarrage ; leur
-                # chevauchement est journalisé sur les deux lots. Le plafond
-                # de lots en vol reste appliqué tel quel (#4818).
-                overlaps = self._footprint_overlaps(item_id, start_on=True,
-                                                    blocking_only=False,
-                                                    chain=chain)
-                if any(not row.get("human_wait") for row in overlaps):
-                    return None
-                exempted = [row for row in overlaps if row.get("human_wait")]
-                if self._footprint_cap(item_id):
+                # #7940/#11743 : la même garde que `work assign` — une
+                # empreinte libérée (hold, réveil daté, build dormant, attente
+                # humaine) ne retient plus et un occupant `validated` est
+                # empilé d'office. Le plafond de lots en vol reste appliqué
+                # tel quel (#4818).
+                try:
+                    clearance = self._footprint_guard(
+                        item_id, start_on=True, chain=chain, actor=actor)
+                except interface.FootprintOverlap:
                     return None
         else:
             ready_state = None
-            exempted = []
+            clearance = {"stacked": [], "released": []}
             if assignee is not None and current is None:
                 # #4173 : l'attribution d'un lot libre (`work assign`) prend
                 # le même verrou que la prise, AVANT toute ligne : deux
                 # attributions concurrentes de lots chevauchants décident
                 # l'une après l'autre.
                 self.db.execute(_DEPENDENCIES_LOCK)
-                exempted = self._footprint_guard(item_id, free_only=True,
-                                                 start_on=True)
+                clearance = self._footprint_guard(
+                    item_id, free_only=True, start_on=True, actor=actor)
         behind = None
         if (queued_note is not None or take) and assignee:
             lot = self.db.query("SELECT started_at IS NULL AS fresh FROM work_items"
@@ -1955,9 +1953,9 @@ class WorkItems(interface.WorkItems):
         row = self._reassign(item_id, assignee, current, ready_state, note, actor)
         if row is not None and ready_only and chain is not None and assignee:
             self._hand_over_feature(int(item_id), assignee, chain, actor)
-        if row is not None and exempted and row.get("assignee"):
-            self._warn_human_wait_overlap(item_id, row.get("state") or ready_state,
-                                          exempted, actor)
+        if row is not None and row.get("assignee"):
+            self._apply_footprint_clearance(
+                int(item_id), row.get("state") or ready_state, clearance, actor)
         if row is not None and behind is not None:
             row["forced_behind" if forced_note else "queued_behind"] = behind
         return row
@@ -1983,29 +1981,64 @@ class WorkItems(interface.WorkItems):
         return self._dev._footprint_cap(item_id, free_only=free_only)
 
     def _footprint_guard(self, item_id, *, free_only=False,
-                         start_on=False) -> list[dict]:
+                         start_on=False, chain=None, actor="ameesh") -> dict:
         """La garde d'attribution d'un lot libre : `FootprintOverlap` s'il
-        chevauche un lot occupant, `RepositoryCapReached` si son dépôt est au
-        plafond (#4818). Rien n'est écrit ; l'appelant tient le verrou.
+        chevauche un lot occupant retenu, `RepositoryCapReached` si son dépôt
+        est au plafond (#4818). Rien n'est écrit ; l'appelant tient le verrou.
 
-        #7940 : rend les chevauchements écartés parce que l'occupant porte une
-        attente humaine de plus de 24 h — l'appelant journalise l'avertissement
-        sur les deux lots. Le chevauchement n'est plus une attente de fusion,
-        mais le lot en attente garde son empreinte pour l'information."""
+        #7940/#11743 : la décision est celle de `occupant_holds` (fonction
+        unique, lue par `work_footprints.annotate_occupants`). Rend
+        `{"released": rows, "stacked": rows}` : les occupants dont l'empreinte
+        ne retient plus (libération à journaliser sur les deux lots) et les
+        occupants `validated` à empiler d'office par une dépendance."""
         overlaps = self._footprint_overlaps(item_id, free_only=free_only,
                                             start_on=start_on,
-                                            blocking_only=False)
-        blocked = [row for row in overlaps if not row.get("human_wait")]
+                                            blocking_only=False, chain=chain)
+        retained = [row for row in overlaps if row.get("occupant_holds")]
+        blocked = [row for row in retained
+                   if str(row.get("state") or "") != lifecycle.VALIDATED]
         if blocked:
             raise interface.FootprintOverlap(blocked)
         cap = self._footprint_cap(item_id, free_only=free_only)
         if cap:
             raise interface.RepositoryCapReached(cap["cap"], cap["in_flight"])
-        return [row for row in overlaps if row.get("human_wait")]
+        return {"released": [row for row in overlaps if row.get("released")],
+                "stacked": [row for row in retained
+                            if str(row.get("state") or "") == lifecycle.VALIDATED]}
 
-    def _warn_human_wait_overlap(self, item_id, state, rows, actor) -> None:
-        """#7940 : journalise le chevauchement qu'une attente humaine de plus
-        de 24 h ne fait plus retenir.
+    def _apply_footprint_clearance(self, item_id, state, clearance, actor) -> None:
+        """#11743 : applique le verdict de `_footprint_guard` une fois
+        l'écriture du lot acquise — empile les occupants `validated` (même
+        geste et même journal que `work dependencies --add`) et journalise la
+        libération des occupants sur les deux lots."""
+        stacked = clearance.get("stacked") or []
+        if stacked:
+            self._stack_validated(int(item_id), stacked, actor)
+        released = clearance.get("released") or []
+        if released:
+            self._warn_release_overlap(int(item_id), state, released, actor)
+
+    def _stack_validated(self, item_id, rows, actor) -> None:
+        """#11743 (mesh-design 02/01) : un occupant `validated` qui chevauche
+        l'empreinte est empilé d'office (dépendance déclarée par la prise ou
+        l'attribution, même geste que `work dependencies --add`)."""
+        deps = WorkDependencies(self.db)
+        seen = set()
+        for row in rows:
+            blocker = int(row["id"])
+            if blocker in seen:
+                continue
+            seen.add(blocker)
+            result = deps.add(int(item_id), blocker, actor=actor)
+            if result.get("error"):
+                raise RuntimeError(
+                    "auto-stack lot #%d on validated #%d refused: %s"
+                    % (int(item_id), blocker, result["error"]))
+
+    def _warn_release_overlap(self, item_id, state, rows, actor) -> None:
+        """#7940/#11743 : journalise le chevauchement dont l'occupant ne
+        retient plus le démarrage (hold, réveil daté non échu, build dormant,
+        attente humaine de plus de 24 h).
 
         Une note sur le lot démarré nomme l'occupant et le chemin partagé ;
         une note sur l'occupant nomme le lot démarré, le chemin partagé et le
@@ -2023,20 +2056,38 @@ class WorkItems(interface.WorkItems):
             shared = "; ".join(sorted({
                 "%s ~ %s" % (row.get("path"), row.get("other_path"))
                 for row in lot_rows}))
-            hold = " ".join(str(first.get("human_hold_note") or "").split())[:160]
-            since = _hold_iso(first.get("human_hold_ts"))
+            reason = str(first.get("release_reason") or "hold")
+            if reason == "scheduled":
+                wake = _hold_iso(first.get("wake_ts"))
+                detail = "scheduled wake at %s (not reached)" % wake
+                short = "wake %s" % wake
+            elif reason == "dormant_build":
+                detail = "build dormant for over 2 h (no commit or turn)"
+                short = "dormant build"
+            else:
+                hold = " ".join(str(
+                    first.get("release_note") or first.get("human_hold_note")
+                    or "").split())[:160]
+                since = first.get("release_since")
+                if since is None:
+                    since = first.get("human_hold_ts")
+                stamp = _hold_iso(since)
+                detail = "hold \"%s\" since %s" % (
+                    hold or "hold: attente owner", stamp)
+                if first.get("human_wait"):
+                    detail += " (> 24 h human wait)"
+                short = "hold since %s" % stamp
             pending.append((lot, first.get("state"), (
-                "#%d started on the footprint of this lot (%s) although the human "
-                "wait \"%s\" has been open since %s (> 24 h): it no longer blocks "
-                "the start (#7940). At your go, rebase on the target and review "
-                "the delta (canon §2)." % (int(item_id), shared,
-                                           hold or "hold: attente owner", since))))
-            pairs.append("#%d on %s (hold since %s)" % (lot, shared, since))
+                "#%d started on the footprint of this lot (%s) although its "
+                "occupation was released (%s): it no longer blocks the start "
+                "(#11743). At your go, rebase on the target and review the "
+                "delta (canon §2)." % (int(item_id), shared, detail))))
+            pairs.append("#%d on %s (%s)" % (lot, shared, short))
         candidate = (
             "footprint overlap with %s: not blocking the start — the overlapping "
-            "lot holds a human wait older than 24 h and keeps its footprint for "
-            "information (#7940). It rebases on the target and its review covers "
-            "the delta at its go (canon §2)." % "; ".join(pairs))
+            "occupation is released and keeps its footprint for information "
+            "(#11743). It rebases on the target and its review covers the delta "
+            "at its go (canon §2)." % "; ".join(pairs))
         for lot, lot_state, note in pending:
             self._event(lot, lot_state or state, note, actor)
         self._event(int(item_id), state, candidate, actor)

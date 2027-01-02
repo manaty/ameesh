@@ -134,7 +134,8 @@ class AssignAtCreationTest(_Base):
     def test_panier_retenu_par_empreinte_non_assigne(self):
         self.idle("dev1")
         holder = self.lot("tenant")
-        self.db.execute("UPDATE work_items SET state = 'validated', assignee = 'devb0'"
+        # #11743 : un occupant validated est empilé d'office ; un occupant en qa retient encore
+        self.db.execute("UPDATE work_items SET state = 'qa', assignee = 'devb0'"
                         " WHERE id = %s", (int(holder["id"]),))
         storage.of(self.db).work_footprints.replace(
             int(holder["id"]), "manual", [PATH], actor="test")
