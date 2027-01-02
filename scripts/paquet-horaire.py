@@ -352,6 +352,18 @@ EXCLUDE_CI_FULL_GUARD_REASON = (
 #: ou la garde #9934 désigne le fichier de l'unité (#10210)
 PROOF_PREFIXES = "prefixes"
 PROOF_CLIENT_GUARD = "client-guard"
+#: #11870 : préfixes non concluants, le fichier du test rouge n'est changé
+#: que par une seule unité de la composition.
+PROOF_TEST_FILE = "test-file"
+EXCLUDE_CI_FULL_FILE_REASON = (
+    "retiré : ci-full rouge sur un fichier de test changé par sa seule unité (#11870)")
+#: #11870 : suffixe de la marque `rouge consigné` d'un rouge de test laissé
+#: sans retrait : tête gelée et pilote prévenu en urgent. La veille
+#: (`ameesh.packet_red_relaunch`, tic release) le relance toutes les
+#: `RED_RELAUNCH_S` jusqu'au geste ; même format lu des deux côtés.
+RED_AMBIGUOUS_TAG = " [rouge sans retrait (#11870) tête=%s pilote=%s]"
+RED_TAKEN_PREFIX = "rouge pris en main : "
+RED_RELAUNCH_S = 300
 #: lancements de paquet-auto pour une même étape (même tête de départ)
 MAX_ATTEMPTS = 3
 #: un porteur sans tentative plus jeune que ce délai : création en cours
@@ -638,7 +650,8 @@ class Context:
         self.must("work", "note", str(lot), "-", "--actor", self.actor,
                   input_text=text, what="note au porteur #%d" % lot)
 
-    def mail(self, to: str, lot: int, body: str, *, info: bool = False) -> bool:
+    def mail(self, to: str, lot: int, body: str, *, info: bool = False,
+             urgent: bool = False) -> bool:
         """Rend True si le courrier est parti (#10703 : un appelant qui marque
         « prévenu » ne marque qu'après livraison)."""
         if self.dry_run:
@@ -649,6 +662,8 @@ class Context:
         cmd = ["agent-mail", "send", to, "-", "--lot", str(lot), "--from", self.actor]
         if info:
             cmd.append("--info")
+        if urgent:
+            cmd.append("--urgent")
         result = self.shell.run(cmd, input_text=body, timeout=120)
         if result.returncode != 0:
             # Un courrier perdu ne défait pas le geste : il est dit au journal.
@@ -1081,6 +1096,14 @@ class Verdict:
     #: #7691 : tests verts sur tous les préfixes (instables, #4221), consignés
     #: non concluants sans retenir le paquet.
     flaky: list[str] = field(default_factory=list)
+    #: #11870 : tests propres au paquet que #3801 ne donne à aucune unité seule
+    #: (égalité, preuve faible, non attribuable) ; ils ne retiennent plus les
+    #: rouges attribués et sont situés sur les préfixes comme eux. Ceux qui
+    #: restent sans unité sont le doute porté au pilote.
+    ambiguous: list[str] = field(default_factory=list)
+    #: #11870 : lots désignés par le seul fichier du test (préfixes non
+    #: concluants), avec leur propre motif au manifeste et au courrier.
+    file_lots: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -1173,8 +1196,10 @@ def locate_on_prefixes(ctx: Context, item: dict, sha: str,
 
     Rend `({lot: [tests]}, [instables], pourquoi)`. `pourquoi` non vide : le
     rejeu n'a pas conclu (manifeste sans commit, worktree impossible, rejeu
-    non concluant), aucune unité n'est retirée. Les tests verts sur tous les
-    préfixes sont rendus à part : instables (#4221), ils ne retirent rien.
+    non concluant) ; #11870 : les tests déjà situés sur les préfixes
+    précédents le restent (leur preuve est acquise), les autres ne désignent
+    aucune unité. Les tests verts sur tous les préfixes sont rendus à part :
+    instables (#4221), ils ne retirent rien.
     """
     units = composition_units(manifest_at(ctx, item, sha))
     if not units:
@@ -1185,19 +1210,19 @@ def locate_on_prefixes(ctx: Context, item: dict, sha: str,
     located: dict[int, list[str]] = {}
     for index, unit in enumerate(units, start=1):
         if not unit.commit:
-            return {}, [], ("préfixe %d (%s) sans commit au manifeste"
+            return located, [], ("préfixe %d (%s) sans commit au manifeste"
                             % (index, ", ".join("#%d" % lot for lot in unit.lots)))
         outcome = replay_locally(ctx, unit.commit, unresolved)
         state, failed = replay_state(outcome, unresolved)
         if state == "green":
             continue
         if state == "inconclusive":
-            return {}, [], ("préfixe %d (%s) non concluant : %s"
+            return located, [], ("préfixe %d (%s) non concluant : %s"
                             % (index, ", ".join("#%d" % lot for lot in unit.lots),
                                outcome.text if isinstance(outcome, Replay)
                                else str(outcome)))
         if not failed:
-            return {}, [], ("préfixe %d (%s) rouge sans nom de test"
+            return located, [], ("préfixe %d (%s) rouge sans nom de test"
                             % (index, ", ".join("#%d" % lot for lot in unit.lots)))
         still = []
         for test in unresolved:
@@ -1215,10 +1240,15 @@ def locate_on_prefixes(ctx: Context, item: dict, sha: str,
 def classify(run: dict) -> Verdict:
     """Le rouge est-il attribué sans ambiguïté par #3801 ?
 
-    Déterministe seulement si le run a échoué (`failure`), porte au moins un
-    échec de test propre au paquet, et si **chaque** échec propre est attribué
-    (`probable`) à une **seule** meilleure unité. Un échec de job sans test, un
-    test non attribuable ou partagé entre unités, un run annulé : non concluant.
+    Déterministe si le run a échoué (`failure`), porte au moins un échec de
+    test propre au paquet attribué (`probable`) à une **seule** meilleure
+    unité. Un échec de job sans test, un run annulé : non concluant.
+
+    #11870 : un test non attribuable, de preuve faible ou partagé entre
+    unités ne rend plus tout le run non concluant ; il est rendu à part
+    (`ambiguous`), situé ensuite sur les préfixes comme les autres, et les
+    rouges attribués sont retirés sans l'attendre (h-20270102-04 : 20 min
+    sans recomposition pour un test à égalité entre deux unités).
 
     #8262 : un échec classé « rouge de la base » par #3801 (lot de déblocage
     ouvert) n'est pas un échec du paquet : il est écarté comme un hérité ; s'il
@@ -1254,23 +1284,33 @@ def classify(run: dict) -> Verdict:
                            % ", ".join(str(f.get("test")) for f in base[:3]))
     lots: list[int] = []
     tests: list[str] = []
+    ambiguous: list[str] = []
+    doubts: list[str] = []
     for failure in own:
         name = str(failure.get("test"))
         entry = by_test.get(name)
-        if not entry or entry.get("status") != "probable":
-            return Verdict(False, [], [], "%s non attribuable" % name)
-        units = entry.get("units") or []
+        units = (entry or {}).get("units") or []
         top = max((int(unit.get("best") or 0) for unit in units), default=0)
         best = [unit for unit in units if int(unit.get("best") or 0) == top]
-        if top < STRONG_EVIDENCE:
-            return Verdict(False, [], [], "%s : preuve faible (poids %d)" % (name, top))
-        if len(best) != 1:
-            return Verdict(False, [], [], "%s : %d unités à égalité" % (name, len(best)))
-        lot = int(best[0]["lot"])
-        tests.append(name)
-        if lot not in lots:
-            lots.append(lot)
-    return Verdict(True, lots, tests, "attribué par #3801")
+        if not entry or entry.get("status") != "probable":
+            doubt = "%s non attribuable" % name
+        elif top < STRONG_EVIDENCE:
+            doubt = "%s : preuve faible (poids %d)" % (name, top)
+        elif len(best) != 1:
+            doubt = "%s : %d unités à égalité" % (name, len(best))
+        else:
+            lot = int(best[0]["lot"])
+            if name not in tests:
+                tests.append(name)
+            if lot not in lots:
+                lots.append(lot)
+            continue
+        if name not in ambiguous:
+            ambiguous.append(name)
+            doubts.append(doubt)
+    if not tests:
+        return Verdict(False, [], [], " ; ".join(doubts), ambiguous=ambiguous)
+    return Verdict(True, lots, tests, "attribué par #3801", ambiguous=ambiguous)
 
 
 def failed_steps(ctx: Context, run: dict) -> set[str]:
@@ -3379,48 +3419,79 @@ def finished_red(ctx: Context, item: dict, sha: str, run: dict,
                       if a.step == RECOMPOSITION
                       and a.run_id not in (PILOT_RUN, "parallel-proof", CONTRACT_PROOF_RUN,
                                          TARGET_RUN)})
-    if verdict.deterministic and recomposed < MAX_RECOMPOSITIONS:
+    # #11870 : les tests ambigus (égalité, preuve faible, non attribuables)
+    # sont rejoués et situés avec les attribués ; un rouge attribué n'attend
+    # plus le doute d'un autre test pour être retiré.
+    candidates = list(verdict.tests) + [test for test in verdict.ambiguous
+                                        if test not in verdict.tests]
+    if candidates and recomposed < MAX_RECOMPOSITIONS \
+            and verdict.proof != PROOF_CLIENT_GUARD:
         # #7691 : le rejeu sur la tête confirme le rouge, il ne désigne pas
         # l'unité — la tête contient déjà toutes les unités, donc le test y
         # rougit quelle que soit la fautive. On situe ensuite chaque test sur
         # les préfixes (#4217) ; l'unité devinée par #3801 n'est retirée que
         # si ce rejeu la désigne.
-        head = replay_locally(ctx, sha, verdict.tests)
-        state, failed = replay_state(head, verdict.tests)
+        head = replay_locally(ctx, sha, candidates)
+        state, failed = replay_state(head, candidates)
         if state != "red":
             verdict = Verdict(False, verdict.lots, verdict.tests,
-                              head.text if isinstance(head, Replay) else str(head))
+                              head.text if isinstance(head, Replay) else str(head),
+                              ambiguous=verdict.ambiguous)
         else:
             # #7691 (B #42915) : seuls les tests encore rouges sur la tête
             # sont situés. Un test que la tête rend vert (instable, ou rouge
             # corrigé par une unité suivante) ne désigne aucune unité : le
             # situer sur les préfixes retirerait l'unité où il a rougi avant
             # d'être corrigé, alors que le paquet final le passe.
-            confirmed = [str(test) for test in verdict.tests
+            confirmed = [str(test) for test in candidates
                          if auto._failure_matches(str(test), failed)]
-            unconfirmed = [str(test) for test in verdict.tests
+            unconfirmed = [str(test) for test in candidates
                            if str(test) not in confirmed]
             if not confirmed:
                 verdict = Verdict(
                     False, verdict.lots, verdict.tests,
                     "rejeu de la tête rouge sans test confirmé parmi ceux que "
-                    "la ci-full nomme : aucun retrait")
+                    "la ci-full nomme : aucun retrait", ambiguous=verdict.ambiguous)
             else:
                 located, flaky, why = locate_on_prefixes(ctx, item, sha, confirmed)
+                located = base_checked(ctx, item, sha, located, verdict.ambiguous)
+                by_file: dict[int, list[str]] = {}
                 if why:
-                    verdict = Verdict(False, verdict.lots, verdict.tests, why)
-                elif located:
-                    located_tests: list[str] = []
-                    for unit_tests in located.values():
-                        for test in unit_tests:
-                            if test not in located_tests:
-                                located_tests.append(test)
+                    # #11870 : préfixes non concluants ; un test encore sans
+                    # unité dont le fichier n'est changé que par une unité la
+                    # désigne.
+                    situated = {t for tests_ in located.values() for t in tests_}
+                    by_file = tests_owned_by_one_unit(
+                        ctx, item, sha, [t for t in confirmed if t not in situated])
+                    for lot, tests_ in by_file.items():
+                        located.setdefault(lot, []).extend(tests_)
+                located_tests: list[str] = []
+                for unit_tests in located.values():
+                    for test in unit_tests:
+                        if test not in located_tests:
+                            located_tests.append(test)
+                doubt = [test for test in confirmed
+                         if test not in located_tests and test not in flaky]
+                if located:
+                    file_lots = [lot for lot in located
+                                 if lot in by_file and not [
+                                     t for t in located[lot] if t not in by_file[lot]]]
+                    proof = PROOF_PREFIXES
+                    if len(file_lots) == len(located):
+                        proof = PROOF_TEST_FILE
+                    elif set(located) == set(verdict.lots) and not file_lots \
+                            and not [t for t in located_tests if t in verdict.ambiguous]:
+                        proof = ""
                     verdict = Verdict(
                         True, list(located), located_tests,
-                        "situé sur les préfixes de l'empilement (#4217)",
-                        proof=(PROOF_PREFIXES
-                               if set(located) != set(verdict.lots) else ""),
-                        flaky=list(flaky) + unconfirmed)
+                        ("fichier du test changé par une seule unité (#11870)"
+                         if proof == PROOF_TEST_FILE
+                         else "situé sur les préfixes de l'empilement (#4217)"),
+                        proof=proof, flaky=list(flaky) + unconfirmed,
+                        ambiguous=doubt, file_lots=file_lots)
+                elif why:
+                    verdict = Verdict(False, verdict.lots, verdict.tests, why,
+                                      ambiguous=doubt)
                 else:
                     verdict = Verdict(
                         False, verdict.lots, verdict.tests,
@@ -3430,13 +3501,115 @@ def finished_red(ctx: Context, item: dict, sha: str, run: dict,
         return recompose(ctx, item, run, verdict)
     reason = verdict.why if not verdict.deterministic else \
         "retrait automatique épuisé (%d recomposition)" % recomposed
+    # #11870 : un rouge de test propre au paquet que rien n'attribue (doute,
+    # rejeu non concluant, retrait épuisé) laisse la tête rouge sans geste ;
+    # le pilote est prévenu en urgent et relancé toutes les 5 min par la
+    # veille (`ameesh.packet_red_relaunch`) jusqu'au geste. L'instable seul
+    # (vert sur tous les préfixes, #4221) et l'échec sans test restent un
+    # courrier simple.
+    own_named = [f for f in run.get("failures") or []
+                 if not f.get("inherited") and f.get("test")
+                 and str(f.get("part") or "") != "job"]
+    base_only = verdict.why.startswith("rouge(s) de la base seulement")
+    urgent = bool(candidates) or (bool(own_named) and not base_only)
+    tag = (RED_AMBIGUOUS_TAG % (sha, ctx.pilot)) if urgent else ""
     # courrier puis marque : un arrêt entre les deux redit, il ne tait pas
     ctx.mail(ctx.pilot, carrier,
              "#%d %s : ci-full rouge (run %s, %s) ; rien retiré : %s. "
-             "Un agent lit (ameesh ci status %d)."
-             % (carrier, item.get("branch"), run_id, sha[:12], reason, carrier))
-    ctx.note(carrier, MARK_RED + "%s : %s" % (run_id, reason))
+             "%s (ameesh ci status %d)."
+             % (carrier, item.get("branch"), run_id, sha[:12], reason,
+                ("Geste du pilote attendu (retrait, recomposition, relance de la "
+                 "ci-full, ou note `%s…` au porteur) ; relance toutes les %d min "
+                 "jusque-là" % (RED_TAKEN_PREFIX, RED_RELAUNCH_S // 60))
+                if urgent else "Un agent lit", carrier),
+             urgent=urgent)
+    ctx.note(carrier, MARK_RED + "%s : %s%s" % (run_id, reason, tag))
     return "#%d : rouge consigné (%s)" % (carrier, reason)
+
+
+def base_checked(ctx: Context, item: dict, sha: str, located: dict[int, list[str]],
+                 ambiguous: list[str]) -> dict[int, list[str]]:
+    """#11870 : un test ambigu situé à la première unité doit être vert sur la
+    base du manifeste. #3801 écarte les rouges de la base qu'il connaît ; un
+    test qu'il n'a pas su lire, rouge dès la base, rougirait à chaque préfixe
+    et désignerait à tort la première unité. Rouge ou non concluant sur la
+    base : le test ne désigne personne (doute au pilote)."""
+    doubtful = set(ambiguous)
+    if not located or not doubtful:
+        return located
+    try:
+        text = manifest_at(ctx, item, sha)
+    except HoraireError:
+        text = ""
+    units = composition_units(text)
+    first = set(units[0].lots) if units else set()
+    suspect = sorted({test for lot, tests in located.items() if lot in first
+                      for test in tests if test in doubtful})
+    if not suspect:
+        return located
+    base = manifest_base(text)
+    state, failed = ("inconclusive", set())
+    if base:
+        state, failed = replay_state(replay_locally(ctx, base, suspect), suspect)
+    dropped = set(suspect) if state != "green" else set()
+    if state == "red" and failed:
+        dropped = {test for test in suspect if auto._failure_matches(test, failed)}
+    if not dropped:
+        return located
+    ctx.say("rouge(s) ambigu(s) non vert(s) sur la base %s : %s, sans unité"
+            % (base[:12] or "?", ", ".join(sorted(dropped))))
+    out: dict[int, list[str]] = {}
+    for lot, tests in located.items():
+        kept = [test for test in tests if test not in dropped]
+        if kept:
+            out[lot] = kept
+    return out
+
+
+def unit_files(ctx: Context, item: dict, sha: str) -> list[tuple[list[int], set[str]]] | None:
+    """#11870 : les fichiers changés par chaque unité (diff de son préfixe).
+
+    Le préfixe `k` est comparé au préfixe `k-1` (la base du manifeste pour la
+    première unité). None si le manifeste, un commit ou un diff est illisible :
+    aucune attribution n'est alors devinée."""
+    try:
+        text = manifest_at(ctx, item, sha)
+    except HoraireError:
+        return None
+    units = composition_units(text)
+    previous = manifest_base(text)
+    if not units or not previous:
+        return None
+    out: list[tuple[list[int], set[str]]] = []
+    for unit in units:
+        if not unit.commit:
+            return None
+        diff = ctx.git("diff", "--name-only", previous, unit.commit)
+        if diff.returncode != 0:
+            return None
+        out.append((list(unit.lots),
+                    {line.strip() for line in diff.stdout.splitlines() if line.strip()}))
+        previous = unit.commit
+    return out
+
+
+def tests_owned_by_one_unit(ctx: Context, item: dict, sha: str,
+                            tests: list[str]) -> dict[int, list[str]]:
+    """#11870 : `{lot: [tests]}` pour les tests dont le fichier n'est changé
+    que par une seule unité de la composition ; les autres ne désignent
+    personne. Une unité de résolution emporte tous ses lots."""
+    files = unit_files(ctx, item, sha)
+    if not files:
+        return {}
+    out: dict[int, list[str]] = {}
+    for test in tests:
+        path = test_file_path("", test)
+        owners = [lots for lots, changed in files if path and path in changed]
+        if len(owners) != 1:
+            continue
+        for lot in owners[0]:
+            out.setdefault(lot, []).append(test)
+    return out
 
 
 def recompose(ctx: Context, item: dict, run: dict, verdict: Verdict) -> str:
@@ -3456,8 +3629,13 @@ def recompose(ctx: Context, item: dict, run: dict, verdict: Verdict) -> str:
     guard_proof = verdict.proof == PROOF_CLIENT_GUARD
     reason = (EXCLUDE_CI_FULL_PREFIX_REASON if prefix_proof
               else EXCLUDE_CI_FULL_GUARD_REASON if guard_proof
+              else EXCLUDE_CI_FULL_FILE_REASON if verdict.proof == PROOF_TEST_FILE
               else EXCLUDE_CI_FULL_REASON)
+    # #11870 : un lot désigné par le seul fichier du test porte son motif
+    reasons = [EXCLUDE_CI_FULL_FILE_REASON if lot in verdict.file_lots else reason
+               for lot in verdict.lots]
     for lot in verdict.lots:
+        file_proof = lot in verdict.file_lots
         if not exclude(ctx, lot, carrier, name, run_id, verdict.tests,
                        packet_frozen_at=frozen_ts(item)):
             continue
@@ -3466,7 +3644,12 @@ def recompose(ctx: Context, item: dict, run: dict, verdict: Verdict) -> str:
         except HoraireError:
             author = ""
         if author:
-            if prefix_proof:
+            if file_proof:
+                why = ("la ci-full %s (tête %s) est rouge, rouge en local sur la "
+                       "tête, et le fichier du test n'est changé que par ton "
+                       "unité (#11870)."
+                       % (run_id, frozen_sha(item)[:12]))
+            elif prefix_proof:
                 why = ("la ci-full %s (tête %s) est rouge, ton unité est la "
                        "première où le test apparaît sur les préfixes de "
                        "l'empilement (#4217)."
@@ -3490,6 +3673,11 @@ def recompose(ctx: Context, item: dict, run: dict, verdict: Verdict) -> str:
     detail = ", ".join(verdict.tests)
     if verdict.flaky:
         detail += " ; instable(s) sans retrait : " + ", ".join(verdict.flaky)
+    if verdict.ambiguous:
+        # #11870 : le doute ne retient pas le retrait ; la ci-full de la
+        # recomposition le tranche, un rouge restant revient au pilote.
+        detail += " ; sans unité attribuée (ci-full suivante) : " \
+            + ", ".join(verdict.ambiguous)
     ctx.mail(ctx.pilot, carrier,
              "#%d %s : ci-full rouge (run %s), retrait de %s (%s) ; recomposition."
              % (carrier, name, run_id, removed, detail))
@@ -3497,8 +3685,9 @@ def recompose(ctx: Context, item: dict, run: dict, verdict: Verdict) -> str:
                                                run_id=run_id,
                                                exclude=list(verdict.lots),
                                                only=carrier_group(item),
-                                               reasons=([reason] * len(verdict.lots)
+                                               reasons=(reasons
                                                         if prefix_proof or guard_proof
+                                                        or verdict.file_lots
                                                         else [])))
 
 

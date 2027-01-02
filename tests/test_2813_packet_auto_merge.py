@@ -1217,13 +1217,14 @@ class TickTest(unittest.TestCase):
     """Le passage `ameesh release tick` (`packet_watch.tick`) porte `watch`."""
 
     def tick(self, rows=None, error=None):
-        from ameesh import packet_watch
+        from ameesh import packet_red_relaunch, packet_watch
         from .test_2601_packet_watch import Hourly, at, cfg_with
         watch = mock.Mock(return_value=rows or [], side_effect=error)
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(packet_watch, "check",
                                   return_value={"project": "ameesh", "result": "grace"}), \
-                mock.patch.object(packet_automerge, "watch", watch):
+                mock.patch.object(packet_automerge, "watch", watch), \
+                mock.patch.object(packet_red_relaunch, "watch", return_value=[]):
             out = packet_watch.tick(cfg_with(tmp), None, now=at(4, 5),
                                     rules_of=lambda name: Hourly(), gh="gh")
         return out, watch

@@ -547,6 +547,16 @@ def tick(cfg, db, *, now: float, rules_of, dry_run: bool = False,
                 results.append({"project": name, "result": "error",
                                 "error": "packet-stages: %s: %s"
                                          % (type(exc).__name__, exc)})
+        # #11870 : un paquet rouge laissé sans retrait relance son pilote en
+        # urgent toutes les 5 min jusqu'au geste (marque du tic paquet-horaire).
+        try:
+            from . import packet_red_relaunch
+            results += packet_red_relaunch.watch(cfg, db, watch, now=now,
+                                                 dry_run=dry_run)
+        except Exception as exc:  # noqa: BLE001 - la veille de créneau reste rendue
+            results.append({"project": name, "result": "error",
+                            "error": "packet-red-relaunch: %s: %s"
+                                     % (type(exc).__name__, exc)})
     if not dry_run:
         save_state(cfg, state)
     return results

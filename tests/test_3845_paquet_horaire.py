@@ -1268,11 +1268,20 @@ class FollowTest(Base):
         ph.tick(self.ctx)
         self.assertEqual(len(self.shell.mails), mails)
 
-    def test_rouge_ambigu_non_concluant(self):
+    def test_rouge_ambigu_situe_sur_les_prefixes_est_retire(self):
+        # #11870 : une égalité #3801 n'arrête plus le retrait ; le rejeu des
+        # préfixes (ici rouge dès u1, vert sur la base) désigne l'unité.
+        self.manifest = MANIFEST.replace("## Composition",
+                                         "Base : main `%s`\n\n## Composition" % ("c" * 40))
+        ph.replay_locally = lambda ctx, sha, tests: (
+            "vert en local (1 test(s))" if sha == "c" * 40 else "")
         self.open_carrier()
         self.shell.ci[4000] = {"runs": [red_run(best=(3801, 3807))]}
-        self.assertIn("rouge consigné", ph.tick(self.ctx))
-        self.assertFalse([c for c in self.shell.calls if "paquet-auto.py" in " ".join(c)])
+        ph.tick(self.ctx)
+        auto = [c for c in self.shell.calls if "paquet-auto.py" in " ".join(c)][0]
+        self.assertEqual(auto[auto.index("--exclude") + 1], "3801")
+        self.assertEqual(auto[auto.index("--exclude-reason") + 1],
+                         ph.EXCLUDE_CI_FULL_PREFIX_REASON)
 
     def test_vert_en_local_non_concluant(self):
         self.open_carrier()
