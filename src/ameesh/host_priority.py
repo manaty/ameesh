@@ -179,9 +179,9 @@ def load_scores(db, *, now: float | None = None) -> dict:
     try:
         from . import storage
         rows = storage.of(db).hosts.current(None, now=now)
+        return reading_scores(rows)
     except Exception:  # noqa: BLE001 - unreadable readings: neutral order
         return {}
-    return reading_scores(rows)
 
 
 def priority(ctx, *, db=None, cfg=None, canons=(), listing=(), hosts=(),

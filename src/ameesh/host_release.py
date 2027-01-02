@@ -615,6 +615,12 @@ GOVERNANCE_BLOCKED_PREFIX = "governance: "
 #: `integrate`) lives on the host about to be stopped; it must be moved first.
 UNIQUE_CAPACITY_BLOCKED_PREFIX = "unique role/capacity: "
 
+#: #11710: tokens whose unique holder must stay reachable across a drain even
+#: when idle (composition/integrate, the delegated composer). An incidental
+#: unique token (release-notes, bureau, github-watch) only holds the drain
+#: while its holder still owes work on the host (auditeur, #11710 review).
+CONTINUOUS_CAPACITY_TOKENS = frozenset({"composition", "integrate"})
+
 
 def _reading_is_fresh(cfg, reading, now):
     """Whether `reading` is a fresh host sample for `cfg` at `now`."""
@@ -964,9 +970,54 @@ def _canon_declared_tokens(canons) -> dict:
     return {token: sorted(names) for token, names in holders.items()}
 
 
-def unique_capacity_drain_blocker(db, host, *, listing=None, canons=()):
-    """#11710: why draining `host` would leave a role or capability with no
-    holder elsewhere, or None.
+def _relay_host_available(host, controls, holds):
+    """#11710: is `host` an operational relay target, proven by its control?
+
+    An admitted host is not a placement: only a control row reading an open
+    host (not draining/lost, not held, not stopped/idle-drained) proves the
+    role can run there. No control evidence is doubt and refuses the relay.
+    """
+    if not host or host in (holds or {}):
+        return False
+    if controls is None:
+        return False
+    control = controls.get(host)
+    if not isinstance(control, dict):
+        return False
+    mode = str(control.get("mode") or "")
+    if mode and mode not in ("available", "returning"):
+        return False
+    if mode == "returning" and not control.get("claims_open"):
+        return False
+    for key in ("release_state", "hook_state"):
+        if str(control.get(key) or "") in ("draining", "idle-drained"):
+            return False
+    if control.get("claims_open") is False:
+        return False
+    return True
+
+
+def _unique_holder_due(name, rows, due):
+    """#11710: does the holder still owe work on the drained host? Doubt counts."""
+    if due is not None:
+        if name not in due:
+            return False
+        value = due.get(name)
+        if value is None:
+            return True
+        try:
+            return bool(set(value))
+        except TypeError:
+            return True
+    return any(int(row.get("actionable_lots") or 0) > 0
+               for row in rows if isinstance(row, dict))
+
+
+def unique_capacity_drain_blocker(db, host, *, listing=None, canons=(),
+                                  controls=None, holds=None, due=None,
+                                  now=None):
+    """#11710: why draining `host` would leave a needed role or capability
+    with no holder elsewhere, or None.
 
     Canon/mesh rule relayed by mesh-design: before stopping a host, ameesh
     verifies that no unique role or capability remains there (the example is
@@ -976,10 +1027,19 @@ def unique_capacity_drain_blocker(db, host, *, listing=None, canons=()):
     A token is unique when exactly one Agent card of the canon declares it as
     a role or a capability. Its sole holder blocks the drain only while an
     active (non-retired, non-ephemeral, non-stopped) registry row of that
-    holder lives on `host` and is admitted on no other host: the operator can
-    move it first (add another admitted host or change its placement). An
-    unreadable listing is doubt and refuses the drain; no loaded canon
-    declares nothing unique.
+    holder is placed on `host` and the token matters:
+
+    * a continuously available token (`CONTINUOUS_CAPACITY_TOKENS`) always
+      matters while its holder is placed here;
+    * an incidental unique token (release-notes, bureau) matters only while
+      its holder still owes work (`actionable` / `author_due_lots`; unreadable
+      is doubt and blocks).
+
+    Admission on another host is not a move: the blocker lifts only on an
+    active row of the same holder placed on another open host (its control is
+    available/returning with claims open, not held, not draining/idle-drained).
+    An unreadable listing or control read is doubt and refuses the drain; no
+    loaded canon declares nothing unique.
     """
     if listing is None:
         try:
@@ -1005,31 +1065,64 @@ def unique_capacity_drain_blocker(db, host, *, listing=None, canons=()):
         name = str(row.get("name") or "")
         if name:
             rows.setdefault(name, []).append(row)
+    holders_on_host = {
+        name: [row for row in rows.get(name, ())
+               if str(row.get("host") or "") == host]
+        for name in set(unique.values())
+    }
+    holders_on_host = {name: rrows for name, rrows in holders_on_host.items()
+                       if rrows}
+    if not holders_on_host:
+        return None
+    if controls is None and db is not None:
+        try:
+            from . import storage
+            controls = {
+                str(row.get("host")): row
+                for row in storage.of(db).host_lifecycle.listing() or ()
+                if isinstance(row, dict) and row.get("host")}
+        except Exception as exc:  # noqa: BLE001 - doubt refuses the drain
+            return (UNIQUE_CAPACITY_BLOCKED_PREFIX
+                    + "host controls unreadable: %s" % exc)
+    due_error = None
+    if due is None and db is not None:
+        try:
+            from . import storage
+            due = author_due_lots(storage.of(db), listing, host)
+        except Exception as exc:  # noqa: BLE001 - doubt counts as due work
+            due_error = exc
+            due = {}
+    relay_cache: dict = {}
+
+    def relay_available(name):
+        if name not in relay_cache:
+            relay_cache[name] = any(
+                str(row.get("host") or "") not in ("", host)
+                and _relay_host_available(str(row.get("host") or ""),
+                                          controls, holds)
+                for row in rows.get(name, ()))
+        return relay_cache[name]
+
     blocked = []
     for token, name in sorted(unique.items()):
-        for row in rows.get(name, ()):
-            if str(row.get("host") or "") != host:
-                continue
-            admitted = row.get("admitted_hosts") or ()
-            if isinstance(admitted, str):
-                text = admitted.strip()
-                if text.startswith("[") or text.startswith("{"):
-                    inner = text.strip("[]{}")
-                    admitted = [part.strip().strip('"')
-                                for part in inner.split(",")]
-                else:
-                    admitted = [part.strip() for part in text.split(",")]
-            others = {str(other) for other in admitted
-                      if other and str(other) != host}
-            if others:
-                continue
-            blocked.append("%s=%s" % (token, name))
-            break
+        rrows = holders_on_host.get(name)
+        if not rrows:
+            continue
+        if (token not in CONTINUOUS_CAPACITY_TOKENS
+                and due_error is None
+                and not _unique_holder_due(name, rrows, due)):
+            continue
+        if relay_available(name):
+            continue
+        blocked.append("%s=%s" % (token, name))
     if not blocked:
         return None
+    suffix = ""
+    if due_error is not None:
+        suffix = "; due work unreadable: %s" % due_error
     return (UNIQUE_CAPACITY_BLOCKED_PREFIX
-            + "only holder(s) on %s must be moved before the drain: %s"
-            % (host, ", ".join(blocked)))
+            + "only holder(s) on %s must be moved before the drain: %s%s"
+            % (host, ", ".join(blocked), suffix))
 
 
 def auto_drain_blocker(footprint, control, *, hook, held=None):
@@ -2105,7 +2198,7 @@ def _scanner_hook(cfg, canons, host):
 
 
 def _auto_drain_due(cfg, db, canons, host, *, hook, control, listing, holds,
-                    now):
+                    now, controls=None):
     """#8443: True when `_auto_drain` would withdraw `host` now or within
     `host_release_settle` (the hysteresis `idle_after_s` is reached).
 
@@ -2146,7 +2239,8 @@ def _auto_drain_due(cfg, db, canons, host, *, hook, control, listing, holds,
             now=now) is not None:
         return False
     return unique_capacity_drain_blocker(
-        db, host, listing=listing, canons=canons) is None
+        db, host, listing=listing, canons=canons,
+        controls=controls, holds=holds, now=now) is None
 
 
 def adapter_lot_hosts(cfg, db, listing, *, canons, now=None):
@@ -2208,7 +2302,7 @@ def adapter_lot_hosts(cfg, db, listing, *, canons, now=None):
                 holds = {}
         if _auto_drain_due(cfg, db, canons, host, hook=hook,
                            control=controls.get(host), listing=listing,
-                           holds=holds, now=now):
+                           holds=holds, now=now, controls=controls):
             out[host] = "automatic withdrawal due"
     return out
 
@@ -2606,8 +2700,9 @@ def _auto_drain(cfg, api, db, host, *, owner, listing, canons, holds, controls,
         api.note_release_blocked(host, owner=owner, reason=governance,
                                  source="governance")
         return None
-    unique = unique_capacity_drain_blocker(db, host, listing=listing,
-                                            canons=canons)
+    unique = unique_capacity_drain_blocker(
+        db, host, listing=listing, canons=canons,
+        controls=controls, holds=holds, now=now)
     if unique is not None:
         api.note_release_blocked(host, owner=owner, reason=unique,
                                  source="unique-capacity")
