@@ -132,21 +132,10 @@ La lecture du journal (`ROADMAP_NOTE_RE`) applique le même filtre que le SQL
 du débit (`~*`, `roadmap\s*:`) : casse et blancs libres, sinon le sommeil et
 la règle 1 verraient moins que le débit (revue B).
 
-#10955 : la note d'épuisement n'est pas un état final. À chaque passe, si un
-lot libre du projet (créé sans assignee, démarrable) est né après elle sans y
-être nommé, le pilote reçoit une alerte `note périmée : #N` (courrier et
-journal du lot de découpage) pour réexaminer la note. #11120 : un lot déjà
-attribué ou une livraison seule ne réveille pas le pilote ; les lots libres
-observés dans une fenêtre de 30 min (`STALE_BATCH_S`) sont regroupés en un
-seul courrier qui les liste, l'état de la fenêtre vivant dans l'état du
-notifieur (`STALE_STATE_KEY`, début, note et lots observés), et les lots déjà
-annoncés ne sont pas répétés. Un lot retenu dans la fenêtre y reste même s'il
-est attribué avant l'envoi : le courrier le liste encore.
-L'état `roadmap:` et le sommeil gardent leur règle propre : l'alerte ne
-rouvre ni ne rendort à la place du pilote. #10969 : les véhicules de paquet
-(source `paquet-horaire` #3845, branche `integration/**`, titre de porteur
-horaire) sont ignorés par les deux lectures (`created` et `delivered`) : la
-coupure d'un paquet n'est pas un fait nouveau pour la note.
+#10955, #11120, #10969 (retirés, #11803) : l'alerte `note périmée : #N`
+au pilote, quand un lot libre naissait après la note d'épuisement d'un lot
+de découpage, ne part plus. #11707 ne crée plus ces lots ; un découpage
+d'avant la règle encore ouvert relançait encore son pilote (#11727, 02/01).
 
 #8199 : le **mouvement** du lot de découpage (§2.2, repli) se lit sur les
 mêmes notes que la feuille de route : seule une note `roadmap:` du pilote
