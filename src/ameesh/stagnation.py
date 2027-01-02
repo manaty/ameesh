@@ -560,10 +560,16 @@ def describe(db, rows: list[dict], *, now: float | None = None,
         from . import sous_utilisation
         try:
             lots = open_items
+            occupants = None
             if lots is None:
-                lots = st.operations.open_lots_activity(None)
+                # #11743 : mêmes lignes que la décision d'occupation
+                # (`occupant_rows`) — une seule lecture groupée, sans sonde de
+                # colonnes optionnelles, et la file ne paie pas un tour de plus.
+                occupants = st.work_footprints.occupant_rows()
+                lots = occupants
             footprint = sous_utilisation.footprint_blockers(
-                db, start_candidates, lots, store=st)
+                db, start_candidates, lots, store=st,
+                occupant_rows=occupants)
         except Exception:  # noqa: BLE001 — une vue ne tombe pas sur l'empreinte
             footprint = {}
     out: dict[int, dict] = {}
