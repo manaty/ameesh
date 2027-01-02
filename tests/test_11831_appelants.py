@@ -141,6 +141,63 @@ class SelectTest(unittest.TestCase):
         self.assertEqual(callers.select(str(repo.path), repo.base, head,
                                         budget=100).all, [])
 
+    def test_noms_courts_communs_et_dunder_restent_couverts(self) -> None:
+        # B mty-amh-impl-11 (bb1d021a9) : `run`, `go` et `__init__` étaient
+        # écartés ; leurs appelants directs n'étaient joués ni au paquet ni
+        # au gel.
+        repo = Repo(self)
+        repo.write("src/pkg/outils.py", textwrap.dedent('''\
+            class Moteur:
+                def __init__(self):
+                    self.x = 1
+
+
+            def run():
+                return 1
+
+
+            def go():
+                return 2
+            '''))
+        repo.write("tests/test_run.py", "from pkg import outils\n\noutils.run()\n")
+        repo.write("tests/test_go.py", "from pkg.outils import go\n\ngo()\n")
+        repo.write("tests/test_moteur.py",
+                   "import pkg.outils\n\npkg.outils.Moteur()\n")
+        repo.write("tests/test_run_ailleurs.py", "import os\n\nrun()\n")
+        base = repo.commit("outils")
+        repo.write("src/pkg/outils.py", textwrap.dedent('''\
+            class Moteur:
+                def __init__(self):
+                    self.x = 2
+
+
+            def run():
+                return 10
+
+
+            def go():
+                return 20
+            '''))
+        head = repo.commit("outils changés")
+        chosen = callers.select(str(repo.path), base, head, budget=1000)
+        self.assertEqual(chosen.symbols, {"pkg.outils": ["Moteur", "go", "run"]})
+        self.assertEqual(sorted(chosen.all),
+                         ["test_go", "test_moteur", "test_run"])
+
+    def test_plus_de_soixante_symboles_aucun_n_est_ecarte(self) -> None:
+        repo = Repo(self)
+        names = ["fonction_%03d" % index for index in range(130)]
+        body = "".join("def %s():\n    return 0\n\n\n" % name for name in names)
+        repo.write("src/pkg/beaucoup.py", body)
+        repo.write("tests/test_derniere.py",
+                   "from pkg import beaucoup\n\nbeaucoup.%s()\n" % names[-1])
+        base = repo.commit("beaucoup")
+        repo.write("src/pkg/beaucoup.py", body.replace("return 0", "return 1"))
+        head = repo.commit("tout change")
+        chosen = callers.select(str(repo.path), base, head, budget=1000)
+        self.assertEqual(len(chosen.symbols["pkg.beaucoup"]), 130)
+        self.assertEqual(chosen.all, ["test_derniere"])
+
     def test_lecture_impossible_rend_une_selection_vide(self) -> None:
         chosen = callers.select("/nonexistent", "a", "b", budget=100)
         self.assertEqual((chosen.callers, chosen.over), ([], []))

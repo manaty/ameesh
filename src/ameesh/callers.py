@@ -44,16 +44,10 @@ FREEZE_TIMEOUT_S = 900
 FREEZE_LANES = 3
 #: durée d'un module absent de la table (même forfait que la prévalidation)
 UNKNOWN_S = 60.0
-#: symboles changés retenus au plus (un motif `git grep` par lecture)
+#: symboles changés par motif `git grep` (lus par lots, aucun n'est écarté)
 MAX_SYMBOLS = 60
 #: fichiers source changés lus au plus
 MAX_FILES = 40
-#: un nom plus court, ou trop commun, désignerait la moitié des tests
-MIN_LENGTH = 4
-COMMON = frozenset({
-    "main", "load", "save", "close", "open", "read", "write", "apply",
-    "build", "check", "parse", "start", "stop", "update", "setUp",
-    "tearDown", "run", "get", "put", "send"})
 DURATIONS_PATH = "tests/parts/durees.json"
 #: journal du lot : une ligne par tête gelée et par issue
 JOURNAL_PREFIX = "callers"
@@ -111,7 +105,9 @@ def _innermost(source: str, spans) -> set[str]:
     """Les fonctions et classes qu'une plage change : pour chaque plage, les
     définitions qu'elle recoupe et qui sont entièrement dedans, ou dont aucune
     définition intérieure n'est recoupée (une méthode changée nomme la
-    méthode, jamais sa classe ; un fichier neuf nomme toutes ses fonctions)."""
+    méthode, jamais sa classe ; un fichier neuf nomme toutes ses fonctions).
+    Une méthode « dunder » (`__init__`, `__call__`…) ne s'appelle pas par son
+    nom : elle nomme sa classe (`Classe(`), B mty-amh-impl-11 sur bb1d021a9."""
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError):
@@ -127,6 +123,12 @@ def _innermost(source: str, spans) -> set[str]:
             if child is not node and isinstance(child, kinds):
                 yield child
 
+    owner: dict[int, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef):
+            for child in node.body:
+                if isinstance(child, kinds):
+                    owner[id(child)] = node.name
     out: set[str] = set()
     nodes = [node for node in ast.walk(tree) if isinstance(node, kinds)]
     for first, last in spans:
@@ -138,15 +140,21 @@ def _innermost(source: str, spans) -> set[str]:
             if inside or not any(
                     bounds(child)[0] <= last and first <= bounds(child)[1]
                     for child in inner(node)):
-                out.add(node.name)
+                name = node.name
+                if name.startswith("__") and name.endswith("__"):
+                    name = owner.get(id(node), "")
+                if name:
+                    out.add(name)
     return out
 
 
 def changed_symbols(repo: str, base: str, head: str) -> dict[str, set[str]]:
     """`{module: {noms}}` des fonctions et méthodes que `base..head` touche.
 
-    Lignes ajoutées lues au SHA, retraits purs au SHA de base (#10094). Un
-    nom court, commun ou « dunder » est écarté. Lecture impossible : `{}`.
+    Lignes ajoutées lues au SHA, retraits purs au SHA de base (#10094).
+    Aucun nom n'est écarté, même court ou commun (`run`, `load`, `send`) :
+    l'import direct du module par le test borne déjà la sélection (B
+    mty-amh-impl-11 sur bb1d021a9). Lecture impossible : `{}`.
     """
     proc = _git(repo, "diff", "-U0", "--no-color", "--no-renames",
                 "--no-ext-diff", base, head, "--", "src/")
@@ -178,9 +186,7 @@ def changed_symbols(repo: str, base: str, head: str) -> dict[str, set[str]]:
             shown = _git(repo, "show", "%s:%s" % (where, name))
             if shown.returncode:
                 continue
-            found = {symbol for symbol in _innermost(shown.stdout, spans_of[name])
-                     if len(symbol) >= MIN_LENGTH and symbol not in COMMON
-                     and not (symbol.startswith("__") and symbol.endswith("__"))}
+            found = _innermost(shown.stdout, spans_of[name])
             if found:
                 out.setdefault(_dotted(name), set()).update(found)
     return out
@@ -224,23 +230,27 @@ def _imports_directly(lines, module: str) -> bool:
 
 
 def _call_hits(repo: str, head: str, names) -> dict[str, dict[str, int]]:
-    """`{module de test: {nom: appels}}` : les `nom(` au SHA (ERE POSIX)."""
-    names = sorted(set(names))[:MAX_SYMBOLS]
-    if not names:
-        return {}
-    proc = _git(repo, "grep", "-o", "-E",
-                r"(^|[^A-Za-z0-9_])(%s)\(" % "|".join(names), head, "--",
-                "tests/test*.py")
-    if proc.returncode not in (0, 1):
-        return {}
+    """`{module de test: {nom: appels}}` : les `nom(` au SHA (ERE POSIX).
+
+    Les noms sont lus par lots de `MAX_SYMBOLS` (un motif par lecture) :
+    aucun symbole changé n'est laissé de côté. Une lecture impossible rend
+    `{}` (jamais une sélection partielle prise pour complète)."""
+    names = sorted(set(names))
     out: dict[str, dict[str, int]] = {}
-    for line in proc.stdout.splitlines():
-        fields = line.split(":", 2)
-        if len(fields) != 3 or not fields[1].endswith(".py"):
-            continue
-        name = re.sub(r"^[^A-Za-z_]", "", fields[2])[:-1]
-        counts = out.setdefault(os.path.basename(fields[1])[:-3], {})
-        counts[name] = counts.get(name, 0) + 1
+    for start in range(0, len(names), MAX_SYMBOLS):
+        chunk = names[start:start + MAX_SYMBOLS]
+        proc = _git(repo, "grep", "-o", "-E",
+                    r"(^|[^A-Za-z0-9_])(%s)\(" % "|".join(chunk), head, "--",
+                    "tests/test*.py")
+        if proc.returncode not in (0, 1):
+            return {}
+        for line in proc.stdout.splitlines():
+            fields = line.split(":", 2)
+            if len(fields) != 3 or not fields[1].endswith(".py"):
+                continue
+            name = re.sub(r"^[^A-Za-z_]", "", fields[2])[:-1]
+            counts = out.setdefault(os.path.basename(fields[1])[:-3], {})
+            counts[name] = counts.get(name, 0) + 1
     return out
 
 
