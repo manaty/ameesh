@@ -10,7 +10,8 @@ garde son départ dès qu'un lot est prêt.
 Raisons, lues dans l'ordre de `mechanics.DEPARTURE_REASONS`, seulement si le
 canon les déclare :
 
-* `incident` : cible rouge, lot P1 prêt, ou incident de prod ouvert du projet
+* `incident` : cible rouge, lot P1 ouvert du projet (prêt ou non, véhicules de
+  paquet et de release exclus), ou incident de prod ouvert
   (`prod_request.open_incident`) ; départ immédiat ;
 * `project-delivery` : un lot prêt lié à une fiche `type: Project` dont le
   jalon a une date acceptée (cible ou prévision, non livré). Le départ doit
@@ -83,6 +84,8 @@ class Facts:
     #: la prochaine demande de prod quotidienne du projet, None sans réglage
     prod_request_ts: float | None = None
     project: str = ""
+    #: les lots P1 ouverts du projet, véhicules exclus (prêts ou non)
+    open_p1: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -123,9 +126,10 @@ def decide(rules: mechanics.PacketDeparture, facts: Facts, *, now: float) -> Dec
             out.append(Reason("incident", "cible rouge (%s)" % facts.target_red))
         if facts.incident:
             out.append(Reason("incident", "incident de prod ouvert (%s)" % facts.incident))
-        for lot in facts.ready:
-            if lot.priority == 1:
-                out.append(Reason("incident", "lot %d (P1)" % lot.lot))
+        p1 = [lot.lot for lot in facts.ready if lot.priority == 1]
+        p1 += [lot for lot in facts.open_p1 if lot not in p1]
+        for lot in p1:
+            out.append(Reason("incident", "lot %d (P1 ouvert)" % lot))
     if "project-delivery" in declared:
         for lot in facts.ready:
             for item in lot.projects:
@@ -271,6 +275,19 @@ def next_prod_request(setting, now: float) -> float | None:
     return last + 86400.0 if last <= now else last
 
 
+def open_p1(db, project: str) -> tuple[int, ...]:
+    """Les lots P1 ouverts du projet ; paquets et releases (P1 eux-mêmes) exclus."""
+    from . import open_lots_cap
+    rows = db.query(
+        "SELECT id, branch, title, source FROM work_items"
+        " WHERE app = %s AND priority = 1 AND state <> ALL(%s) ORDER BY id",
+        (project, list(open_lots_cap.CLOSED_STATES)))
+    return tuple(int(row["id"]) for row in rows
+                 if not open_lots_cap.is_vehicle(branch=row.get("branch"),
+                                                 title=row.get("title"),
+                                                 source=row.get("source")))
+
+
 def gather(db, *, project: str, ready, zone: ZoneInfo, now: float,
            target_red: str = "", prod_setting=None) -> Facts:
     from . import packet_watch, prod_request, work
@@ -291,4 +308,5 @@ def gather(db, *, project: str, ready, zone: ZoneInfo, now: float,
             projects=dates.get(lot, ())))
     return Facts(ready=tuple(lots), target_red=target_red,
                  incident=prod_request.open_incident(db, project) or "",
-                 prod_request_ts=next_prod_request(prod_setting, now), project=project)
+                 prod_request_ts=next_prod_request(prod_setting, now), project=project,
+                 open_p1=open_p1(db, project))

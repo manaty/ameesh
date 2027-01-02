@@ -43,7 +43,10 @@ class DecideTest(unittest.TestCase):
                 self.assertEqual(decision.reasons[0].kind, "incident")
                 self.assertIsNone(decision.reasons[0].due_ts)
         p1 = pd.decide(RULES, facts(lot(priority=1, ready_ts=NOW)), now=NOW)
-        self.assertEqual(p1.reasons[0].who, "lot 3801 (P1)")
+        self.assertEqual(p1.reasons[0].who, "lot 3801 (P1 ouvert)")
+        # B1 ameesh-cx2 : un P1 ouvert non prêt fait partir le P2 prêt
+        other = pd.decide(RULES, facts(lot(ready_ts=NOW), open_p1=(3900,)), now=NOW)
+        self.assertEqual(other.reasons[0].who, "lot 3900 (P1 ouvert)")
 
     def test_project_date_a_j_plus_1_depart_avant_j_moins_lead(self):
         due = NOW + 24 * H
