@@ -361,9 +361,11 @@ CREATION_GRACE = 300
 #: composition ; avant ce délai, une tête gelée sans composition lisible
 #: attend le tic suivant au lieu de le faire échouer.
 SNAPSHOT_GRACE = 15 * 60
-#: #4113, mesure auditeur #153989 du 28/10 : médiane 164 min, 112 paquets.
-CARRIER_ESTIMATE = "165m"
-CARRIER_ESTIMATE_SOURCE = "auditeur #153989, 28/10/2026 : médiane 164 min sur 112 paquets (#4113)"
+#: #11809, table de référence #1061 (auditeur, 01/01/2027) : médiane réelle
+#: 49,2 min sur 274 paquets (p80 66 min) ; remplace la mesure #153989 du 28/10
+#: (164 min sur 112 paquets), relevée ×0,3 par estimate_bias.
+CARRIER_ESTIMATE = "50m"
+CARRIER_ESTIMATE_SOURCE = "auditeur, table #1061 du 01/01/2027 : médiane 49 min sur 274 paquets (#11809)"
 CREATED_RE = re.compile(r"^lot #(\d+) created", re.MULTILINE)
 SCRIPT_DIR = Path(__file__).resolve().parent
 #: #4473 : la bibliothèque du même arbre que le script (voir `use_tree_library`)

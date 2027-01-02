@@ -1547,8 +1547,8 @@ class EstimateGuardTest(Base):
                 estimates.check(None, args.actor, None)
         finally:
             estimates.is_agent = saved
-        self.assertEqual(minutes, 165)
-        self.assertIn("#153989", args.estimate_source)
+        self.assertEqual(minutes, 50)
+        self.assertIn("#11809", args.estimate_source)
 
 
 class ResumeTest(Base):
