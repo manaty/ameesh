@@ -216,15 +216,22 @@ canons; recorded actuals come from `estimates.report` as before. Everything
 else (hosts, `now`, budget, windows, policies, gate details, overrides) comes
 from the settings file.
 
-When the settings file names `project_planning.<app>.roadmap_project`, the
-forecast also emits `proposals`: `ameesh-project-decision/1` documents with
+An Application card may select its roadmap cards with `roadmap_projects`, a
+list of qualified Project IDs. If the list is absent, active Project cards
+whose `execution_project` equals the Application ID are selected. An explicit
+empty list selects none. If neither declaration selects a card, the legacy
+`project_planning.<app>.roadmap_project` host setting remains a fallback and
+emits `roadmap-host-fallback`. An unreadable selection emits
+`roadmap-unreadable`; it does not silently use the host fallback.
+
+For every selected Project the forecast emits `proposals`: `ameesh-project-decision/1` documents with
 `operation: "propose-target"`, one per roadmap milestone whose capacity
 milestone is dated, `data: {milestone, date}` where `date` is the p50 day
 (`precision: "day"`) or the p50 to p80 window (`precision: "window"`). They
 are published for `revise-forecast` to consume; the forecast never applies
 them. Without a matching or dated capacity milestone, `proposal_notes` says
-why. A standalone snapshot uses `roadmap: {id, revision, version,
-milestones, delivery_milestone}`; the delivery milestone falls back to the
+why. A standalone snapshot uses `roadmaps: [{id, revision, version,
+milestones, delivery_milestone}]` (the older single `roadmap` remains supported); the delivery milestone falls back to the
 portfolio span.
 
 Warnings are deduplicated and carry a `code`: `human-calendar-missing`,

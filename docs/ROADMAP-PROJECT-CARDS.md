@@ -22,6 +22,11 @@ as WorkPackage IDs. Renaming the title or moving the file keeps this ID.
 All six fields are required. The responsible human resolves to one Member in
 the same canon. The outcome and acceptance criterion are nonempty strings.
 
+An optional `execution_project` names the Application whose capacity plan
+includes this card by default. An Application can instead select qualified
+Project IDs explicitly with `roadmap_projects: [canon/project, canon/other]`;
+an empty list selects none. `portfolio list` exposes `execution_project`.
+
 Optional `first_milestone` and `target` are one-line planning notes, each at
 most 200 characters. They appear in `portfolio list` and `portfolio get`; they
 do not create a milestone or a commitment. `first_milestone` names the first

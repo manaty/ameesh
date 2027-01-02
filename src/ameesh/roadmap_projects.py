@@ -82,6 +82,11 @@ def _definition(canon, card, counts):
     if not responsible:
         raise ValueError("responsible must resolve to a unique human Member in this canon")
     result["responsible"] = responsible
+    if "execution_project" in raw:
+        execution_project = _text(raw["execution_project"])
+        if not execution_project or not cards.NAME_RE.fullmatch(execution_project):
+            raise ValueError("execution_project must be a project identifier")
+        result["execution_project"] = execution_project
     for field in ("first_milestone", "target"):
         if field not in raw or raw[field] is None:
             continue

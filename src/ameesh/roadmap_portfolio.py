@@ -121,6 +121,7 @@ def _summary(definition, status):
         "responsible": definition["responsible"], "revision": definition["revision"],
         "first_milestone": definition.get("first_milestone"),
         "target": definition.get("target"),
+        "execution_project": definition.get("execution_project"),
         "state": status["state"], "initial_delivery_target": delivery and delivery["initial_target"],
         "delivery_forecast": delivery and delivery["forecast"],
         "next_milestone": milestones.get(status["next_milestone"]), "last_verified": status["last_verified"],

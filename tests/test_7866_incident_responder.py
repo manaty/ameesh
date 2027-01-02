@@ -160,6 +160,15 @@ class CanonIncidentTest(_CanonFixture):
                 self.assertTrue(any(f.application == "acme" for f in findings
                                     if f.code == code), name)
 
+    def test_application_roadmap_project_selection_validation(self):
+        _member(self.root, "alice")
+        _application(self.root, "acme", "roadmap_projects: [home/first, home/second]")
+        self.assertNotIn("application-roadmap-projects-invalid", self.codes())
+        _application(self.root, "acme", "roadmap_projects: [home/first, home/first]")
+        self.assertIn("application-roadmap-projects-invalid", self.codes())
+        _application(self.root, "acme", "roadmap_projects: [unqualified]")
+        self.assertIn("application-roadmap-projects-invalid", self.codes())
+
     def test_application_outside_its_directory_is_refused(self):
         _member(self.root, "alice")
         _card(self.root, "agents/not-an-application.md",
