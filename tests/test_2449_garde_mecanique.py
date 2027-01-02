@@ -60,6 +60,7 @@ def reader_keys() -> set[str]:
             ("accounts", mechanics._ACCOUNTS_KEYS),
             ("paquet", mechanics._PAQUET_KEYS),
             ("packet_tests", mechanics._PACKET_TESTS_KEYS),
+            ("packet_stages", mechanics._PACKET_STAGES_KEYS),
             ("file", mechanics._FILE_KEYS),
             ("veille", mechanics._VEILLE_KEYS),
             ("train", mechanics._TRAIN_KEYS),
@@ -88,6 +89,7 @@ class SchemaCoverageTest(unittest.TestCase):
                          {"schema", "timezone", "cutoffs", "packets", "build",
                           "ci", "reviews", "merge", "prevalidation", "backlog",
                           "staging", "accounts", "paquet", "packet_tests",
+                          "packet_stages",
                           "file", "session", "auto_take", "projects",
                           "prod_go_max_hours", "post_incident_bounds", "release",
                           "veille", "deployed", "train"})
@@ -165,6 +167,14 @@ POSITIVE = {
     "packet_tests.parallel": "UNIT_TESTS_PARALLEL = 4\n",
     "packet_tests.total_timeout_seconds": "TOTAL_TIMEOUT_SECONDS = 1800\n",
     "packet_tests.contracts_timeout_seconds": "CONTRACTS_TIMEOUT_SECONDS = 120\n",
+    "packet_stages.ready_without_packet_seconds":
+        "READY_WITHOUT_PACKET_SECONDS = 1800\n",
+    "packet_stages.composed_without_executor_seconds":
+        "COMPOSED_WITHOUT_EXECUTOR_SECONDS = 900\n",
+    "packet_stages.freeze_not_head_seconds":
+        "FREEZE_NOT_HEAD_SECONDS = 1800\n",
+    "packet_stages.green_without_merge_seconds":
+        "GREEN_WITHOUT_MERGE_SECONDS = 900\n",
     "file.repos_part": "REPOS_PART = 0.2\n",
     "file.repos_s": "REPOS_S = 1800\n",
     "file.wake_mail_s": "WAKE_MAIL_S = 1800\n",

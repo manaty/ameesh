@@ -113,6 +113,10 @@ SCHEMA_KEYS = (
     "packet_tests.parallel",
     "packet_tests.total_timeout_seconds",
     "packet_tests.contracts_timeout_seconds",
+    "packet_stages.ready_without_packet_seconds",
+    "packet_stages.composed_without_executor_seconds",
+    "packet_stages.freeze_not_head_seconds",
+    "packet_stages.green_without_merge_seconds",
     "file.repos_part",
     "file.repos_s",
     "file.wake_mail_s",
@@ -201,6 +205,11 @@ BINDINGS = {
     "unit_tests_parallel": "packet_tests.parallel",
     "total_timeout_seconds": "packet_tests.total_timeout_seconds",
     "contracts_timeout_seconds": "packet_tests.contracts_timeout_seconds",
+    "ready_without_packet_seconds": "packet_stages.ready_without_packet_seconds",
+    "composed_without_executor_seconds":
+        "packet_stages.composed_without_executor_seconds",
+    "freeze_not_head_seconds": "packet_stages.freeze_not_head_seconds",
+    "green_without_merge_seconds": "packet_stages.green_without_merge_seconds",
     "repos_part": "file.repos_part",
     "repos_s": "file.repos_s",
     "wake_mail_s": "file.wake_mail_s",
@@ -296,6 +305,11 @@ DICT_BINDINGS = {
     "unit_timeout_seconds": "packet_tests.unit_timeout_seconds",
     "total_timeout_seconds": "packet_tests.total_timeout_seconds",
     "contracts_timeout_seconds": "packet_tests.contracts_timeout_seconds",
+    "ready_without_packet_seconds": "packet_stages.ready_without_packet_seconds",
+    "composed_without_executor_seconds":
+        "packet_stages.composed_without_executor_seconds",
+    "freeze_not_head_seconds": "packet_stages.freeze_not_head_seconds",
+    "green_without_merge_seconds": "packet_stages.green_without_merge_seconds",
     "repos_part": "file.repos_part",
     "repos_s": "file.repos_s",
     "wake_mail_s": "file.wake_mail_s",
@@ -626,7 +640,8 @@ def _valid_binding(key: str, value, name: str, train_context: bool,
     if key == "backlog.lot_min_value":
         # #2584 : un score de valeur (1 à 100), le seuil d'un lot du canon §2
         return type(value) is int and 1 <= value <= 100
-    if key.startswith("staging.") or key.startswith("packet_tests."):
+    if (key.startswith("staging.") or key.startswith("packet_tests.")
+            or key.startswith("packet_stages.")):
         # #3291 : un seuil de lots ou une marge en secondes, entiers positifs
         return type(value) is int and value > 0
     if key == "accounts.underused_loss":
