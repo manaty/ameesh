@@ -136,6 +136,39 @@ LIGHT_WHY = ("light lot: no pre-merge reviewer is due (the other-family review"
              " happens after merge)")
 #: why an empty frozen diff keeps no reviewer
 NO_PATH_WHY = "no changed path: no review due"
+
+
+def _empty_range_why(lot: int, head: str) -> str:
+    """#11828 : `base == head` (plage gelée vide) ne désigne aucun relecteur.
+
+    Le lot n'a aucun commit propre : la désignation se route vers sa preuve de
+    livraison (`work close --delivered`) au lieu de convoquer des relecteurs
+    sur un diff vide (cas #11799, gel #61764)."""
+    return ("empty-diff: base == head (%s): no changed path, no review is due — "
+            "route to the delivery proof instead of designating reviewers: "
+            "ameesh work close %d --delivered --sha %s"
+            % (str(head or ""), int(lot), str(head or "")))
+
+
+def _empty_range_refusal(lot: int, head: str) -> str:
+    """#11828 : refus du gel dont la base égale la tête (plage vide)."""
+    return ("freeze refused (already-in-target, empty-diff): base == head (%s): "
+            "the frozen head carries no own commit, no review is due — for a "
+            "production or delivery lot close it with its delivery proof: "
+            "ameesh work close %d --delivered --sha %s; otherwise push the lot's "
+            "commit and freeze its head (#11828)"
+            % (str(head or ""), int(lot), str(head or "")))
+
+
+def _none_why(inputs) -> str:
+    """Motif NONE d'une désignation sans relecteur (#11828)."""
+    if getattr(inputs, "base_equals_head", False):
+        lot = int((getattr(inputs, "item", {}) or {}).get("id") or 0)
+        head = str((getattr(inputs, "freeze", {}) or {}).get("sha") or "")
+        return _empty_range_why(lot, head)
+    return LIGHT_WHY if getattr(inputs, "paths", None) else NO_PATH_WHY
+
+
 #: journal line of the waiver posed on a vehicle without own delta (#4109)
 VEHICLE_WAIVER_EVENT = ("verdict not required: vehicle without own delta, members "
                         "reviewed (#1979, #4109)")
@@ -315,6 +348,10 @@ class Inputs:
     #: detail}`, ou None sans gel précédent. Un regel mécanique (rebase seul)
     #: ne remaille pas un siège continué dont l'avis est encore dû.
     refreeze_delta: Optional[dict] = None
+    #: #11828 : la plage gelée est vide (base == tête ou tête déjà dans la
+    #: cible) : aucun relecteur n'est dû, le lot se route vers sa preuve de
+    #: livraison (`ameesh work close <lot> --delivered --sha <head>`).
+    base_equals_head: bool = False
 
 
 # --------------------------------------------------------------------------
@@ -2501,8 +2538,13 @@ def prepare(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
         return Unavailable("vehicle review unreadable: %s" % exc)
     except ActivationError as exc:
         return Unavailable(str(exc))
+    # #11828 : une plage gelée vide (merge-base == tête : base == tête, ou tête
+    # déjà dans la cible) n'a aucun commit propre. Aucun relecteur n'est dû,
+    # même avec un plancher de production signé : le lot se route vers sa
+    # preuve de livraison au lieu de désigner sur un diff vide (#11799/#61764).
+    base_equals_head = str(start or "").strip().lower() == frozen_sha.lower()
     project = str(item.get("app") or "").strip()
-    if not project:
+    if not base_equals_head and not project:
         return Unavailable("lot #%d declares no project: the review policy is unknown"
                            % int(lot))
     manual = _manual(db, item)
@@ -2510,8 +2552,8 @@ def prepare(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
     answered = _verdicts_on(db, int(lot), frozen_sha)
     runner_liveness = _runner_liveness(cfg, db)
     production_floor = (review_floor.production_decision_floor(db, int(lot))
-                        if not paths else "")
-    if not paths and not production_floor:
+                        if not paths and not base_equals_head else "")
+    if base_equals_head or (not paths and not production_floor):
         # no changed file: no review is due, and no policy needs to be read
         # #3948 : la marque est bornée par l'id provisoire du gel, comme la
         # lecture des auteurs (`id < gel`) : un gel concurrent arrivé après la
@@ -2519,14 +2561,15 @@ def prepare(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
         latest = _latest_freeze_marker(db, int(lot),
                                        before_id=int(freeze.get("id") or 0))
         return Inputs(item=item, freeze=freeze, repo=repo, base=start, paths=[],
-                      commits=commits,
+                      commits=[] if base_equals_head else commits,
                       policy=Policy(rules=(), families=(), risk="light", required=0,
                                     ref="", commit="", source=""),
                       authors=[], unknown_authors=[], correctors=[], candidates=[],
                       notify="", manual=manual, waiver=waiver, answered=answered,
                       runner_liveness=runner_liveness,
                       basis=_prepared_basis(item, target, latest),
-                      target_tip=read_target)
+                      target_tip=read_target,
+                      base_equals_head=base_equals_head)
     policy = _policy(cfg, db, project, paths)
     if isinstance(policy, Unavailable):
         return policy
@@ -4658,8 +4701,10 @@ def _fresh_prepared(cfg, tx, item: Mapping, freeze: Mapping,
                 "the reading cannot be validated: the review floor is "
                 "unreadable under the lock; the designation is left to the "
                 "recovery path")
-        if (inputs.paths or floor.get("production_reviews_floor")) and int(floor.get("reviews_floor") or 0) > int(
-                inputs.policy.required):
+        if (not getattr(inputs, "base_equals_head", False)
+                and (inputs.paths or floor.get("production_reviews_floor"))
+                and int(floor.get("reviews_floor") or 0) > int(
+                    inputs.policy.required)):
             return Unavailable(
                 "the reading is stale: the review floor was raised during the "
                 "pre-transaction reading (%s review(s) prepared, %s now "
@@ -4852,6 +4897,13 @@ def _designate_in_transaction(cfg, tx, lot: int, *, milestone: Optional[Mapping]
             _note_unreadable(tx, int(lot), str(item.get("state") or ""),
                              list(inputs.unreadable))
     if freezing:
+        # #11828 : un gel à plage vide (base == tête) est refusé avant toute
+        # écriture de désignation ; l'exception annule le jalon. Le dépôt
+        # lisible a déjà refusé au gel (#2786) ; ce contrôle couvre le hook
+        # appelé directement et le chemin différé (#5481).
+        if getattr(inputs, "base_equals_head", False):
+            raise work.WorkError(
+                _empty_range_refusal(int(lot), str(freeze.get("sha") or "")))
         # #3742 : refus du gel quand les familles d'auteurs prouvés
         # (correcteurs compris) laissent moins de familles éligibles que
         # d'avis requis. Avant toute écriture de désignation ; l'exception
@@ -4882,8 +4934,7 @@ def _designate_in_transaction(cfg, tx, lot: int, *, milestone: Optional[Mapping]
     try:
         if inputs.policy.required == 0:
             out = {"state": rd.NONE, "required": 0, "reviewers": [],
-                   "freeze": freeze,
-                   "why": LIGHT_WHY if inputs.paths else NO_PATH_WHY}
+                   "freeze": freeze, "why": _none_why(inputs)}
             _note_none(tx, item, freeze, out["why"])
             _sync_reviewers(tx, item, freeze, [])
             _waive_ownless_vehicle(tx, item, inputs)
@@ -5200,11 +5251,18 @@ def freeze_check_hook(cfg, outcome: Optional[dict] = None, *,
     def on_frozen(tx, milestone, threads):
         from . import freeze_families
         lot = int(milestone["work_item_id"])
+        if isinstance(prepared, Inputs) and getattr(
+                prepared, "base_equals_head", False):
+            raise work.WorkError(
+                _empty_range_refusal(lot, str(milestone.get("sha") or "")))
         fresh = None
         if isinstance(prepared, Inputs):
             item = work.get(tx, lot) or {"id": lot}
             fresh = _fresh_prepared(cfg, tx, item, milestone, prepared)
         if isinstance(fresh, Inputs):
+            if getattr(fresh, "base_equals_head", False):
+                raise work.WorkError(
+                    _empty_range_refusal(lot, str(milestone.get("sha") or "")))
             freeze_families.enforce(fresh)
         storage.of(tx).work.note(
             lot, str((work.get(tx, lot) or {}).get("state") or ""),
@@ -5546,6 +5604,16 @@ def _designate_impl(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
         if completion is not None:
             # #3557 : la désignation du gel est complétée, jamais remplacée.
             if inputs.policy.required == 0:
+                if getattr(inputs, "base_equals_head", False):
+                    why = _none_why(inputs)
+                    with db.transaction() as tx:
+                        if not _lock_current_freeze(tx, int(lot), freeze):
+                            return _stale(freeze)
+                        _note_none(tx, item, freeze, why)
+                        _sync_reviewers(tx, item, freeze, [])
+                        _waive_ownless_vehicle(tx, item, inputs)
+                    return {"state": rd.NONE, "required": 0, "reviewers": [],
+                            "freeze": freeze, "why": why}
                 return dict(completion["shape"])
             # Le snapshot **vivant** du début de passe : seuls les sièges du
             # gel encore présents dans la colonne sont examinés et gardés. Un
@@ -5631,7 +5699,7 @@ def _designate_impl(cfg, db, lot: int, *, freeze: Optional[Mapping] = None,
                                 if str(getattr(candidate, "name", "") or "").strip()
                                 not in removed])
         if inputs.policy.required == 0:
-            why = LIGHT_WHY if inputs.paths else NO_PATH_WHY
+            why = _none_why(inputs)
             with db.transaction() as tx:
                 if not _lock_current_freeze(tx, int(lot), freeze):
                     return _stale(freeze)
@@ -7020,7 +7088,7 @@ def reseat(cfg, db, lot: int, *, freeze: Mapping, kept: Sequence[Mapping],
         if isinstance(inputs, Unavailable):
             return unchanged("unavailable", inputs.why)
         if inputs.policy.required == 0:
-            return unchanged(rd.NONE, LIGHT_WHY if inputs.paths else NO_PATH_WHY)
+            return unchanged(rd.NONE, _none_why(inputs))
         excluded_names = {str(name or "").strip() for name in excluded or ()
                           if str(name or "").strip()}
         if excluded_names:
