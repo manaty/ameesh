@@ -140,6 +140,8 @@ SCHEMA_KEYS = (
     "contract_selection.attestation_max_age_seconds",
     # #11407 (§17) : sous-lots enchaînés, booléen par projet
     "chained_sublots",
+    "conventions.lot_branch_prefix",
+    "conventions.work_trailer",
     "projects",
 )
 
@@ -219,6 +221,8 @@ BINDINGS = {
     "production_branch": "production.branch",
     # #11407 : l'enchaînement des sous-lots se lit au canon, par projet
     "chained_sublots": "chained_sublots",
+    "lot_branch_prefix": "conventions.lot_branch_prefix",
+    "work_trailer": "conventions.work_trailer",
     "production_workflows": "production.workflows",
     "production_mode_marked_workflows": "production.mode_marked_workflows",
     "post_incident_bounds": "post_incident_bounds",
@@ -708,6 +712,8 @@ def _valid_binding(key: str, value, name: str, train_context: bool,
     if key == "chained_sublots":
         # #11407 : `projects.<projet>.chained_sublots`, jamais un booléen en dur
         return type(value) is bool
+    if key in ("conventions.lot_branch_prefix", "conventions.work_trailer"):
+        return isinstance(value, str) and bool(value.strip())
     if key == "production.branch":
         # #3022 : la branche de prod d'un projet se lit dans le canon
         # (`projects.<projet>.production.branch`), jamais recopiée en dur.

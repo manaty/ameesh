@@ -69,6 +69,7 @@ def reader_keys() -> set[str]:
             # #3022 : `production.branch` est un bloc **par projet**, pas un
             # bloc du document global ; la garde doit le voir comme les autres.
             ("production", mechanics._PRODUCTION_KEYS),
+            ("conventions", mechanics._CONVENTION_KEYS),
             ("contract_selection", mechanics._CONTRACT_SELECTION_KEYS),
             ("repair_policy", repair_policy.POLICY_KEYS)):
         keys |= {"%s.%s" % (block, name) for name in names}
@@ -97,7 +98,7 @@ class SchemaCoverageTest(unittest.TestCase):
         self.assertLessEqual(set(mechanics._OVERRIDE_KEYS),
                              set(mechanics._DOCUMENT_KEYS) |
                              {"production", "contract_selection", "repair_policy",
-                              "prod_request", "chained_sublots"})
+                              "prod_request", "chained_sublots", "conventions"})
 
     def test_every_key_has_a_working_detector(self):
         self.assertEqual(set(POSITIVE), set(garde.SCHEMA_KEYS))
@@ -111,6 +112,8 @@ class SchemaCoverageTest(unittest.TestCase):
 #: qu'elle produit bien un constat pour cette clé : aucune clé ne peut être
 #: déclarée couverte sans que sa règle existe.
 POSITIVE = {
+    "conventions.lot_branch_prefix": "lot_branch_prefix = 'work/'\n",
+    "conventions.work_trailer": "work_trailer = 'task-ref'\n",
     "prod_go_max_hours": "PROD_GO_MAX_HOURS = 24\n",
     "chained_sublots": "chained_sublots = True\n",
     "post_incident_bounds": 'post_incident_bounds = {"event_first": 123}\n',
