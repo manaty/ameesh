@@ -402,6 +402,25 @@ def _train_layout(cfg, repo: str, base: str, slug: str) -> str:
     return found.directory if found is not None else ""
 
 
+def _signed_behind(repo: str, commit: str, layout, causes: list[dict]) -> set[str]:
+    """#11864 : les migrations « behind » de `causes` dont une somme signée
+    de l'owner lie les octets au commit gelé, par la règle même du train
+    ([`train_migrations._signed_migrations`], #11840) ; toute lecture
+    impossible rend l'ensemble vide (le refus est gardé)."""
+    from . import staging_migrations, train_migrations
+    paths = [path for cause in causes if cause.get("case") == "behind"
+             for path in cause.get("paths") or ()]
+    if not paths or layout is None:
+        return set()
+    target = train_migrations.Layout(directory=layout.directory, width=1)
+    try:
+        return set(train_migrations._signed_migrations(
+            repo, commit, {path: path for path in paths}, target,
+            staging_migrations.POLICY_PATH))
+    except Exception:  # noqa: BLE001 - déclaration illisible : refus gardé
+        return set()
+
+
 def migration_gap(cfg, item: dict, repo: str, commit: str, *, db=None,
                   lot: int | None = None,
                   paths: list[str] | None = None,
@@ -525,15 +544,30 @@ def migration_gap(cfg, item: dict, repo: str, commit: str, *, db=None,
     # cette résolution sur la base de la cible ([`migrations.inferred_layout_at`],
     # même règle, ambiguïté comprise) ; seul le même répertoire, déjà peuplé
     # sur la cible, est toléré (une première migration se numérote à la main).
+    # #11864 : un numéro à ou sous la tête (« behind ») est toléré aux mêmes
+    # conditions, mais seulement quand chacune de ses migrations est liée par
+    # une somme signée de l'owner : le train la renomme alors sans en récrire
+    # un octet (#11840), et la renommer à la main ferait redemander la
+    # signature (#276134, #275691). Sans somme signée, le refus reste dû :
+    # l'auteur renumérote lui-même.
+    signed = _signed_behind(repo, commit, layout, causes)
+
+    def renumbered(cause: dict) -> bool:
+        if cause.get("case") == "gap":
+            return True
+        paths = cause.get("paths") or ()
+        return cause.get("case") == "behind" and bool(paths) \
+            and all(path in signed for path in paths)
+
     if layout is not None and heads.get(layout.directory) \
-            and any(cause.get("case") == "gap" for cause in causes) \
+            and any(renumbered(cause) for cause in causes) \
             and _train_layout(cfg, repo, base, slug) == layout.directory \
             and not lot_class.companion_repository(cfg, item, repo) \
             and train_renumbers(db, item, target):
         for cause in causes:
-            if cause.get("case") == "gap" and tolerated is not None:
+            if renumbered(cause) and tolerated is not None:
                 tolerated.append(cause["detail"])
-        causes = [cause for cause in causes if cause.get("case") != "gap"]
+        causes = [cause for cause in causes if not renumbered(cause)]
     if not causes:
         return None
     return "\n".join(cause["detail"] for cause in causes)
