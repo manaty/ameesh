@@ -527,6 +527,42 @@ def publish_delegations(sender, channel, entries, ledger, now, timeout=None):
     return sent
 
 
+def publish_mandate_state(sender, channel, snapshot, ledger, now, timeout=None):
+    """#11865: push the approver's current effective mandate state once
+    (`kind=mandate-state`, sealed to the owner's key-wrap keys like the
+    decision feed). `ledger` maps ``<channel>|<alert_id>`` to the send
+    instant, so an unchanged state is not sent again; the hub keeps the first
+    envelope per ``alert_id`` after a lost ledger. Without an active key
+    nothing is sent nor marked. Returns 1 when sent, 0 otherwise; the first
+    failure stops the channel for this pass."""
+    from . import mandate_relay as relay
+    if not mandates_enabled(channel):
+        return 0
+    if timeout is None:
+        timeout = float(channel.options.get("timeout") or sender.timeout)
+    content = relay.state_content(snapshot)
+    ident = relay.state_alert_id(content)
+    mark = "%s|%s" % (channel.name, ident)
+    if mark in ledger:
+        return 0
+    keys = _keys_for(sender, channel, timeout)
+    try:
+        envelope = relay.state_envelope(snapshot, keys, iso_utc=core.iso_utc)
+    except alerts.CryptoUnavailable as exc:
+        raise core.ChannelError(str(exc), permanent=True) from None
+    except (ValueError, TypeError) as exc:
+        raise core.ChannelError("nexlink encryption: %s" % core._clean(exc, 120),
+                                permanent=True) from None
+    if envelope is None:
+        raise core.ChannelError("no active key-wrap key: mandate state waits for one")
+    raw = _post(sender, channel, envelope, ident, timeout)
+    accepted = _json_object(raw, "mesh mandate state accepted")
+    if accepted.get("accepted") is False:
+        raise core.ChannelError("mesh mandate state not accepted", permanent=True)
+    ledger[mark] = round(float(now), 3)
+    return 1
+
+
 def answer_key_command(argv):
     """#11667: `ameesh decide device answer-key`, reached by the core through
     the module registry (the core never names this module)."""

@@ -2416,7 +2416,10 @@ def empty_state() -> dict:
             "decision_feed": {},
             #: #11711 : enveloppes `delegation` déjà acceptées par un canal
             #: (`<canal>|<alert_id>` → instant), une par signature déléguée
-            "delegation_feed": {}}
+            "delegation_feed": {},
+            #: #11865 : enveloppes `mandate-state` déjà acceptées par un canal
+            #: (`<canal>|<alert_id>` → instant), une par état effectif
+            "mandate_state_feed": {}}
 
 
 #: #3576 : le document d'envoi et son bail d'exécution sont partagés en base
@@ -5901,8 +5904,9 @@ class Notifier:
                 continue
             fetch = getattr(provider, "fetch_mandates", None)
             publish = getattr(provider, "publish_delegations", None)
-            if callable(publish):
-                capable[channel.name] = publish
+            publish_state = getattr(provider, "publish_mandate_state", None)
+            if callable(publish) or callable(publish_state):
+                capable[channel.name] = (publish, publish_state)
             if not callable(fetch) or not self._effects_open():
                 continue
             try:
@@ -5917,6 +5921,7 @@ class Notifier:
                     outcome.get("code"), outcome.get("seq")))
         if not capable:
             return
+        Notifier._publish_avatar_mandate_state(self, db, now, capable)
         from . import mandates
         try:
             listed = mandates.delegated_signatures(
@@ -5941,7 +5946,7 @@ class Notifier:
                 del ledger[mark]
         for human, entries in sorted(by_human.items()):
             for channel in self.ncfg.channels_for(human):
-                publish = capable.get(channel.name)
+                publish = (capable.get(channel.name) or (None, None))[0]
                 if publish is None or not self._effects_open():
                     continue
                 try:
@@ -5953,6 +5958,54 @@ class Notifier:
                 if sent:
                     self.delivery_dirty = True
                     self.log("delegation feed: %d envelope(s) on %s" % (sent, channel.name))
+
+    def _publish_avatar_mandate_state(self, db, now: float, capable) -> None:
+        """#11865: publish the current effective mandate state of the
+        delegated signer's human once per effective state (sealed to the
+        owner, ``kind=mandate-state``), on channels that support it."""
+        publishers = {name: pair[1] for name, pair in capable.items()
+                      if callable(pair[1])}
+        if not publishers:
+            return
+        from . import decisions, mandates
+        try:
+            role, _decision = decisions.delegated_signer_policy(self.cfg)
+            human = decisions.avatar_human(self.cfg, role)
+        except Exception as exc:  # noqa: BLE001 - canon illisible : rien n'est publié
+            self.log("avatar mandate state skipped (%s)" % _clean(exc, 160))
+            return
+        if not human:
+            self.log("avatar mandate state skipped (no human avatar for %s)" % role)
+            return
+        try:
+            snapshot = mandates.state_snapshot(self.cfg, db, human)
+        except Exception as exc:  # noqa: BLE001 - état illisible : rien n'est publié
+            self.log("avatar mandate state unreadable (%s)" % _clean(exc, 160))
+            return
+        ledger = self.state.get("mandate_state_feed")
+        if not isinstance(ledger, dict):
+            ledger = self.state["mandate_state_feed"] = {}
+        for mark, ts in list(ledger.items()):
+            try:
+                stale = now - float(ts) > DECISION_FEED_LEDGER_S
+            except (TypeError, ValueError):
+                stale = True
+            if stale:
+                del ledger[mark]
+        for channel in self.ncfg.channels_for(human):
+            publish = publishers.get(channel.name)
+            if publish is None or not self._effects_open():
+                continue
+            try:
+                sent = publish(self.sender, channel, snapshot, ledger, now)
+            except ChannelError as exc:
+                self.log("mandate state on %s not delivered (%s)"
+                         % (channel.name, _clean(exc, 160)))
+                continue
+            if sent:
+                self.delivery_dirty = True
+                self.log("mandate state on %s: %s, seq %d"
+                         % (channel.name, snapshot["state"], snapshot["seq"]))
 
     def _notices(self, db, router: Router, now: float) -> None:
         """Collect the pending one-shot notices and hand them to the deliverer.

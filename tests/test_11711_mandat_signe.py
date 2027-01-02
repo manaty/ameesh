@@ -387,7 +387,10 @@ class RelayTest(_Mandate):
             ("POST", "/mesh/alerts/mandates/%s/result" % suspend["mandate_id"],
              {"result": "applied", "code": "applied", "seq": 2}),
             ("POST", "/mesh/alerts/mandates/%s/result" % late["mandate_id"],
-             {"result": "refused", "code": "stale_seq", "seq": None})])
+             {"result": "refused", "code": "stale_seq", "seq": None,
+              "current": {"approver": ALICE, "state": "suspendu",
+                          "families": list(FAMILIES), "not_after": None, "seq": 2,
+                          "canon_families": list(FAMILIES)}})])
         self.assertIn("suspended", self.refusal())
 
     def test_same_mandate_id_idempotent_and_tamper_refused(self):

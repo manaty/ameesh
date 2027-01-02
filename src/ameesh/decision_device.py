@@ -5,20 +5,26 @@ Le téléphone porte une clé P-256 à lui (façade `device-es256` du registre
 `authenticators`), dédiée aux décisions : ni nouvelle clé owner, ni copie de
 la clé du PC.
 
-* Opération nommée : une entrée `device-es256` du canon porte
-  `operations: [decision-sign]` (rangée dans la colonne `accord_operations`
-  du registre, sans migration). Un authentificateur sans elle ne signe
-  jamais une décision ; `decision-sign-key` (clé owner, provenance :
+* Opérations nommées : une entrée `device-es256` du canon porte
+  `operations: [decision-sign]` ou `[decision-sign, mandate-set]` (rangée
+  dans la colonne `accord_operations` du registre, sans migration). Un
+  authentificateur sans l'opération ne signe jamais l'objet correspondant ;
+  `decision-sign-key` (clé owner, provenance :
   `decisions.decision_operation`) n'est JAMAIS admise sur un appareil, elle
-  reste à la seule clé owner du PC.
+  reste à la seule clé owner du PC. `ameesh decide device enroll` enrôle par
+  défaut `decision-sign` et accepte `--operations decision-sign,mandate-set`
+  pour la même clé (#11865 : ajouter `mandate-set` à une clé déjà enrôlée
+  sous #11666 passe par la même commande, avec une nouvelle preuve).
 * Preuve d'enrôlement : l'entrée cite `enrollment_decision: <id>`, une
   décision ameesh répondue `enroll`, signée par l'owner lui-même avec sa clé
   owner ACTUELLE (`ameesh decide <id> enroll --key …` ; preuve revérifiée par
   `decisions.verify_proof`), dont la question porte exactement la ligne
-  `decision-device/1 approver=… credential=… fingerprint=sha256:<hex>` de
-  CETTE clé. Sans elle, `receipts._apply_authenticators` refuse l'entrée en
-  dur (constat d'erreur au journal de synchronisation) : ni ajout ni
-  modification, l'authentificateur reste tel qu'il était.
+  `decision-device/1 approver=… credential=… fingerprint=sha256:<hex>
+  operations=<op>[,<op>…]` de CETTE clé et de ces opérations. Une ligne
+  d'avant #11865 (sans `operations=`) ne prouve que `decision-sign`. Sans
+  elle, `receipts._apply_authenticators` refuse l'entrée en dur (constat
+  d'erreur au journal de synchronisation) : ni ajout ni modification,
+  l'authentificateur reste tel qu'il était.
 * Révocation : `ameesh decide device revoke <empreinte>` révoque aussitôt au
   registre (sans la clé d'appareil), puis ouvre la PR du canon qui retire
   l'entrée de la fiche Member (`device-revoke/<empreinte>-<credential>`, fusion par le
@@ -57,7 +63,8 @@ REVOKED_REASON = "clé d'appareil de décision révoquée (decide device revoke)
 _LINE_RE = re.compile(
     r"^decision-device/1 approver=(?P<approver>human:[A-Za-z0-9][A-Za-z0-9._-]{0,63})"
     r" credential=(?P<credential>[A-Za-z0-9_:.=-]{1,1024})"
-    r" fingerprint=sha256:(?P<fingerprint>[0-9a-f]{64})$")
+    r" fingerprint=sha256:(?P<fingerprint>[0-9a-f]{64})"
+    r"(?: operations=(?P<operations>[a-z][a-z0-9-]*(?:,[a-z][a-z0-9-]*)*))?$")
 _FINGERPRINT_RE = re.compile(r"^(?:sha256:)?([0-9a-f]{64})$")
 
 
@@ -85,16 +92,36 @@ def normalize_fingerprint(text) -> str:
     return match.group(1)
 
 
-def declaration(approver: str, credential_id: str, fp: str) -> str:
-    return "%s approver=%s credential=%s fingerprint=sha256:%s" % (
-        MARKER, approver, credential_id, fp)
+def _operation_list(operations) -> list:
+    """Les opérations d'enrôlement, normalisées (défaut : decision-sign)."""
+    if operations is None:
+        operations = [OPERATION]
+    if isinstance(operations, str):
+        operations = [part.strip() for part in operations.split(",") if part.strip()]
+    try:
+        ops = normalize_operations(FACADE, list(operations))
+    except (TypeError, ValueError) as exc:
+        raise DeviceError("operations: %s" % exc) from None
+    if not ops:
+        raise DeviceError("operations: at least one operation expected")
+    return ops
 
 
-def question(approver: str, credential_id: str, fp: str) -> str:
-    return ("Enrôler la clé d'appareil de décision (device-es256, opération "
-            "decision-sign) de %s ? Vérifiez que l'empreinte affichée sur le téléphone "
-            "est exactement sha256:%s.\n%s"
-            % (approver, fp, declaration(approver, credential_id, fp)))
+def declaration(approver: str, credential_id: str, fp: str,
+                operations=None) -> str:
+    ops = _operation_list(operations)
+    return "%s approver=%s credential=%s fingerprint=sha256:%s operations=%s" % (
+        MARKER, approver, credential_id, fp, ",".join(ops))
+
+
+def question(approver: str, credential_id: str, fp: str,
+             operations=None) -> str:
+    ops = _operation_list(operations)
+    label = "opération" if len(ops) == 1 else "opérations"
+    return ("Enrôler la clé d'appareil (device-es256, %s %s) de %s ? Vérifiez que "
+            "l'empreinte affichée sur le téléphone est exactement sha256:%s.\n%s"
+            % (label, ", ".join(ops), approver, fp,
+               declaration(approver, credential_id, fp, ops)))
 
 
 OPTIONS = ["%s=Enrôler cette clé d'appareil (empreinte vérifiée sur le téléphone)"
@@ -104,7 +131,9 @@ OPTIONS = ["%s=Enrôler cette clé d'appareil (empreinte vérifiée sur le tél�
 
 def parse_declaration(text) -> dict | None:
     """La ligne `decision-device/1` de la question ; None sans elle.
-    DeviceError si elle est inexacte ou répétée (jamais une preuve)."""
+    DeviceError si elle est inexacte ou répétée (jamais une preuve). Une
+    ligne sans `operations=` (avant #11865) prouve `decision-sign` seulement ;
+    les opérations nommées sont rendues triées dans `operations`."""
     lines = [line.strip() for line in str(text or "").splitlines()
              if line.strip().startswith(MARKER)]
     if not lines:
@@ -114,7 +143,16 @@ def parse_declaration(text) -> dict | None:
     match = _LINE_RE.fullmatch(lines[0])
     if not match:
         raise DeviceError("%s line unreadable" % MARKER)
-    return match.groupdict()
+    rule = match.groupdict()
+    raw = rule.pop("operations")
+    if raw is None:
+        rule["operations"] = [OPERATION]
+    else:
+        try:
+            rule["operations"] = normalize_operations(FACADE, raw.split(","))
+        except ValueError as exc:
+            raise DeviceError("%s operations: %s" % (MARKER, exc)) from None
+    return rule
 
 
 def normalize_operations(facade: str, value) -> list:
@@ -157,9 +195,11 @@ def revoked_refusal(db, *, approver: str, fp: str) -> str | None:
 
 
 def enrollment_refusal(db, *, approver: str, credential_id: str, fp: str,
-                       decision_id) -> str | None:
+                       decision_id, operations=()) -> str | None:
     """None si la décision `decision_id` prouve l'enrôlement de CETTE clé
-    (approbateur, credential, empreinte exacts) ; sinon la raison du refus."""
+    (approbateur, credential, empreinte exacts) pour les `operations`
+    demandées (celles de l'entrée du canon ; absentes = aucune vérification) ;
+    sinon la raison du refus."""
     from . import decisions
     if type(decision_id) is not int or decision_id <= 0:
         return "no enrollment_decision cited (signed decision %s expected)" % MARKER
@@ -180,6 +220,12 @@ def enrollment_refusal(db, *, approver: str, credential_id: str, fp: str,
         return ("enrollment decision #%d cites another key (%s %s sha256:%s), not "
                 "%s %s sha256:%s" % (decision_id, rule["approver"], rule["credential"],
                                      rule["fingerprint"], approver, credential_id, fp))
+    declared = set(rule.get("operations") or ())
+    missing = sorted(set(operations or ()) - declared)
+    if missing:
+        return ("enrollment decision #%d proves operations %s, not %s, for %s %s "
+                "sha256:%s" % (decision_id, ", ".join(sorted(declared)) or "none",
+                               ", ".join(missing), approver, credential_id, fp))
     answer = view.get("answer") or {}
     if view.get("state") != "answered" or not view.get("needs_signature"):
         return "enrollment decision #%d is not a signed answered decision" % decision_id
@@ -429,7 +475,8 @@ def propose_canon_removal(cfg, revoked: dict, fp: str, *, run=_run) -> dict:
 # --------------------------------------------------------------------------
 
 USAGE = ("usage: ameesh decide device enroll --public-key B64 --credential-id ID "
-         "[--human human:NAME] (--lot ID | --new-lot TITLE) [--json]\n"
+         "[--operations decision-sign,mandate-set] [--human human:NAME] "
+         "(--lot ID | --new-lot TITLE) [--json]\n"
          "        ameesh decide device revoke <sha256 fingerprint> [--json]\n"
          "        ameesh decide device answer-key (init|show) --key-file PATH "
          "--human human:NAME [--canon ID] [--json]")
@@ -463,12 +510,16 @@ def cmd_enroll(cfg, argv: list[str]) -> int:
     parser.add_argument("--human", default=None,
                         help="the key's human (human:NAME); default: the owner of the "
                              "lot/decision (resolved like the request itself)")
+    parser.add_argument("--operations", default=None,
+                        help="comma-separated device operations, e.g. "
+                             "decision-sign,mandate-set (default: decision-sign)")
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--lot", default=None)
     target.add_argument("--new-lot", default=None)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     fp = fingerprint(args.public_key)
+    operations = _operation_list(args.operations)
     db = db_mod.open_db(cfg)
     try:
         binding = identity.resolve_binding(cfg, db)
@@ -484,13 +535,14 @@ def cmd_enroll(cfg, argv: list[str]) -> int:
                 raise DeviceError(
                     "cannot determine the decision owner: pass --human human:NAME")
         view = decisions.ask(
-            cfg, db, requester=binding.name, question=question(human, args.credential_id, fp),
+            cfg, db, requester=binding.name,
+            question=question(human, args.credential_id, fp, operations),
             options=OPTIONS, lot=args.lot, new_lot=args.new_lot, recommend=None,
             needs_signature=True, key_provenance=True)
     finally:
         db.close()
     entry = {"facade": FACADE, "credential_id": args.credential_id,
-             "public_key": args.public_key, "operations": [OPERATION],
+             "public_key": args.public_key, "operations": operations,
              "enrollment_decision": int(view["id"])}
     if args.json:
         print(json.dumps({"decision": view["id"], "fingerprint": "sha256:" + fp,

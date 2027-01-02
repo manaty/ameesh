@@ -2423,7 +2423,8 @@ def _apply_authenticators(lock: RegistryLock, members: list, *, revoke_absent: b
                 refusal = _decision_device.enrollment_refusal(
                     db, approver=approver, credential_id=credential_id,
                     fp=record["key_fingerprint"],
-                    decision_id=entry.get("enrollment_decision"))
+                    decision_id=entry.get("enrollment_decision"),
+                    operations=record["accord_operations"])
                 if refusal:
                     errors.append("%s (%s): device enrollment refused: %s"
                                   % (where, _label(approver, *identity), refusal))

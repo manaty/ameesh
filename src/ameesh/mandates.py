@@ -16,6 +16,10 @@ opération `mandate-set` nommée par le canon sur la clé) :
 * `delegation_refusal` est lu à CHAQUE signature déléguée, sur la base
   partagée : suspendu, échu, famille retirée ou état illisible → refus clair.
   Sans mandat inscrit, le canon seul vaut (actif, toutes ses familles).
+* `state_snapshot` rend l'état effectif complet (familles retenues, familles
+  permises par le canon, `seq`) publié scellé à l'owner (#11865,
+  `mandate_relay.state_envelope`) ; un refus `stale_seq` porte ce même état
+  courant pour que l'appareil relise le `seq` et en choisisse un supérieur.
 """
 from __future__ import annotations
 
@@ -43,12 +47,20 @@ REPLAY = "replay"
 UNREADABLE = "unreadable"
 
 
+#: champs publics de l'état d'un mandat (#11865 : publiés scellés à l'owner
+#: et rendus dans l'accusé `stale_seq`)
+PUBLIC_STATE_FIELDS = ("approver", "state", "families", "not_after", "seq",
+                       "canon_families")
+
+
 class MandateError(ValueError):
     """Mandat refusé ou état illisible (raison lisible, `code` stable)."""
 
-    def __init__(self, code: str, reason: str):
+    def __init__(self, code: str, reason: str, *, current: dict | None = None):
         super().__init__(reason)
         self.code = code
+        #: état courant (champs publics) quand un refus `stale_seq` le rapporte
+        self.current = current
 
 
 def canon_families(cfg) -> tuple[str, ...]:
@@ -76,6 +88,43 @@ def receipt_fingerprint(receipt) -> str:
 def _policy() -> receipts.Policy:
     return receipts.Policy(allow_facades=frozenset({receipts.MANDATE_FACADE}),
                            max_ttl=receipts.MANDATE_MAX_TTL)
+
+
+def public_state(snapshot: dict) -> dict:
+    """Les champs publics d'un instantané d'état (sans `occurred_ts`)."""
+    return {key: snapshot[key] for key in PUBLIC_STATE_FIELDS}
+
+
+def _state_snapshot(approver: str, row: dict | None, allowed: tuple[str, ...]) -> dict:
+    """L'état effectif depuis la ligne courante `row` (ou None : canon seul),
+    avec `occurred_ts` l'instant d'application (0.0 sans mandat inscrit) :
+    la date d'un état reste stable d'une passe de publication à l'autre."""
+    if row is None:
+        return {"approver": approver, "state": ACTIF, "families": list(allowed),
+                "not_after": None, "seq": 0, "canon_families": list(allowed),
+                "occurred_ts": 0.0}
+    families = row.get("families")
+    if row.get("state") not in (ACTIF, SUSPENDU) or not isinstance(families, list):
+        raise MandateError(UNREADABLE, "mandate state unreadable (seq %s)" % row.get("seq"))
+    return {"approver": approver, "state": row["state"],
+            "families": [f for f in families if f in allowed],
+            "not_after": row.get("not_after"), "seq": int(row["seq"]),
+            "canon_families": list(allowed),
+            "occurred_ts": float(row.get("applied_ts") or 0.0)}
+
+
+def state_snapshot(cfg, db, approver: str) -> dict:
+    """#11865 : l'état effectif du mandat de `approver` à publier scellé à
+    l'owner (et à rapporter sur `stale_seq`) : champs publics
+    (`PUBLIC_STATE_FIELDS`) et `occurred_ts` (stable, lu à la ligne courante).
+    MandateError(UNREADABLE) si le canon ou la base ne se lisent pas."""
+    allowed = canon_families(cfg)
+    try:
+        row = storage.of(db).decisions.mandate_current(approver)
+    except Exception as exc:  # base, table ou droit : l'état est illisible
+        raise MandateError(UNREADABLE, "mandate state unreadable: %s"
+                           % type(exc).__name__) from exc
+    return _state_snapshot(approver, row, allowed)
 
 
 def apply(cfg, db, receipt, *, by: str, mandate_id: str | None = None,
@@ -109,9 +158,11 @@ def apply(cfg, db, receipt, *, by: str, mandate_id: str | None = None,
                 return dict(known, replayed=True)
         current = store.mandate_current(approver)
         if current is not None and int(request["seq"]) <= int(current["seq"]):
+            snapshot = _state_snapshot(approver, current, allowed)
             raise MandateError(STALE_SEQ, "mandate seq %d refused: seq %d already applied "
                                "(a later setting never overwrites a newer one)"
-                               % (request["seq"], current["seq"]))
+                               % (request["seq"], current["seq"]),
+                               current=public_state(snapshot))
         verdict = receipts.verify_receipt(
             tx, receipt, _policy(), kind="mandate", expect_decision="approve",
             consume_by=by, expected_operation=_decision_device.OPERATION_MANDATE,
@@ -134,19 +185,8 @@ def effective(cfg, db, approver: str) -> dict:
     """L'état du mandat de `approver` à l'instant : {state, families,
     not_after, seq} (seq 0 = aucun mandat inscrit : le canon seul).
     MandateError(UNREADABLE) si le canon ou la base ne se lisent pas."""
-    allowed = canon_families(cfg)
-    try:
-        row = storage.of(db).decisions.mandate_current(approver)
-    except Exception as exc:  # base, table ou droit : l'état est illisible
-        raise MandateError(UNREADABLE, "mandate state unreadable: %s"
-                           % type(exc).__name__) from exc
-    if row is None:
-        return {"state": ACTIF, "families": list(allowed), "not_after": None, "seq": 0}
-    families = row.get("families")
-    if row.get("state") not in (ACTIF, SUSPENDU) or not isinstance(families, list):
-        raise MandateError(UNREADABLE, "mandate state unreadable (seq %s)" % row.get("seq"))
-    return {"state": row["state"], "families": [f for f in families if f in allowed],
-            "not_after": row.get("not_after"), "seq": int(row["seq"])}
+    snapshot = state_snapshot(cfg, db, approver)
+    return {k: snapshot[k] for k in ("state", "families", "not_after", "seq")}
 
 
 def delegation_refusal(cfg, db, approver: str | None, family: str,
