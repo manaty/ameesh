@@ -2872,10 +2872,6 @@ def _release_lot(db, view: dict, *, actor: str, note: str, replay: bool = False)
     item = work.get(db, int(lot))
     if item is None:
         return {"lot": lot, "state": None, "moved": False, "others": 0}
-    if view.get("state") == "answered" and view.get("options"):
-        from .review_provenance import option_of_signed_answer
-        if not ((view.get("answer") or {}).get("option") or option_of_signed_answer(view)):
-            return {"lot": int(lot), "state": item["state"], "moved": False, "others": 0}
     others = [r for r in storage.of(db).decisions.pending_for_lot(str(lot))
               if int(r["id"]) != int(view["id"])]
     if replay and (item["state"] != "waiting_human" or others):
@@ -4324,7 +4320,11 @@ def cmd_answer(cfg: Config, argv: list[str]) -> int:
             if "grant" in accord else "%s#%s" % (accord.get("agent"), accord.get("seq"))))
     lot = result["lot"]
     if lot.get("moved"):
-        print("work item #%s: returns to %s" % (lot["lot"], lot["state"]))
+        if view.get("options") and not answer_.get("option"):
+            print("decision #%s answered in free text (no option); work item #%s returns to %s"
+                  % (view["id"], lot["lot"], lot["state"]))
+        else:
+            print("work item #%s: returns to %s" % (lot["lot"], lot["state"]))
     elif lot.get("lot") is not None and lot.get("state"):
         print("work item #%s: stays in %s%s" % (lot["lot"], lot["state"],
                                            " (%d other decision(s) pending)"

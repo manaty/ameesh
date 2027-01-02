@@ -1,4 +1,6 @@
 import json
+import io
+from contextlib import redirect_stdout
 from pathlib import Path
 import unittest
 from unittest import mock
@@ -74,15 +76,34 @@ class DecisionOptionTest(unittest.TestCase):
                                  signed=True, expect=decisions.request_digest(view))
             sign.assert_called_once()
 
-    def test_free_answer_does_not_release_waiting_lot(self):
-        view = {**self.view, 'state': 'answered', 'lot': 17,
+    def test_free_answer_releases_waiting_lot_including_replay(self):
+        view = {**self.view, 'state': 'answered', 'lot': 17, 'previous_state': 'build',
                 'answer': {'option': None, 'text': 'autre réponse'}}
-        with mock.patch.object(decisions.work, 'get', return_value={'state': 'waiting_human'}), \
-             mock.patch.object(decisions.work, 'move') as move:
-            result = decisions._release_lot(object(), view, actor='human:x', note='answer')
-            self.assertFalse(result['moved'])
-            self.assertEqual(result['state'], 'waiting_human')
-            move.assert_not_called()
+        for replay in (False, True):
+            with self.subTest(replay=replay), \
+                 mock.patch.object(decisions.work, 'get', return_value={'state': 'waiting_human'}), \
+                 mock.patch.object(decisions.storage, 'of') as storage, \
+                 mock.patch.object(decisions.work, 'development_transitions', return_value={'waiting_human': ['build']}), \
+                 mock.patch.object(decisions.work, 'move') as move:
+                storage.return_value.decisions.pending_for_lot.return_value = []
+                result = decisions._release_lot(object(), view, actor='human:x', note='answer', replay=replay)
+                self.assertTrue(result['moved'])
+                self.assertEqual(result['state'], 'build')
+                move.assert_called_once()
+
+    def test_cli_reports_free_answer_and_release(self):
+        view = {**self.view, 'state': 'answered', 'answer': {
+            'option': None, 'text': 'autre réponse', 'by': 'human:x', 'channel': 'cli'}}
+        result = {'decision': view, 'lot': {'lot': 17, 'state': 'build', 'moved': True}}
+        output = io.StringIO()
+        with mock.patch.object(decisions, '_open'), \
+             mock.patch.object(decisions, 'answering_human') as who, \
+             mock.patch.object(decisions, 'answer', return_value=result), \
+             redirect_stdout(output):
+            who.return_value.human = 'human:x'
+            who.return_value.channel = 'cli'
+            self.assertEqual(decisions.cmd_answer(object(), ['42', 'autre réponse']), 0)
+        self.assertIn('decision #42 answered in free text (no option); work item #17 returns to build', output.getvalue())
 
 
 if __name__ == '__main__':
