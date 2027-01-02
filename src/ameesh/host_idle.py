@@ -1066,6 +1066,12 @@ def line(value):
                 release.get('wait_state'),
                 ' since %ds' % int(max(0.0, time.time() - release['wait_ts']))
                 if release.get('wait_ts') else '')
+        if release.get('wake_held'):
+            # #11822: the VM adapter holds the power-on; its reason and start.
+            wait += ', wake held%s: %s' % (
+                ' for %ds' % int(max(0.0, time.time() - release['wake_held_ts']))
+                if release.get('wake_held_ts') else '',
+                str(release['wake_held'])[:120])
         detail = ('; release %s (hook %s), claims %s%s%s%s' % (
             release.get('state') or '?', release.get('hook_state') or 'none',
             'open' if release.get('claims_open') else 'closed',

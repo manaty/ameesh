@@ -642,7 +642,12 @@ qui nomme le réveil non vérifié dans `reveilles` (et le reporté dans
 séquence (`allow_busy`) ; l’adaptateur VM ne rouvre pas les prises d’une VM
 `burst` qui atteint `ready` tant que la séquence tient le verrou
 (`staging_hold` ; #10573 : un retour baseline n’est pas retenu), puis lit la
-preuve partielle comme cible et attend le réveil avant de rendre l’hôte. La
+preuve partielle comme cible et attend le réveil avant de rendre l’hôte.
+Pendant une séquence, l’adaptateur retient aussi l’allumage d’une VM arrêtée,
+sauf celui d’une VM de CI (`kind: ci`) que ni la topologie staging ni la
+séquence ne nomment (#11822) ; topologie vide ou état illisible : retenu. Un
+allumage retenu écrit son motif et son début sur la demande `busy`
+(`poweron held: …`), lus par `ameesh hosts` (« wake held for … »). La
 preuve du réveil complète la partielle et la promeut en preuve complète quand
 plus aucun hôte n’est non attesté ni en réveil ; sinon elle reste partielle.
 Seule la revalidation de **fin** décide du caractère partiel : une panne
