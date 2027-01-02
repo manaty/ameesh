@@ -254,7 +254,8 @@ class PrioriteWorkerTest(unittest.TestCase):
         worker = _Worker()
         fake = types.SimpleNamespace(lock=threading.RLock(),
                                      workers={"x": worker},
-                                     wake_all=threading.Event(), db=None)
+                                     wake_all=threading.Event(), db=None,
+                                     draining=threading.Event())
         Runner.dispatch(fake, {"channel": "agent_mail",
                                "payload": json.dumps({"to": "x"})})
         self.assertTrue(worker._priority_wake)
@@ -265,7 +266,8 @@ class PrioriteWorkerTest(unittest.TestCase):
         worker = _Worker()
         fake = types.SimpleNamespace(lock=threading.RLock(),
                                      workers={"x": worker},
-                                     wake_all=threading.Event(), db=None)
+                                     wake_all=threading.Event(), db=None,
+                                     draining=threading.Event())
         Runner.dispatch(fake, {"channel": "agent_mail",
                                "payload": json.dumps({})})
         self.assertTrue(worker.wake.is_set())

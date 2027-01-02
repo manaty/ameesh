@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Sequential drain (#4000) through the real Bash entry point, entirely fake SSH."""
+"""Host-wide drain (#4000) with parallel stops (#11716), fake SSH only."""
 from __future__ import annotations
 
 import json
@@ -34,27 +34,32 @@ class HostWideDrainTest(unittest.TestCase):
             '        pause.touch()\n',
             "        pause.touch()\n"
             "        with (state / 'pauses.jsonl').open('a') as f:\n"
-            "            f.write(json.dumps(sorted(p.name for p in state.glob('pause-*'))) + '\\n')\n"
-            "        duration = json.loads((state / 'durations.json').read_text())[name]\n"
-            "        (state / ('finish-' + name)).write_text(str(time.monotonic() + duration))\n"))
+            "            f.write(json.dumps(sorted(p.name for p in state.glob('pause-*'))) + '\\n')\n"))
         unit = self.bin / 'systemctl'
-        unit.write_text(host.SYSTEMCTL.replace('import os, sys\n', 'import os, sys, time\n').replace(
+        unit.write_text(host.SYSTEMCTL.replace('import os, sys, time\n',
+                                               'import os, sys, json, time\n').replace(
             "    if scenario == 'stop-error'",
-            "    finish = state / ('finish-' + name)\n"
-            "    if finish.exists():\n"
-            "        time.sleep(max(0, float(finish.read_text()) - time.monotonic()))\n"
-            + "    if finish.exists(): (state / ('finished-' + name)).touch()\n"
+            "    (state / ('stop-start-' + name)).write_text(repr(time.monotonic()))\n"
+            "    duration = json.loads((state / 'durations.json').read_text())[name]\n"
+            "    time.sleep(duration)\n"
+            "    (state / ('stop-end-' + name)).write_text(repr(time.monotonic()))\n"
+            "    (state / ('finished-' + name)).touch()\n"
             + ("    if name == 'dev2': sys.exit(1)\n" if fail_second else '')
             + "    if scenario == 'stop-error'"))
 
-    def assert_sequential_drains(self, names=('dev1', 'dev2', 'dev3')):
+    def assert_parallel_drains(self, names=('dev1', 'dev2', 'dev3')):
         events = (self.state / 'sequence.log').read_text().splitlines()
-        self.assertEqual(events, [event + ' ' + name for name in names
-                                  for event in ('pause', 'stop')])
+        # #11716 : toutes les pauses sont posées avant le premier arrêt, puis
+        # les arrêts partent ensemble (ordre d'achèvement libre).
+        self.assertEqual(events[:len(names)],
+                         ['pause ' + name for name in names], events)
+        self.assertEqual(sorted(events[len(names):]),
+                         sorted('stop ' + name for name in names), events)
         snapshots = [json.loads(line) for line in
                      (self.state / 'pauses.jsonl').read_text().splitlines()]
-        self.assertTrue(snapshots)
-        self.assertTrue(all(len(pauses) <= 1 for pauses in snapshots), snapshots)
+        self.assertEqual(snapshots,
+                         [sorted('pause-' + n for n in names[:i])
+                          for i in range(1, len(names) + 1)])
 
     def assert_no_pause(self):
         self.assertEqual(list(self.state.glob('pause-*')), [])
@@ -69,11 +74,11 @@ class HostWideDrainTest(unittest.TestCase):
             r'ameesh-runner-agent@(dev\d)\.service : arrêt prouvé — attente (\d+) s',
             p.stdout)}
 
-    def test_three_agents_are_drained_one_at_a_time_without_interrupting_turns(self):
+    def test_three_agents_are_drained_together_then_stopped_in_parallel(self):
         self.configure_turns((0.05, 0.1, 0.15))
         p = self.run_vm()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assert_sequential_drains()
+        self.assert_parallel_drains()
         self.assert_no_pause()
         self.assertEqual(set(self.stop_waits(p)), {'dev1', 'dev2', 'dev3'}, p.stdout)
         for name in ('dev1', 'dev2', 'dev3'):
@@ -86,7 +91,7 @@ class HostWideDrainTest(unittest.TestCase):
         self.agents[1]['status'] = 'idle'
         p = self.run_vm()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assert_sequential_drains()
+        self.assert_parallel_drains()
         self.assert_no_pause()
         self.assertEqual(self.operateur().count('pause dev2 '), 1)
 
@@ -134,10 +139,12 @@ class HostWideDrainTest(unittest.TestCase):
         self.configure_turns(fail_second=True)
         p = self.run_vm()
         self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assert_sequential_drains(('dev1', 'dev2'))
+        self.assert_parallel_drains()
         self.assert_no_pause()
         self.assertNotIn('--user start ameesh-runner-agent@dev2.service', self.units())
-        self.assertNotIn('--user stop ameesh-runner-agent@dev3.service', self.units())
+        self.assertIn('--user start ameesh-runner-agent@dev1.service', self.units())
+        self.assertIn('--user start ameesh-runner-agent@dev3.service', self.units())
+        self.assertIn('ERREUR: 1 agent(s) non redémarré(s) : dev2', p.stdout)
 
     def test_second_start_failure_leaves_no_pause(self):
         self.configure_turns()
@@ -147,9 +154,12 @@ class HostWideDrainTest(unittest.TestCase):
             "elif 'start' in args:\n    if name == 'dev2': sys.exit(1)\n"))
         p = self.run_vm()
         self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assert_sequential_drains(('dev1', 'dev2'))
+        self.assert_parallel_drains()
         self.assert_no_pause()
-        self.assertNotIn('pause dev3', self.operateur())
+        self.assertFalse((self.state / 'restart-dev2').exists())
+        self.assertIn('--user start ameesh-runner-agent@dev1.service', self.units())
+        self.assertIn('--user start ameesh-runner-agent@dev3.service', self.units())
+        self.assertIn('ERREUR: 1 agent(s) non redémarré(s) : dev2', p.stdout)
 
     def test_second_ssh_failure_reconciles_the_current_pause(self):
         self.configure_turns()
@@ -162,7 +172,12 @@ class HostWideDrainTest(unittest.TestCase):
         p = self.run_vm()
         self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assert_no_pause()
-        self.assertNotIn('pause dev3', self.operateur())
+        self.assertNotIn('--user start ameesh-runner-agent@dev2.service', self.units())
+        self.assertIn('--user start ameesh-runner-agent@dev1.service', self.units())
+        self.assertIn('--user start ameesh-runner-agent@dev3.service', self.units())
+        self.assertIn('pause dev3', self.operateur())
+        self.assertIn('resume dev3 --operator', self.operateur())
+        self.assertIn('ERREUR: 1 agent(s) non redémarré(s) : dev2', p.stdout)
 
     def test_transient_resume_is_reconciled_before_the_next_agent(self):
         self.configure_turns()
@@ -177,12 +192,12 @@ class HostWideDrainTest(unittest.TestCase):
             "            if count < 2: sys.exit(1)"))
         p = self.run_vm()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assert_sequential_drains()
+        self.assert_parallel_drains()
         self.assert_no_pause()
         self.assertEqual((self.state / 'resume-dev1-count').read_text(), '3')
         self.assertNotIn('NON levé', p.stdout + p.stderr)
 
-    def test_unconfirmed_resume_prevents_the_next_pause_and_is_reported(self):
+    def test_unconfirmed_resume_is_reported_for_every_runner(self):
         self.configure_turns()
         cli = self.bin / 'ameesh'
         cli.write_text(cli.read_text().replace(
@@ -190,14 +205,14 @@ class HostWideDrainTest(unittest.TestCase):
             "        (state / 'resume-seen').touch()\n        sys.exit(1)"))
         p = self.run_vm()
         self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertIn('drain précédent non réconcilié', p.stderr)
-        self.assertIn('drain(s) NON levé(s) : dev1', p.stdout + p.stderr)
-        self.assertNotIn('pause dev2', self.operateur())
-        self.assertNotIn('pause dev3', self.operateur())
-        self.assertEqual([p.name for p in self.state.glob('pause-*')], ['pause-dev1'])
-        snapshots = [json.loads(line) for line in
-                     (self.state / 'pauses.jsonl').read_text().splitlines()]
-        self.assertTrue(all(len(pauses) <= 1 for pauses in snapshots), snapshots)
+        self.assertNotIn('drain précédent non réconcilié', p.stderr)
+        self.assertIn('ERREUR: drain(s) NON levé(s) : dev1 dev2 dev3', p.stdout)
+        self.assertEqual(sorted(p.name for p in self.state.glob('pause-*')),
+                         ['pause-dev1', 'pause-dev2', 'pause-dev3'])
+        self.assert_parallel_drains()
+        for name in ('dev1', 'dev2', 'dev3'):
+            self.assertIn('--user start ameesh-runner-agent@%s.service' % name,
+                          self.units())
 
     def test_one_refused_pause_does_not_prevent_the_other_drains(self):
         self.configure_turns()
@@ -223,10 +238,38 @@ class HostWideDrainTest(unittest.TestCase):
         p = self.run_vm()
         self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn('--user start ameesh-runner-agent@dev1.service', self.units())
+        self.assertIn('--user start ameesh-runner-agent@dev3.service', self.units())
         self.assertNotIn('@dev2.service', self.units())
-        self.assertNotIn('pause dev3', self.operateur())
+        self.assertIn('pause dev3', self.operateur())
         self.assertIn('resume dev1 --operator', self.operateur())
+        self.assertIn('resume dev3 --operator', self.operateur())
         self.assertEqual(list(self.state.glob('pause-*')), [])
+        self.assertIn('ERREUR: 1 agent(s) non redémarré(s) : dev2', p.stdout)
+
+    def test_three_busy_runners_stop_in_parallel_in_the_longest_turn(self):
+        """#11716 : trois tours occupés s'arrêtent en parallèle en max(tour)."""
+        durees = (0.7, 1.0, 1.3)
+        self.configure_turns(durees)
+        self.env['STAGING_PROGRES'] = str(self.state / 'staging-progres')
+        p = self.run_vm()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assert_parallel_drains()
+        self.assert_no_pause()
+        debuts = {n: float((self.state / ('stop-start-' + n)).read_text())
+                  for n in ('dev1', 'dev2', 'dev3')}
+        fins = {n: float((self.state / ('stop-end-' + n)).read_text())
+                for n in ('dev1', 'dev2', 'dev3')}
+        self.assertLess(max(debuts.values()), min(fins.values()),
+                        "les trois arrêts doivent se chevaucher")
+        self.assertLess(max(fins.values()) - min(debuts.values()),
+                        sum(durees) - 0.8,
+                        "la durée est celle du plus long tour, pas la somme")
+        for name in ('dev1', 'dev2', 'dev3'):
+            self.assertIn('progression : %s arrêté' % name, p.stdout)
+            self.assertIn('progression : %s redémarré' % name, p.stdout)
+            self.assertLess(p.stdout.index('progression : %s arrêté' % name),
+                            p.stdout.index('progression : %s redémarré' % name))
+        self.assertEqual((self.state / 'staging-progres').read_text().strip(), '3')
 
     def test_each_pose_renews_its_admission_deadline(self):
         self.configure_turns()
@@ -235,9 +278,7 @@ class HostWideDrainTest(unittest.TestCase):
         self.env.update(HORLOGE_FICHIER=str(clock), DRAIN_ECHEANCE='1')
         cli = self.bin / 'ameesh'
         cli.write_text(cli.read_text().replace(
-            '        pause.touch()\n',
-            "        pause.touch()\n"
-            "        with (state / 'pauses.jsonl').open('a') as f:\n"
+            "            f.write(json.dumps(sorted(p.name for p in state.glob('pause-*'))) + '\\n')\n",
             "            f.write(json.dumps(sorted(p.name for p in state.glob('pause-*'))) + '\\n')\n"
             "        clock = Path(os.environ['HORLOGE_FICHIER'])\n"
             "        clock.write_text(str(int(clock.read_text()) + 10))\n"))
@@ -246,7 +287,7 @@ class HostWideDrainTest(unittest.TestCase):
         poses = [line for line in self.operateur().splitlines() if line.startswith('pause dev')]
         self.assertEqual([line.split('--not-after ')[1].split()[0] for line in poses],
                          ['101', '111', '121'])
-        self.assert_sequential_drains()
+        self.assert_parallel_drains()
         self.assert_no_pause()
 
 

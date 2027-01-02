@@ -18003,6 +18003,14 @@ class Runner:
             except ValueError:
                 payload = {}
             target = payload.get("to")
+            if self.draining.is_set():
+                # #11716 : pendant le drainage (SIGTERM du redémarrage), un
+                # courrier ne réveille ni n'interrompt de tour : il reste non lu
+                # et sera servi par l'exécuteur redémarré.
+                log_async("message for %s: runner draining — mail kept for the next start"
+                          % (target or "?"))
+                self.wake_all.set()
+                return
             with self.lock:
                 worker = self.workers.get(target) if target else None
             if worker is not None:

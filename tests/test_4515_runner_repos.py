@@ -133,7 +133,8 @@ class CourrierDuMaillage(unittest.TestCase):
     def _dispatch(self, payload: dict):
         ici = _Worker()
         fake = types.SimpleNamespace(lock=threading.RLock(), workers={"ici": ici},
-                                     wake_all=threading.Event())
+                                     wake_all=threading.Event(),
+                                     draining=threading.Event())
         fake.db = object()
         with mock.patch.object(runner_mod.migrations, "require_compatible_writer"):
             Runner.dispatch(fake, {"channel": "agent_mail", "payload": json.dumps(payload)})
