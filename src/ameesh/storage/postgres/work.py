@@ -2993,9 +2993,6 @@ class WorkItems(interface.WorkItems):
                 (int(item_id), kind, sha or "", actor or "", verdict, note or ""),
             )
             milestone = rows[0]
-            if kind == "frozen" and items:
-                WorkItems(tx)._event(int(item_id), items[0]["state"],
-                                     "freeze succeeded (#11724)", actor)
             if (kind == "verdict" and items and items[0]["state"] == "validated"
                     and not items[0].get("workflow_ref")):
                 tx.execute(f"UPDATE work_items SET state = '{lifecycle.QA}', updated_at = now()"

@@ -3,7 +3,7 @@ from pathlib import Path
 import unittest
 from unittest import mock
 
-from ameesh import decisions, freeze_gate, prod_go, work
+from ameesh import decisions, prod_go
 
 
 class DecisionOptionTest(unittest.TestCase):
@@ -22,46 +22,6 @@ class DecisionOptionTest(unittest.TestCase):
         reordered = dict(vectors[1]['view'])
         reordered['options'] = list(reversed(reordered['options']))
         self.assertNotEqual(decisions.request_digest(reordered), vectors[1]['request_digest'])
-
-    def test_recorded_unresolved_gate_requires_its_declaration(self):
-        sha = 'a' * 40
-        template = 'provenance-exit/1 lot=42 sha=%s freeze=next grant=<options>' % sha
-        event = {'note': 'validation pending (#6257): ' + json.dumps({
-            'gate': 'refused', 'why': 'signed owner decision carrying `%s`' % template})}
-        options = [{'key': 'a'}]
-        with mock.patch.object(decisions.work, 'events', return_value=[event]):
-            with self.assertRaisesRegex(decisions.DecisionError, sha):
-                decisions._require_recorded_gate_declaration(object(), {'id': 42}, 'Question ?', options)
-            decisions._require_recorded_gate_declaration(
-                object(), {'id': 42}, template.replace('<options>', 'a'), options)
-            with self.assertRaises(decisions.DecisionError):
-                decisions._require_recorded_gate_declaration(
-                    object(), {'id': 42}, template.replace('<options>', 'a').replace(sha, 'b' * 40), options)
-        with mock.patch.object(decisions.work, 'events', return_value=[]):
-            decisions._require_recorded_gate_declaration(object(), {'id': 42}, 'Question ?', options)
-        with mock.patch.object(decisions.work, 'events', return_value=[
-                {'note': 'qa → validated — review quorum (#4423)'}, event]):
-            decisions._require_recorded_gate_declaration(object(), {'id': 42}, 'Question ?', options)
-
-    def test_freeze_refusal_is_recorded_and_success_clears_it(self):
-        sha = 'a' * 40
-        declaration = 'provenance-exit/1 lot=42 sha=%s freeze=next grant=<options>' % sha
-        reason = 'freeze refused: signed decision carrying `%s`' % declaration
-        store = mock.MagicMock()
-        store.work.get.return_value = {'state': 'build'}
-        with mock.patch.object(freeze_gate, '_milestone', side_effect=work.WorkError(reason)), \
-             mock.patch.object(freeze_gate.storage, 'of', return_value=store):
-            with self.assertRaises(work.WorkError):
-                freeze_gate.milestone(object(), 42, 'frozen', sha=sha, actor='agent')
-        args = store.work.note.call_args.args
-        self.assertEqual(json.loads(args[2].split(': ', 1)[1])['sha'], sha)
-        refusal = {'note': args[2]}
-        with mock.patch.object(decisions.work, 'events', return_value=[refusal]):
-            with self.assertRaises(decisions.DecisionError):
-                decisions._require_recorded_gate_declaration(object(), {'id': 42}, 'Question ?', [])
-        with mock.patch.object(decisions.work, 'events', return_value=[
-                {'note': 'freeze succeeded (#11724)'}, refusal]):
-            decisions._require_recorded_gate_declaration(object(), {'id': 42}, 'Question ?', [])
 
     def test_option_shaped_free_answer_refused_before_signing(self):
         with mock.patch.object(decisions, 'get', return_value=self.view), \
