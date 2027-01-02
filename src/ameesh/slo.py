@@ -1074,7 +1074,8 @@ def footprint_blockers(item: dict, lots: Iterable[dict],
                        paths_by_lot: dict, policies: dict | None = None,
                        declared: Iterable[int] = (),
                        dependencies: dict | None = None,
-                       chained: Iterable[int] = ()) -> list[dict]:
+                       chained: Iterable[int] = (),
+                       released: Iterable[int] = ()) -> list[dict]:
     """Les lots qui retiennent `item` par la garde d'empreinte (#3185, #4561).
 
     Même règle que la garde d'attribution : un lot du même dépôt (`app`), qui
@@ -1103,7 +1104,14 @@ def footprint_blockers(item: dict, lots: Iterable[dict],
 
     #11407 : `chained` nomme les prérequis gelés sur lesquels `item`, sous-lot
     enchaîné, démarre pour son agent (`qa` compris) ; même effet que
-    `declared` pour un validé : ni le démarrage, ni la fusion ne changent."""
+    `declared` pour un validé : ni le démarrage, ni la fusion ne changent.
+
+    #11743 : `released` nomme les occupants dont l'empreinte ne retient plus
+    (`work_footprints.occupant_release_reason` : hold, réveil daté non échu,
+    build dormant, attente humaine de plus de 24 h). Un occupant `validated`
+    est empilé d'office par la prise/assign : il ne retient pas non plus le
+    DÉMARRAGE. Les uns et les autres restent comptés dans le plafond de lots
+    en vol. Même décision que la garde SQL et l'attribution."""
     if str(item.get("state") or "") != lifecycle.REQUESTED:
         return []
     if str(item.get("assignee") or "").strip():
@@ -1116,6 +1124,7 @@ def footprint_blockers(item: dict, lots: Iterable[dict],
 
     starts_on = {int(ident) for ident in declared or ()}
     chain_on = {int(ident) for ident in chained or ()}
+    released_ids = {int(ident) for ident in released or ()}
     own_id = int(item["id"])
 
     policy = (policies or {}).get(app) or {}
@@ -1143,6 +1152,11 @@ def footprint_blockers(item: dict, lots: Iterable[dict],
             # membres sont comptés chacun) ; un lot exempté n'occupe rien.
             continue
         occupants.append(row)
+        if other_id in released_ids:
+            # #11743 : l'occupant ne retient plus le démarrage (hold, réveil
+            # daté non échu, build dormant, attente humaine) ; il reste
+            # compté dans le plafond de lots en vol.
+            continue
         if dependencies and depends_transitively(dependencies, other_id, own_id):
             # #8524 : le détenteur attend le lot retenu — son empreinte ne
             # peut pas être libérée avant lui, elle ne le retient pas. Il
@@ -1151,6 +1165,11 @@ def footprint_blockers(item: dict, lots: Iterable[dict],
         if state == lifecycle.VALIDATED and other_id in starts_on:
             # #7760 : la paire démarre sur la tête gelée du validé ; seule la
             # fusion l'attend encore.
+            continue
+        if state == lifecycle.VALIDATED:
+            # #11743 (mesh-design 02/01) : la prise/assign empile d'office la
+            # dépendance sur un occupant validé ; il ne retient plus le
+            # démarrage, mais compte toujours dans le plafond.
             continue
         if other_id in chain_on:
             # #11407 : sous-lot enchaîné sur la tête gelée de son prérequis

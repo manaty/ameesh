@@ -68,6 +68,246 @@ FORGE_FILES_CAP = 300
 #: #6092 : les états dont l'occupation se libère sans clore le lot (un lot en
 #: revue attend son relecteur, pas son exécutant)
 RELEASE_STATES = (lifecycle.REQUESTED, lifecycle.IN_PROGRESS, lifecycle.BLOCKED)
+#: #11743 : un lot en build sans commit ni tour depuis ce délai ne retient plus
+#: son empreinte (même seuil que #11709, `unstarted.DORMANT_AFTER_S`).
+OCCUPANT_DORMANT_AFTER_S = 2 * 3600.0
+
+
+def _finite_ts(value):
+    """Un instant epoch fini, ou None (un booléen, un texte ou NaN n'en est pas un)."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out if out == out and out not in (float("inf"), float("-inf")) else None
+
+
+def occupant_release_reason(occupant: dict, *, now: float | None = None,
+                            holds=(), packet_member: bool = False) -> str | None:
+    """#11743 : la décision unique « cette empreinte retient-elle ? ».
+
+    Rend la raison pour laquelle l'occupant ne retient plus un lot
+    démarrable, ou None s'il le retient encore :
+
+    * ``hold`` : au moins une retenue active (`active_holds`) encore vivante
+      selon `backlog._hold_blocks` (un hold levé ou un réveil échu ne retient
+      plus par lui-même) ;
+    * ``scheduled`` : un réveil daté non échu (`wake_ts > now`) ;
+    * ``dormant_build`` : un lot en ``build`` sans commit (tête de branche
+      inchangée, `branch_head_ts`) ni tour (`last_turn_ts`) depuis 2 h ; sans
+      aucune preuve datée, le repli prudent porte sur le début ou la mise à
+      jour du lot (le doute retient) ;
+    * un membre gelé dans un paquet ouvert garde sa retenue (cible réservée,
+      canon §12) : ``packet_member=True`` répond None.
+
+    Un lot terminal, sans porteur en intake ou exempté n'occupe rien : None.
+    """
+    if not isinstance(occupant, dict):
+        return None
+    state = str(occupant.get("state") or "")
+    if not state or state in lifecycle.COMPLETED:
+        return None
+    if not (str(occupant.get("assignee") or "").strip()
+            or state != lifecycle.REQUESTED):
+        return None
+    if is_exempt(occupant):
+        return None
+    if packet_member:
+        return None
+    stamp = time.time() if now is None else float(now)
+    from . import backlog
+    for hold in holds or ():
+        if isinstance(hold, dict) and backlog._hold_blocks(occupant, hold, stamp):
+            return "hold"
+    wake = _finite_ts(occupant.get("wake_ts"))
+    if wake is not None and wake > stamp:
+        return "scheduled"
+    if state == lifecycle.IN_PROGRESS:
+        stamps = []
+        for key in ("branch_head_ts", "last_turn_ts"):
+            value = _finite_ts(occupant.get(key))
+            if value is not None:
+                stamps.append(value)
+        if not stamps:
+            for key in ("started_ts", "updated_ts"):
+                value = _finite_ts(occupant.get(key))
+                if value is not None:
+                    stamps.append(value)
+        if stamps and (stamp - max(stamps)) >= OCCUPANT_DORMANT_AFTER_S:
+            return "dormant_build"
+    return None
+
+
+def occupant_holds(occupant: dict, *, now: float | None = None,
+                   holds=(), packet_member: bool = False) -> bool:
+    """Vrai si l'occupant retient encore son empreinte (#11743)."""
+    return occupant_release_reason(occupant, now=now, holds=holds,
+                                   packet_member=packet_member) is None
+
+
+def active_holds_for(db, item_ids, *, cfg=None) -> dict[int, list[dict]]:
+    """#11743 : les retenues actives de ces lots, tous auteurs confondus.
+
+    Lecture canonique `planned_waits.active_holds` sur le journal ciblé
+    (préfiltre par l'index des notes ``hold:`` pour ne pas relire les
+    transitions de tous les lots ouverts). Les retenues de pilote reçoivent
+    leur marque `human_wait` (#10764) pour qu'une échéance de réveil ne lève
+    jamais une attente humaine."""
+    from . import planned_waits, storage
+    ids = sorted({int(i) for i in item_ids or ()})
+    if not ids:
+        return {}
+    st = storage.of(db)
+    candidates = st.work_footprints.hold_candidates(ids)
+    if not candidates:
+        return {}
+    events = list(st.progress.lot_hold_events(
+        candidates, planned_waits.HOLD_NOTE_PATTERNS))
+    if not any(planned_waits.is_hold_note(event.get("note")) for event in events):
+        return {}
+    active_cfg = cfg if cfg is not None else getattr(db, "cfg", None)
+    active = planned_waits.active_holds(db, events, cfg=active_cfg)
+    if not active:
+        return {}
+    routes = None
+    out: dict[int, list[dict]] = {}
+    for lot, by_actor in active.items():
+        holds = []
+        for hold in by_actor.values():
+            copied = dict(hold)
+            if copied.get("pilot"):
+                if routes is None:
+                    routes = planned_waits._runtime_human_routes(db, active_cfg)
+                declared = planned_waits.human_wait(copied, executors=routes)
+                if declared is not None:
+                    copied["human_wait"] = declared
+            holds.append(copied)
+        if holds:
+            out[int(lot)] = holds
+    return out
+
+
+def _human_hold_view(holds, now: float, packet_member: bool) -> dict | None:
+    """#7940/#11743 : l'attente humaine affichable d'un lot, ou None.
+
+    Même règle de lecture que `planned_waits.human_waits` pour l'affichage :
+    toutes les retenues actives sont des attentes humaines de plus de 24 h
+    (une retenue ordinaire ou récente n'est pas une attente humaine). La
+    retenue ne bloque plus le démarrage (#11743) ; ces champs restent pour
+    l'information et l'avertissement des deux lots."""
+    if packet_member or not holds:
+        return None
+    from . import planned_waits
+    cutoff = float(now) - planned_waits.HUMAN_WAIT_BLOCK_HOURS * 3600.0
+    chosen = None
+    for hold in holds:
+        if not isinstance(hold, dict):
+            return None
+        since = float(hold.get("since") or 0.0)
+        if not hold.get("human_wait") or since > cutoff:
+            return None
+        if chosen is None or since > float(chosen.get("since") or 0.0):
+            chosen = {"note": str(hold.get("note") or ""), "since": since,
+                      "by": hold.get("by") or None}
+    return chosen
+
+
+def _release_hold(holds, occupant: dict, now: float) -> dict | None:
+    """La retenue active qui libère l'empreinte (la plus récente), ou None."""
+    from . import backlog
+    chosen = None
+    for hold in holds or ():
+        if isinstance(hold, dict) and backlog._hold_blocks(occupant, hold, now):
+            if chosen is None or float(hold.get("since") or 0.0) > float(
+                    chosen.get("since") or 0.0):
+                chosen = hold
+    return chosen
+
+
+def annotate_occupants(db, rows, *, now: float | None = None,
+                       cfg=None) -> list[dict]:
+    """#11743 : attache à chaque ligne de lot le verdict de `occupant_holds`.
+
+    Chaque ligne reçoit ``released``, ``release_reason`` et ``occupant_holds``
+    (même décision que la garde SQL et le SLO), les champs d'attente humaine
+    (#7940) et la retenue qui libère (``release_note``, ``release_since``,
+    ``release_by``). Les retenues, les derniers tours des seuls lots en build
+    et l'appartenance à un paquet ouvert sont lus en une passe groupée."""
+    from . import storage
+    stamp = time.time() if now is None else float(now)
+    st = storage.of(db)
+    rows = [dict(row) for row in rows or () if isinstance(row, dict)]
+    ids = sorted({int(row["id"]) for row in rows if row.get("id") is not None})
+    holds = active_holds_for(db, ids, cfg=cfg) if ids else {}
+    build_ids = [int(row["id"]) for row in rows
+                 if str(row.get("state") or "") == lifecycle.IN_PROGRESS
+                 and row.get("last_turn_ts") is None
+                 and row.get("id") is not None]
+    turns = {}
+    if build_ids:
+        for line in st.work_footprints.last_turns(build_ids) or ():
+            ident = int(line["work_item_id"])
+            value = _finite_ts(line.get("last_turn_ts"))
+            if value is not None:
+                turns[ident] = value
+    preliminary = []
+    candidates = set()
+    for row in rows:
+        ident = int(row["id"]) if row.get("id") is not None else None
+        info = dict(row)
+        if ident is not None and ident in turns and info.get("last_turn_ts") is None:
+            info["last_turn_ts"] = turns[ident]
+        lot_holds = holds.get(ident, ()) if ident is not None else ()
+        reason = occupant_release_reason(info, now=stamp, holds=lot_holds)
+        preliminary.append((row, info, lot_holds, reason))
+        if reason and ident is not None:
+            candidates.add(ident)
+    packets = (set(st.work_footprints.packet_members(sorted(candidates)))
+               if candidates else set())
+    for row, info, lot_holds, reason in preliminary:
+        ident = int(row["id"]) if row.get("id") is not None else None
+        packet = ident in packets
+        if packet and reason:
+            reason = occupant_release_reason(info, now=stamp, holds=lot_holds,
+                                             packet_member=True)
+        row["release_reason"] = reason
+        row["released"] = reason is not None
+        row["occupant_holds"] = reason is None
+        human = _human_hold_view(lot_holds, stamp, packet)
+        row["human_wait"] = bool(not packet and reason == "hold"
+                                 and any(isinstance(h, dict) and h.get("human_wait")
+                                         for h in lot_holds)
+                                 and human is not None)
+        # #7940 : l'affichage de l'attente humaine garde sa note et sa date
+        if row["human_wait"] and human is not None:
+            row["human_hold_note"] = human["note"]
+            row["human_hold_ts"] = human["since"]
+        chosen = _release_hold(lot_holds, info, stamp) if reason == "hold" else None
+        if chosen is not None:
+            row["release_note"] = str(chosen.get("note") or "")
+            row["release_since"] = chosen.get("since")
+            row["release_by"] = chosen.get("by")
+    return rows
+
+
+def non_blocking_occupants(db, rows, *, now: float | None = None,
+                           cfg=None) -> set[int]:
+    """#11743 : les lots de `rows` dont l'empreinte ne retient plus."""
+    out = set()
+    for row in annotate_occupants(db, rows, now=now, cfg=cfg):
+        if row.get("released") and row.get("id") is not None:
+            out.add(int(row["id"]))
+    return out
+
+
+def non_blocking_open_lots(db, *, now: float | None = None,
+                           cfg=None) -> set[int]:
+    """#11743 : les lots ouverts dont l'empreinte ne retient plus (#11743)."""
+    from . import storage
+    rows = storage.of(db).work_footprints.occupant_rows()
+    return non_blocking_occupants(db, rows, now=now, cfg=cfg)
 
 
 def normalize(path: str) -> Optional[str]:
@@ -956,6 +1196,26 @@ def run(cfg, db, args) -> int:
                       ", %s" % row["assignee"] if row.get("assignee") else "",
                       _hold_since(row.get("human_hold_ts")),
                       _path_label(row["path"]), _path_label(row["other_path"])))
+            continue
+        if row.get("released"):
+            # #11743 : hold, réveil daté non échu ou build dormant — le
+            # chevauchement reste visible pour l'information, mais ne retient
+            # plus le démarrage (avertissement journalisé des deux côtés).
+            reason = row.get("release_reason")
+            if reason == "scheduled":
+                detail = "scheduled wake %s" % _hold_since(row.get("wake_ts"))
+            elif reason == "dormant_build":
+                detail = "build dormant for over 2 h (no commit or turn)"
+            else:
+                since = row.get("release_since")
+                if since is None:
+                    since = row.get("human_hold_ts")
+                detail = "hold since %s" % _hold_since(since)
+            print("released #%d (%s%s, %s): %s ~ %s — not blocking (#11743)" % (
+                int(row["id"]), row["state"],
+                ", %s" % row["assignee"] if row.get("assignee") else "",
+                detail,
+                _path_label(row["path"]), _path_label(row["other_path"])))
             continue
         if row.get("start_on"):
             # #7760 : la dépendance déclarée sur un lot validé permet de

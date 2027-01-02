@@ -1399,11 +1399,18 @@ def footprint_blockers(db, waiting_lots: list, lots: list, *,
     from . import work_footprints
     policies = work_footprints.policies_of(
         db, {str(lot.get("app") or "") for lot in waiting_lots})
+    # #11743 : la décision unique d'occupation (hold, réveil daté non échu,
+    # build dormant, attente humaine) — une lecture pour tous les lots.
+    try:
+        released = work_footprints.non_blocking_open_lots(db)
+    except Exception:  # noqa: BLE001 — lecture en panne : garde prudente
+        released = set()
     out: dict = {}
     for lot in waiting_lots:
         blockers = slo.footprint_blockers(
             lot, lots, paths, policies, declared.get(int(lot["id"]), ()),
-            dependencies=dependencies, chained=chained.get(int(lot["id"]), ()))
+            dependencies=dependencies, chained=chained.get(int(lot["id"]), ()),
+            released=released)
         if blockers:
             out[int(lot["id"])] = blockers
     return out

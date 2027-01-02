@@ -129,19 +129,23 @@ class AttenteHumaineTest(_AttenteHumaine):
         self.assertEqual(fp.paths_of(self.db, premier["id"]),
                          ["hotes/ameesh-agents-3.md"])
 
-    def test_un_hold_recent_refuse_comme_avant(self):
+    def test_un_hold_recent_ne_bloque_plus_mais_n_est_pas_une_attente_humaine(self):
         premier, second = self.couple()
         self.hold(premier, age_s=23 * HEURE)
 
-        self.assertNotIn(second["id"], self.taken())
-        with self.assertRaises(work.WorkError) as ctx:
-            work.assign(self.db, second["id"], "human:autre", actor="test")
-        self.assertIn("footprint overlaps", str(ctx.exception))
-        self.assertIsNone(work.get(self.db, second["id"])["assignee"])
-        self.assertFalse(any(
+        # #11743 : un hold actif libère le démarrage ; l'attente humaine
+        # affichée reste réservée à une attente de plus de 24 h (#7940).
+        row = self.overlapping(second)[0]
+        self.assertFalse(row["human_wait"])
+        self.assertTrue(row["released"])
+        self.assertEqual(row["release_reason"], "hold")
+        self.assertIn(second["id"], self.taken())
+        work.assign(self.db, second["id"], "human:autre", actor="test")
+        self.assertEqual(work.get(self.db, second["id"])["assignee"], "human:autre")
+        self.assertTrue(any(
             "not blocking" in note for note in self.notes(second)))
 
-    def test_un_hold_ordinaire_ou_d_agent_ne_leve_rien(self):
+    def test_un_hold_ordinaire_ou_d_agent_ne_bloque_plus(self):
         for text in ("hold: attend la CI du paquet",
                      "hold: attente CI, run 1234",
                      "hold: attente relecture : avis 2/2",
@@ -149,10 +153,15 @@ class AttenteHumaineTest(_AttenteHumaine):
             with self.subTest(text=text):
                 premier, second = self.couple()
                 self.hold(premier, text)
-                self.assertFalse(self.overlapping(second)[0]["human_wait"])
-                self.assertNotIn(second["id"], self.taken())
-                with self.assertRaises(work.WorkError):
-                    work.assign(self.db, second["id"], "human:autre", actor="test")
+                row = self.overlapping(second)[0]
+                self.assertFalse(row["human_wait"])
+                self.assertTrue(row["released"])
+                self.assertEqual(row["release_reason"], "hold")
+                self.assertIn(second["id"], self.taken())
+                work.assign(self.db, second["id"], "human:autre", actor="test")
+                self.assertEqual(work.get(self.db, second["id"])["assignee"],
+                                 "human:autre")
+                self.close_lots(premier, second)
 
     def test_les_formules_humaines_du_coeur_sont_reconnues(self):
         self.no_routes()
@@ -175,10 +184,12 @@ class AttenteHumaineTest(_AttenteHumaine):
             with self.subTest(formula=formula, route=False):
                 premier, second = self.couple()
                 self.hold(premier, formula)
-                self.assertFalse(self.overlapping(second)[0]["human_wait"])
-                self.assertNotIn(second["id"], self.taken())
-                with self.assertRaises(work.WorkError):
-                    work.assign(self.db, second["id"], "human:autre", actor="test")
+                row = self.overlapping(second)[0]
+                self.assertFalse(row["human_wait"])
+                # #11743 : le hold actif libère le démarrage dans tous les cas.
+                self.assertTrue(row["released"])
+                self.assertIn(second["id"], self.taken())
+                work.assign(self.db, second["id"], "human:autre", actor="test")
                 self.close_lots(premier, second)
 
         self.route_humaine("bureau")
@@ -194,44 +205,52 @@ class AttenteHumaineTest(_AttenteHumaine):
     def test_un_hold_d_agent_non_pilote_ne_declare_pas_une_attente_humaine(self):
         """B2 de cx2 : `attente owner` posée par un agent ordinaire reste une
         attente d'agent (#3498 : la déclaration externe est un geste de
-        pilote) ; elle ne lève donc pas la garde."""
+        pilote) ; le hold libère le démarrage (#11743) sans être une attente
+        humaine."""
         premier, second = self.couple()
         self.hold(premier, "hold: attente owner : signer le go",
                   actor="agent-ordinaire")
-        self.assertFalse(self.overlapping(second)[0]["human_wait"])
-        self.assertNotIn(second["id"], self.taken())
-        with self.assertRaises(work.WorkError):
-            work.assign(self.db, second["id"], "human:autre", actor="test")
+        row = self.overlapping(second)[0]
+        self.assertFalse(row["human_wait"])
+        self.assertTrue(row["released"])
+        self.assertIn(second["id"], self.taken())
+        work.assign(self.db, second["id"], "human:autre", actor="test")
+        self.assertEqual(work.get(self.db, second["id"])["assignee"], "human:autre")
 
     def test_un_hold_ordinaire_posterieur_du_meme_auteur_remplace_l_attente(self):
         """B1 de cx2 : même auteur, même état, T−25 h `attente owner` puis
         maintenant `attente CI` : la dernière retenue de cet auteur est
-        l'ordinaire, la garde refuse comme avant."""
+        l'ordinaire ; elle libère le démarrage (#11743) sans être une attente
+        humaine affichée."""
         premier, second = self.couple()
         self.hold(premier, "hold: attente owner : signer le go")
         work.note(self.db, premier["id"],
                   "hold: attente CI : réparer la panne", actor="human:proprio")
-        self.assertFalse(self.overlapping(second)[0]["human_wait"])
-        self.assertNotIn(second["id"], self.taken())
-        with self.assertRaises(work.WorkError):
-            work.assign(self.db, second["id"], "human:autre", actor="test")
+        row = self.overlapping(second)[0]
+        self.assertFalse(row["human_wait"])
+        self.assertTrue(row["released"])
+        self.assertIn(second["id"], self.taken())
+        work.assign(self.db, second["id"], "human:autre", actor="test")
+        self.assertEqual(work.get(self.db, second["id"])["assignee"], "human:autre")
 
-    def test_une_retenue_ordinaire_d_un_autre_auteur_garde_le_blocage(self):
-        """#7943 N1 : le pilote attend l'owner depuis plus de 24 h, mais un
-        autre auteur retient aussi le lot (« hold: attente CI »). L'attente
-        humaine ne suffit pas : le lot peut repartir bientôt, le voisin ne
-        démarre pas sur son empreinte."""
+    def test_une_retenue_ordinaire_d_un_autre_auteur_ne_garde_plus_le_blocage(self):
+        """#11743 : le pilote attend l'owner depuis plus de 24 h, mais un
+        autre auteur retient aussi le lot (« hold: attente CI »). Toutes les
+        retenues actives libèrent l'empreinte ; l'attente humaine affichée
+        (#7940) reste false car toutes ne sont pas humaines."""
         premier, second = self.couple()
         self.hold(premier, "hold: attente owner : signer le go")
         work.note(self.db, premier["id"],
                   "hold: attente CI : réparer la panne", actor="agent-x")
 
-        self.assertFalse(self.overlapping(second)[0]["human_wait"])
-        self.assertNotIn(second["id"], self.taken())
-        with self.assertRaises(work.WorkError) as ctx:
-            work.assign(self.db, second["id"], "human:autre", actor="test")
-        self.assertIn("footprint overlaps", str(ctx.exception))
-        self.assertFalse(any("not blocking" in note for note in self.notes(second)))
+        row = self.overlapping(second)[0]
+        self.assertFalse(row["human_wait"])
+        self.assertTrue(row["released"])
+        self.assertEqual(row["release_reason"], "hold")
+        self.assertIn(second["id"], self.taken())
+        work.assign(self.db, second["id"], "human:autre", actor="test")
+        self.assertEqual(work.get(self.db, second["id"])["assignee"], "human:autre")
+        self.assertTrue(any("not blocking" in note for note in self.notes(second)))
 
     def test_les_routes_humaines_ne_sont_lues_qu_une_fois_par_passe(self):
         """#7943 N2 : une passe qui enchaîne plans et sélections ne recharge

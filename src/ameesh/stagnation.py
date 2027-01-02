@@ -55,10 +55,10 @@ STALE_ENV = "AMEESH_STALE_AFTER"
 WAITING_FOR = ("verdict", "correction", "fusion", "decision_humaine")
 #: ce qu'un lot peut attendre, forme détaillée (`waiting.what`)
 WHATS = ("start", "build", "freeze", "verdict", "fix", "merge-approval", "merge", "merge-outcome",
-         "decision", "unblock", "packet", "criterion")
+         "decision", "unblock", "packet", "footprint", "criterion")
 _LEGACY = {"freeze": "correction", "verdict": "verdict", "fix": "correction", "merge": "fusion",
            "decision": "decision_humaine", "merge-approval": "decision_humaine",
-           "merge-outcome": "decision_humaine", "packet": "fusion"}
+           "merge-outcome": "decision_humaine", "packet": "fusion", "footprint": "fusion"}
 #: états d'un lot qui n'attend plus rien
 DONE_STATES = lifecycle.COMPLETED
 #: états d'action qui attendent un humain
@@ -138,6 +138,9 @@ _LABELS = {
     # #2335 : le lot est déclaré dans un paquet ouvert ; il attend sa fusion,
     # pas un exécuteur de lot (le composeur/pilote porte le paquet).
     "packet": ("packet merge of %s", "packet merge"),
+    # #11743 : lot démarrable retenu par l'empreinte d'un ou plusieurs
+    # occupants (validé non empilé, en cours, etc.) — la vraie raison.
+    "footprint": ("footprint of %s (#3185)", "footprint (#3185)"),
     # #10366 : fusionné, fermeture retenue pour critère d'acceptation non
     # vérifié : la mesure de l'assigné est due, pas une fusion.
     "criterion": ("acceptance criterion check by %s (merged, closing withheld)",
@@ -544,6 +547,25 @@ def describe(db, rows: list[dict], *, now: float | None = None,
         db, rows, now=now, packages=packages, open_items=open_items,
         dependencies=[e for edges in dependencies.values() for e in edges],
         holds=planned_waits.pilot_holds(db, hold_events))
+    # #11743 : un lot intake sans porteur retenu par l'empreinte attend son
+    # occupant, pas un exécuteur — la file dit la vraie raison
+    # « footprint of #… (#3185) » (même décision que la garde et le SLO).
+    start_candidates = [
+        row for row in rows
+        if str(row.get("state") or "") == lifecycle.REQUESTED
+        and not str(row.get("assignee") or "").strip()
+        and not str(row.get("external_executor") or "").strip()]
+    footprint: dict = {}
+    if start_candidates:
+        from . import sous_utilisation
+        try:
+            lots = open_items
+            if lots is None:
+                lots = st.operations.open_lots_activity(None)
+            footprint = sous_utilisation.footprint_blockers(
+                db, start_candidates, lots, store=st)
+        except Exception:  # noqa: BLE001 — une vue ne tombe pas sur l'empreinte
+            footprint = {}
     out: dict[int, dict] = {}
     classes: dict = {}
     outside: dict = {}
@@ -588,6 +610,12 @@ def describe(db, rows: list[dict], *, now: float | None = None,
                 # générique « merge (executor not designated) » ; le registre
                 # nomme le véhicule, son étape, sa tête et l'échéance.
                 detail = dict(detail, who=None, label=work_dependencies.wait_label(wait))
+            elif (detail is not None and detail.get("what") == "start"
+                  and wait is None and rid in footprint):
+                # #11743 : la garde d'empreinte retient le lot — la file
+                # nomme les occupants au lieu de « assignment (lot unassigned) ».
+                detail = _waiting("footprint", [
+                    "#%d" % int(blocker["id"]) for blocker in footprint[rid]])
             last = last_activity(row, events.get(rid, []), milestones.get(rid, []), acts,
                                  messages.get(rid), events_ts=last_events.get(rid))
             project = projects.lot_project(row, agent_projects,
