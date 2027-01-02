@@ -4816,6 +4816,11 @@ def close_merged(db: Db, item_id: int, *, sha: str = "", actor: str = "", source
     fermé que si son correctif est sur la branche de prod de son projet
     (`prod_gate.check`) ; sinon `withheld`, motif « en attente prod ».
 
+    #11829 : sous le même verrou, un lot de publication (`publication_gate`)
+    n'est fermé que si la version publiée de son composant contient sa fusion ;
+    sinon `withheld`, motif « en attente de publication ». La version publiée
+    est lue avant la transaction, hors verrou.
+
     #10088 (canon §5) : sous le même verrou, un lot dont le corps déclare un
     critère d'acceptation (`acceptance_criterion`) n'est fermé que si une note
     « critère vérifié : <mesure> » à mesure non vide, postérieure à son dernier
@@ -4922,6 +4927,11 @@ def close_merged(db: Db, item_id: int, *, sha: str = "", actor: str = "", source
             " (commit %s)" % sha[:12] if sha else "", " — %s" % extra if extra else "",
             _connector_mention(connector))
         threads: list = []
+        # #11829 : la version publiée d'un lot de publication se lit par une
+        # commande ou une URL, donc avant le verrou ; `check` la relit sous lui
+        from . import publication_gate
+        published = ({} if storage.is_remote(db) else publication_gate.prefetch(
+            storage.of(db), item, repo=repo, cfg=getattr(db, "cfg", None)))
         try:
             from . import work_dependencies
             with db.transaction() as tx:
@@ -4962,6 +4972,17 @@ def close_merged(db: Db, item_id: int, *, sha: str = "", actor: str = "", source
                                     cfg=getattr(db, "cfg", None)))
                             if criterion is not None:
                                 retention = criterion
+                        if retention is None or retention.get("lift"):
+                            # #11829 : un lot de publication n'est livré que
+                            # quand la version publiée du composant l'atteste
+                            gate = publication_gate.check(
+                                storage.of(tx), locked, sha=sha, repo=repo,
+                                cfg=getattr(db, "cfg", None), published=published)
+                            if gate["retention"] is not None:
+                                retention = gate["retention"]
+                            if gate["proof"] is not None:
+                                closure_note = "%s — %s" % (
+                                    closure_note, publication_gate.proof_text(gate["proof"]))
                         if retention is not None:
                             if retention.get("what") == "unreadable":
                                 return {"id": int(item_id), "result": "error",

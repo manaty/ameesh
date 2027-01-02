@@ -1899,7 +1899,8 @@ def dry_run_retention(db, st, row: dict, *, sha: str, repo: str | None,
                       entered_before=None) -> dict | None:
     """La retenue qu'un relevé à blanc annonce : #2744 (blocked, hold), puis
     #3022 (porte de production hors de la branche de prod), puis #10088 (critère
-    d'acceptation déclaré et non vérifié après l'activation staging, #10203) — la même que `work.close_merged`
+    d'acceptation déclaré et non vérifié après l'activation staging, #10203), puis #11829
+    (lot de publication que la version publiée n'atteste pas) — la même que `work.close_merged`
     appliquerait, sans verrou ni écriture. Le hold de l'assigné levé par le
     contenu (#3219, `lift: True`) n'exempte pas de la porte : sa retenue prime,
     sinon la levée est rendue."""
@@ -1919,6 +1920,13 @@ def dry_run_retention(db, st, row: dict, *, sha: str, repo: str | None,
                 db, ref, lot=int(row["id"]), cfg=getattr(db, "cfg", None)))
         if criterion is not None:
             retention = criterion
+    if retention is None or retention.get("lift"):
+        # #11829 : la même porte de publication, version publiée lue ici
+        from ... import publication_gate
+        gate = publication_gate.check(st, row, sha=sha, repo=repo,
+                                      cfg=getattr(db, "cfg", None))["retention"]
+        if gate is not None:
+            retention = gate
     return retention
 
 

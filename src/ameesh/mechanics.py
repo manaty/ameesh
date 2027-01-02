@@ -84,6 +84,9 @@ mécanique, ce que l'outillage exécute sans agent :
   `regex`) ; `max_age_days` (défaut `PUBLISHABLE_MAX_AGE_DAYS`) borne l'âge
   d'une version de la branche jamais publiée. Absent : aucune veille ; clé
   inconnue ou lecture mal formée : refus. ameesh ne connaît aucun store.
+  Un lot de publication (#11829, `Publication : <composant>` dans l'énoncé
+  ou note `publication: <composant>`) n'est livré que quand la version
+  publiée du composant contient sa fusion (`publication_gate`).
 - `projects.<projet>.production.branch` (#3022, canon §5, décision owner
   #122895) : la branche de prod d'un projet, où un lot de porte de production
   (`prod_gate`) doit être présent pour se fermer. Absente : un tel lot n'est
