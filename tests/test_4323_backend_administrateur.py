@@ -387,13 +387,20 @@ class SignedRefusalTest(Fixture,support.PgTestCase):
 
     def test_foreign_or_free_mention_never_authorizes_an_effect(self):
         cases=('install — saisi par le bureau',
-               'install, mais seulement après la revue',
                'install — Réponse de l\'owner relayée par le bureau, source x',
                'install — réponse de l\'owner relayée par le bureau, source -x')
         for text in cases:
             with self.subTest(text=text):
                 view=self.ask(self.question,bootstrap.OPTIONS)
+                with self.assertRaisesRegex(decisions.DecisionError, "utiliser l.option"):
+                    self.sign(view,text)
+                self.assertIsNone(decisions.get(self.db,view['id'])['answer'])
+
+        for text in ('install, mais seulement après la revue', 'attendre la revue'):
+            with self.subTest(text=text):
+                view=self.ask(self.question,bootstrap.OPTIONS)
                 self.sign(view,text)
+                self.assertIsNone(decisions.get(self.db,view['id'])['answer']['option'])
                 self.assert_refused(view['id'],self.signed(view=view))
 
     def test_install_decision_never_authorizes_revoke_and_conversely(self):
