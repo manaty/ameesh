@@ -225,7 +225,8 @@ def drain(cfg, db, host, *, duration=None, critical=(), actor=None,
         if governance is not None:
             raise ValueError("drain refused: " + governance)
         unique = host_release.unique_capacity_drain_blocker(
-            db, host, listing=listing, canons=canons)
+            db, host, listing=listing, canons=canons,
+            controls=controls, holds=holds, now=now)
         if unique is not None:
             raise ValueError("drain refused: " + unique)
     try:

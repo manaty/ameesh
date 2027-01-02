@@ -207,13 +207,105 @@ class UniqueDrainGuardTest(unittest.TestCase):
                 self.assertIsNone(host_release.unique_capacity_drain_blocker(
                     None, "AG1", listing=listing, canons=canons))
 
-    def test_holder_admitted_on_another_host_can_be_moved_first(self):
+    def test_admission_elsewhere_is_not_a_move_and_a_stopped_host_does_not_relay(self):
         canons = [_canon(("composer", ["composition"], ["integrate"]))]
         listing = [{"name": "composer", "host": "AG1",
                     "admitted_hosts": ["AG1", "AG3"],
                     "roles": ["composition"], "capabilities": ["integrate"]}]
+        controls = {"AG1": {"host": "AG1", "mode": "available"},
+                    "AG3": {"host": "AG3", "mode": "draining",
+                            "release_state": "idle-drained"}}
+        reason = host_release.unique_capacity_drain_blocker(
+            None, "AG1", listing=listing, canons=canons,
+            controls=controls, holds={})
+        self.assertTrue(reason.startswith(
+            host_release.UNIQUE_CAPACITY_BLOCKED_PREFIX))
+        self.assertIn("composition=composer", reason)
+
+    def test_effective_relay_on_another_open_host_lifts_the_unique_guard(self):
+        canons = [_canon(("composer", ["composition"], ["integrate"]))]
+        listing = [{"name": "composer", "host": "AG3",
+                    "admitted_hosts": ["AG1", "AG3"],
+                    "roles": ["composition"], "capabilities": ["integrate"]}]
+        controls = {"AG1": {"host": "AG1", "mode": "available"},
+                    "AG3": {"host": "AG3", "mode": "available"}}
         self.assertIsNone(host_release.unique_capacity_drain_blocker(
-            None, "AG1", listing=listing, canons=canons))
+            None, "AG1", listing=listing, canons=canons,
+            controls=controls, holds={}))
+
+    def test_relay_on_a_stopped_or_held_host_is_not_an_available_relay(self):
+        canons = [_canon(("composer", ["composition"], ["integrate"]))]
+        rows = [
+            {"name": "composer", "host": "AG1",
+             "admitted_hosts": ["AG1", "AG3"],
+             "roles": ["composition"], "capabilities": ["integrate"]},
+            {"name": "composer", "host": "AG3",
+             "admitted_hosts": ["AG1", "AG3"],
+             "roles": ["composition"], "capabilities": ["integrate"]},
+        ]
+        controls = {"AG1": {"host": "AG1", "mode": "available"},
+                    "AG3": {"host": "AG3", "mode": "draining"}}
+        self.assertIsNotNone(host_release.unique_capacity_drain_blocker(
+            None, "AG1", listing=rows, canons=canons,
+            controls=controls, holds={}))
+        controls["AG3"] = {"host": "AG3", "mode": "available"}
+        self.assertIsNotNone(host_release.unique_capacity_drain_blocker(
+            None, "AG1", listing=rows, canons=canons,
+            controls=controls, holds={"AG3": {"reason": "hold"}}))
+        self.assertIsNone(host_release.unique_capacity_drain_blocker(
+            None, "AG1", listing=rows, canons=canons,
+            controls=controls, holds={}))
+
+    def test_idle_holder_of_an_incidental_unique_token_does_not_block_burst_drain(self):
+        # auditeur #11710 : release-notes=mty-nxl-rel-01 (AG3) ou bureau=bureau
+        # libres ne doivent pas empêcher le retrait d'un hôte burst au repos.
+        canons = [_canon(("rel", ["release-notes"], ["read"]),
+                         ("impl", ["implementation"], ["read"]))]
+        listing = [{"name": "rel", "host": "AG3",
+                    "admitted_hosts": ["AG3"],
+                    "roles": ["release-notes"], "capabilities": ["read"],
+                    "actionable_lots": 0}]
+        controls = {"AG3": {"host": "AG3", "mode": "available"}}
+        self.assertIsNone(host_release.unique_capacity_drain_blocker(
+            None, "AG3", listing=listing, canons=canons,
+            controls=controls, holds={}))
+
+    def test_due_work_of_an_incidental_unique_holder_holds_the_drain(self):
+        canons = [_canon(("rel", ["release-notes"], ["read"]),
+                         ("impl", ["implementation"], ["read"]))]
+        listing = [{"name": "rel", "host": "AG3",
+                    "admitted_hosts": ["AG3"],
+                    "roles": ["release-notes"], "capabilities": ["read"],
+                    "actionable_lots": 1}]
+        controls = {"AG3": {"host": "AG3", "mode": "available"}}
+        reason = host_release.unique_capacity_drain_blocker(
+            None, "AG3", listing=listing, canons=canons,
+            controls=controls, holds={})
+        self.assertTrue(reason.startswith(
+            host_release.UNIQUE_CAPACITY_BLOCKED_PREFIX))
+        self.assertIn("release-notes=rel", reason)
+
+    def test_auto_drain_due_for_burst_with_an_idle_unique_holder(self):
+        canons = [_canon(("rel", ["release-notes"], ["read"]),
+                         ("impl", ["implementation"], ["read"]))]
+        listing = [{"name": "rel", "host": "AG3",
+                    "admitted_hosts": ["AG3"],
+                    "roles": ["release-notes"], "capabilities": ["read"],
+                    "actionable_lots": 0}]
+        footprint = dict(state="idle", capacity="burst", baseline_guard=False,
+                         unknown=[], runs=0, runs_source="host measure",
+                         idle_since=0.0, idle_after_s=60.0)
+        cfg = SimpleNamespace(idle_after_s=60.0, host_release_settle=60.0)
+        with mock.patch.object(host_release, "_fresh_reading",
+                               return_value={"sampled_ts": 1000.0}), \
+                mock.patch.object(host_release.host_idle, "snapshot",
+                                  return_value={"AG3": footprint}), \
+                mock.patch.object(host_release, "governance_drain_blocker",
+                                  return_value=None):
+            self.assertTrue(host_release._auto_drain_due(
+                cfg, None, canons, "AG3", hook="hook", control=None,
+                listing=listing, holds={}, now=1010.0,
+                controls={"AG3": {"host": "AG3", "mode": "available"}}))
 
     def test_without_canon_agent_cards_no_token_is_declared_unique(self):
         # test fixtures write registry projections without any canon card
