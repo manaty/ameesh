@@ -223,6 +223,12 @@ FORGE_CHECKS_KEY = "forge_checks"
 #: le projet suivi), au PREMIER niveau de `extensions.ameesh` ; lus par
 #: `auditor_weekly`, jamais un nom de client en dur dans le dépôt (§7).
 WEEKLY_REPORT_KEY = "weekly_report"
+#: #11795 : version d'ameesh exigée par le mesh, au PREMIER niveau de
+#: `extensions.ameesh` de federation.yaml — un spécificateur PEP 440
+#: (`>=2.66`). Un exécuteur dont le paquet installé ne le satisfait pas
+#: refuse toute attribution, avec un motif visible ; absent = comportement
+#: actuel (aucun refus).
+REQUIRES_AMEESH_KEY = "requires_ameesh"
 #: L243 (#468) : un segment de nom est en minuscules, 2 à 6 caractères.
 #: `\Z` (et non `$`) : `$` accepte une fin de ligne, donc `"mty\n"` passerait
 #: et engendrerait un nom invalide.
@@ -1804,6 +1810,12 @@ class Canon:
     #: L243 (#468) : nommage par défaut des nouveaux agents
     #: (`extensions.ameesh.naming`) ; None = aucune convention déclarée.
     naming: "Naming | None" = None
+    #: #11795 : spécificateur PEP 440 exigé par le canon
+    #: (`extensions.ameesh.requires_ameesh`) ; "" = aucune exigence déclarée.
+    requires_ameesh: str = ""
+    #: #11795 : problème de lecture de `requires_ameesh` ("" si absent ou
+    #: valide) — un canon qui le déclare illisible ne peut être satisfait.
+    requires_ameesh_error: str = ""
     #: L243 (#468) : révision DEMANDÉE au chargement (`--ref`, `ref` de
     #: l'entrée `canons`, branche du manifeste). Renseignée même quand le canon
     #: n'a pas pu être lu : le refus d'un canon illisible doit nommer la ref à
@@ -2032,7 +2044,8 @@ class Canon:
             "applications": [a.to_dict() for a in self.applications],
             "federation": {"id": (self.federation or {}).get("id"),
                            "roles": self.roles, "review_policies": self.review_policies,
-                           "naming": self.naming.to_dict() if self.naming else None},
+                           "naming": self.naming.to_dict() if self.naming else None,
+                           "requires_ameesh": self.requires_ameesh or None},
             # L43 (0031) : périmètre ameesh par membre, fiches ignorées hors périmètre
             "ameesh_scope": {member: list(dirs) for member, dirs in sorted(self.scopes.items())},
             "ameesh_scope_unread": sorted(self.scope_unread),
@@ -4071,6 +4084,28 @@ def _relative_ok(path: str) -> bool:
     return norm != ".." and not norm.startswith(".." + os.sep)
 
 
+def parse_requires_ameesh(value: Any) -> tuple[str, str | None]:
+    """#11795 : `(spécificateur normalisé, problème)` d'un `requires_ameesh`.
+
+    Un spécificateur PEP 440 non vide (`>=2.66`, `>=2.66,<3`, `~=2.66`,
+    `==2.66.*`). Toute autre valeur — `null`, nombre, vide, syntaxe invalide —
+    est un problème : le canon est illisible, pas « sans exigence ».
+    """
+    if not isinstance(value, str):
+        return "", "a PEP 440 specifier string is expected"
+    text = value.strip()
+    if not text:
+        return "", "empty PEP 440 specifier"
+    from . import pep440
+    try:
+        spec = pep440.SpecifierSet(text)
+    except pep440.InvalidSpecifier as exc:
+        return "", str(exc)
+    if not spec.specifiers:
+        return "", "empty PEP 440 specifier"
+    return str(spec), None
+
+
 def parse_scope(value: Any) -> tuple[list[str] | None, str | None]:
     """(dossiers, problème) d'un `ameesh.scope` (L43, 0031).
 
@@ -4629,6 +4664,8 @@ class _Loader:
             self._members(manifest, root)
             self._scopes(manifest, root)
             self._naming(manifest, root)
+        if self.canon.federation is not None:
+            self._requires_ameesh(self.canon.federation, root)
         self.canon.readable = True
         self._read_fiches()
         if self.canon.untrusted:
@@ -4861,6 +4898,7 @@ class _Loader:
                 allowed.add(STANDING_APPROVALS_KEY)  # #7629 : plafond des grants
                 allowed.add(FORGE_CHECKS_KEY)  # #6832/#11356 : checks requis de la forge
                 allowed.add(WEEKLY_REPORT_KEY)  # #11707 : relevé du lundi
+                allowed.add(REQUIRES_AMEESH_KEY)  # #11795 : version requise du paquet
             for unknown in sorted(set(map(str, raw)) - allowed):
                 self.add("ameesh-key-unknown", WARNING,
                          "`%s.%s`: unknown key (ignored)" % (label, unknown), **where)
@@ -4893,6 +4931,26 @@ class _Loader:
                      member=root.member, path="federation.yaml")
             return
         self.canon.naming = naming
+
+    def _requires_ameesh(self, manifest: dict, root: Source) -> None:
+        """#11795 : `extensions.ameesh.requires_ameesh` au premier niveau de la
+        fédération — un spécificateur PEP 440 (`>=2.66`). Absent : aucune
+        exigence, comportement actuel. Illisible : erreur (`canon check`) et
+        aucun exécuteur ne pourra s'en dire satisfait (fail closed)."""
+        ext = (manifest.get("extensions") or {}) if isinstance(manifest, dict) else {}
+        ext = ext.get(SCOPE_KEY) if isinstance(ext, dict) else None
+        if not isinstance(ext, dict) or REQUIRES_AMEESH_KEY not in ext:
+            return
+        spec, problem = parse_requires_ameesh(ext.get(REQUIRES_AMEESH_KEY))
+        if problem:
+            self.canon.requires_ameesh_error = problem
+            self.add("requires-ameesh-invalid", ERROR,
+                     "`extensions.%s.%s`: %s — no executor can satisfy the "
+                     "requirement, attribution is refused"
+                     % (SCOPE_KEY, REQUIRES_AMEESH_KEY, problem),
+                     member=root.member, path="federation.yaml")
+            return
+        self.canon.requires_ameesh = spec
 
     def _scope_missing(self, source: Source, present: Iterable[str]) -> bool:
         """Un dossier du périmètre absent de la source : erreur, membre non lu."""

@@ -190,6 +190,20 @@ def cmd_prices(cfg: Config, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_capabilities(cfg: Config, args: argparse.Namespace) -> int:
+    """#11795 : identité et capacités publiées du paquet, sans base."""
+    from . import capabilities
+    document = capabilities.document()
+    if args.json:
+        print(json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False))
+        return 0
+    print("CAPABILITIES  ameesh %s  sha %s" % (
+        document["version"], document["sha"] or "unknown"))
+    print("  capabilities: %s" % ", ".join(document["capabilities"]))
+    print("  schemas: %s" % ", ".join(document["schemas"]))
+    return 0
+
+
 def _fmt_age(seconds: float) -> str:
     seconds = max(0, int(seconds))
     if seconds < 60:
@@ -6169,6 +6183,14 @@ def build_parser(vocabulary=None, only: str | None = None) -> argparse.ArgumentP
     p_prices.add_argument("--json", action="store_true",
                           help="ameesh-prices/1 document")
     p_prices.set_defaults(func=cmd_prices)
+    # #11795 : identité et capacités publiées du paquet, sans base
+    p_capabilities = sub.add_parser(
+        "capabilities",
+        help="installed package version, commit, capabilities and published "
+             "schemas (read-only; #11795)")
+    p_capabilities.add_argument("--json", action="store_true",
+                                help="ameesh-capabilities/1 document")
+    p_capabilities.set_defaults(func=cmd_capabilities)
     # L131 : suites lourdes plafonnées par hôte
     from . import heavy as heavy_mod
     heavy_mod.add_parser(sub)

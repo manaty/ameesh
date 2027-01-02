@@ -540,8 +540,9 @@ def local_take(db, cfg, agents, settings, *, dry_run: bool = False, alerts=None,
     passe aussi l'alerte `balance_low` du moment (#754, owner 13/10).
 
     `settings` porte `idle_s`/`max_per_hour`/`lot_idle_s`/`lot_max_per_hour` ;
-    `kw` surcharge les autres réglages d'`auto_take` (tests, diagnostic). Rend
-    les prises faites ; l'appelant isole la panne éventuelle.
+    `kw` surcharge les autres réglages d'`auto_take` (tests, diagnostic,
+    `refusals` pour le motif de refus #11795). Rend les prises faites ;
+    l'appelant isole la panne éventuelle.
     """
     from . import backlog, planned_waits
     names = {str(name) for name in (agents or ()) if name}
@@ -16840,8 +16841,25 @@ class Runner:
             alerts.append({"type": "balance_low", "unreadable": True})
             log_async("auto-take: balance unreadable (%s); token agents held"
                       % type(exc).__name__)
+        refusals = []
         taken = local_take(self.db, self.cfg, names, self.take,
-                           dry_run=self.dry_run, alerts=alerts)
+                           dry_run=self.dry_run, alerts=alerts,
+                           refusals=refusals)
+        if refusals:
+            # #11795 : motif visible une fois par changement (pas une ligne
+            # par minute), et retour explicite quand le canon redevient
+            # compatible.
+            message = ("auto-take refused: %s"
+                       % refusals[0].get("detail", "version incompatible"))
+            if message != getattr(self, "_take_refusal_message", ""):
+                log_async(message)
+                self._take_refusal_message = message
+            return taken
+        previous = getattr(self, "_take_refusal_message", "")
+        if isinstance(previous, str) and previous:
+            log_async("auto-take allowed: installed ameesh satisfies "
+                      "canon requires_ameesh")
+            self._take_refusal_message = ""
         for take in taken:
             log_async("auto-take: %s takes lot #%s (%s)" % (
                 take.get("agent"), (take.get("item") or {}).get("id"), take.get("kind")))
