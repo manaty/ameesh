@@ -34,6 +34,7 @@ after [home#52](https://github.com/manaty/home/pull/52) merges.
 - [Versionnement pour agents : dépendances explicites et attestation par changement](versionnement-agents.md)
 - [Talking to the outside: other meshes, off-mesh agents and humans](hors-mesh.md)
 - [Meshes consommateurs : API versionnée de planification multi-hôte](meshes-consommateurs.md)
+- [Negotiated sharing of a machine between meshes](partage-machines.md)
 - [Reusing green parts across a packet recomposition](reutilisation-parts.md)
 
 The `tests.test_l1124_explorations` guard checks the cards and the local
