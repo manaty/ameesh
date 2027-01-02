@@ -163,10 +163,16 @@ class ReleaseAuthorityTest(PgTestCase):
         # Only the two exact signer-owner.sh forms denote the option: no loose
         # prefix, no extra explanation, no foreign/case-altered mention.
         cases = ('apply — saisi par le bureau',
-                 'apply, mais seulement après la revue',
                  'apply — Réponse de l\'owner relayée par le bureau, source x',
                  'apply — réponse de l\'owner relayée par le bureau, source ' + 'x' * 201)
         for text in cases:
+            with self.subTest(text=text):
+                view = self.another_view()
+                with self.assertRaisesRegex(decisions.DecisionError, 'utiliser l.option'):
+                    self.sign_view(view, text)
+                self.assertIsNone(decisions.get(self.db, view['id'])['answer'])
+
+        for text in ('apply, mais seulement après la revue', 'attendre la revue'):
             with self.subTest(text=text):
                 view = self.another_view()
                 signed = self.sign_view(view, text)
