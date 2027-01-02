@@ -46,8 +46,6 @@ FREEZE_LANES = 3
 UNKNOWN_S = 60.0
 #: symboles changés par motif `git grep` (lus par lots, aucun n'est écarté)
 MAX_SYMBOLS = 60
-#: fichiers source changés lus au plus
-MAX_FILES = 40
 DURATIONS_PATH = "tests/parts/durees.json"
 #: journal du lot : une ligne par tête gelée et par issue
 JOURNAL_PREFIX = "callers"
@@ -90,10 +88,25 @@ def _git(repo: str, *args: str, timeout: int = 120):
 
 
 def _dotted(path: str) -> str:
-    """`src/ameesh/x.py` → `ameesh.x` ; hors de `src/`, ``""``."""
-    if not path.startswith("src/") or not path.endswith(".py"):
+    """La clé d'un fichier Python changé que des tests peuvent appeler.
+
+    `src/ameesh/x.py` → `ameesh.x` ; `tests/support.py` → `tests.support`
+    (un module de test `tests/test*.py` n'est pas un appelé) ;
+    `scripts/paquet-auto.py` → le chemin lui-même : un script se charge par
+    son fichier (`importlib`), jamais par un import (B mty-amh-qa-01 sur
+    e8848c2ee). Ailleurs, ``""``."""
+    if not path.endswith(".py"):
         return ""
-    parts = [p for p in path[len("src/"):-3].split("/") if p]
+    if path.startswith("scripts/") and "/" not in path[len("scripts/"):]:
+        return path
+    if path.startswith("tests/") and "/" not in path[len("tests/"):] \
+            and not os.path.basename(path).startswith("test"):
+        stem = path[:-3]
+    elif path.startswith("src/"):
+        stem = path[len("src/"):-3]
+    else:
+        return ""
+    parts = [p for p in stem.split("/") if p]
     if parts and parts[-1] == "__init__":
         parts.pop()
     if not parts or not all(re.fullmatch(r"[A-Za-z_]\w*", p) for p in parts):
@@ -106,6 +119,10 @@ def _innermost(source: str, spans) -> set[str]:
     définitions qu'elle recoupe et qui sont entièrement dedans, ou dont aucune
     définition intérieure n'est recoupée (une méthode changée nomme la
     méthode, jamais sa classe ; un fichier neuf nomme toutes ses fonctions).
+    Chaque fonction englobante est nommée aussi : un changement dans `emit`
+    imbriquée dans `run` nomme `run` (B mty-amh-impl-11 et mty-amh-qa-01 sur
+    e8848c2ee) ; la classe englobante d'une méthode, elle, ne l'est pas
+    (`Runner` désignait 266 tests pour #11716).
     Une méthode « dunder » (`__init__`, `__call__`…) ne s'appelle pas par son
     nom : elle nomme sa classe (`Classe(`), B mty-amh-impl-11 sur bb1d021a9."""
     try:
@@ -124,11 +141,23 @@ def _innermost(source: str, spans) -> set[str]:
                 yield child
 
     owner: dict[int, str] = {}
+    parent: dict[int, ast.AST] = {}
     for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parent[id(child)] = node
         if isinstance(node, ast.ClassDef):
             for child in node.body:
                 if isinstance(child, kinds):
                     owner[id(child)] = node.name
+
+    def enclosing(node):
+        """Les fonctions qui contiennent `node`, jusqu'au module."""
+        up = parent.get(id(node))
+        while up is not None:
+            if isinstance(up, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                yield up
+            up = parent.get(id(up))
+
     out: set[str] = set()
     nodes = [node for node in ast.walk(tree) if isinstance(node, kinds)]
     for first, last in spans:
@@ -140,11 +169,12 @@ def _innermost(source: str, spans) -> set[str]:
             if inside or not any(
                     bounds(child)[0] <= last and first <= bounds(child)[1]
                     for child in inner(node)):
-                name = node.name
-                if name.startswith("__") and name.endswith("__"):
-                    name = owner.get(id(node), "")
-                if name:
-                    out.add(name)
+                for hit in (node, *enclosing(node)):
+                    name = hit.name
+                    if name.startswith("__") and name.endswith("__"):
+                        name = owner.get(id(hit), "")
+                    if name:
+                        out.add(name)
     return out
 
 
@@ -157,7 +187,8 @@ def changed_symbols(repo: str, base: str, head: str) -> dict[str, set[str]]:
     mty-amh-impl-11 sur bb1d021a9). Lecture impossible : `{}`.
     """
     proc = _git(repo, "diff", "-U0", "--no-color", "--no-renames",
-                "--no-ext-diff", base, head, "--", "src/")
+                "--no-ext-diff", base, head, "--", "src/", "scripts/",
+                "tests/")
     if proc.returncode:
         return {}
     added: dict[str, list] = {}
@@ -182,7 +213,7 @@ def changed_symbols(repo: str, base: str, head: str) -> dict[str, set[str]]:
                 (old, old + gone - 1))
     out: dict[str, set[str]] = {}
     for where, spans_of in ((head, added), (base, removed)):
-        for name in sorted(spans_of)[:MAX_FILES]:
+        for name in sorted(spans_of):
             shown = _git(repo, "show", "%s:%s" % (where, name))
             if shown.returncode:
                 continue
@@ -227,6 +258,21 @@ def _imports_directly(lines, module: str) -> bool:
                                 for n in match.group(1).split(",")}:
             return True
     return False
+
+
+def _script_loaders(repo: str, head: str, scripts) -> dict[str, set[str]]:
+    """`{scripts/x.py: {modules de test}}` : les tests qui nomment le fichier
+    du script (`scripts/x.py` se charge par son chemin, `importlib`)."""
+    out: dict[str, set[str]] = {}
+    for script in sorted(set(scripts)):
+        proc = _git(repo, "grep", "-l", "-F", "-e", os.path.basename(script),
+                    head, "--", "tests/test*.py")
+        if proc.returncode not in (0, 1):
+            raise OSError("git grep %s : rc %s" % (script, proc.returncode))
+        out[script] = {os.path.basename(line.split(":", 1)[-1])[:-3]
+                       for line in proc.stdout.splitlines()
+                       if line.endswith(".py")}
+    return out
 
 
 def _call_hits(repo: str, head: str, names) -> dict[str, dict[str, int]]:
@@ -290,6 +336,9 @@ def select(repo: str, base: str, head: str, *, budget: float,
             return selection
         hits = _call_hits(repo, head, set().union(*symbols.values()))
         imports = _import_lines(repo, head) if hits else {}
+        loaders = (_script_loaders(repo, head, [m for m in symbols
+                                                if m.startswith("scripts/")])
+                   if hits else {})
     except (OSError, subprocess.SubprocessError):
         return selection
     selection.symbols = {module: sorted(names)
@@ -301,7 +350,10 @@ def select(repo: str, base: str, head: str, *, budget: float,
             continue
         for module, wanted in symbols.items():
             here = sum(counts.get(symbol, 0) for symbol in wanted)
-            if here and _imports_directly(imports.get(name, ()), module):
+            if not here:
+                continue
+            if name in loaders.get(module, ()) if module.startswith("scripts/") \
+                    else _imports_directly(imports.get(name, ()), module):
                 calls[name] = max(here, calls.get(name, 0))
     if timings is None:
         timings = durations(repo, head)

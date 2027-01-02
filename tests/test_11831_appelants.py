@@ -198,6 +198,62 @@ class SelectTest(unittest.TestCase):
         self.assertEqual(len(chosen.symbols["pkg.beaucoup"]), 130)
         self.assertEqual(chosen.all, ["test_derniere"])
 
+    def test_fonction_imbriquee_nomme_aussi_la_fonction_englobante(self) -> None:
+        # B mty-amh-impl-11 et mty-amh-qa-01 (e8848c2ee) : un hunk dans
+        # `emit`, imbriquée dans `lancer`, ne nommait que `emit`.
+        repo = Repo(self)
+        source = textwrap.dedent('''\
+            def lancer():
+                def emit(x):
+                    return x
+
+                return emit(1)
+            ''')
+        repo.write("src/pkg/role.py", source)
+        repo.write("tests/test_lancer.py", "from pkg import role\n\nrole.lancer()\n")
+        base = repo.commit("role")
+        repo.write("src/pkg/role.py", source.replace("return x", "return x + 1"))
+        head = repo.commit("emit change")
+        chosen = callers.select(str(repo.path), base, head, budget=1000)
+        self.assertEqual(chosen.symbols, {"pkg.role": ["emit", "lancer"]})
+        self.assertEqual(chosen.all, ["test_lancer"])
+
+    def test_appelant_d_une_fonction_de_script(self) -> None:
+        # B mty-amh-qa-01 (e8848c2ee) : la lecture ne prenait que src/ ;
+        # les tests qui chargent scripts/paquet-auto.py n'étaient pas vus.
+        repo = Repo(self)
+        source = "def check_local_tests():\n    return 1\n"
+        repo.write("scripts/outil-paquet.py", source)
+        repo.write("tests/test_outil.py", textwrap.dedent('''\
+            import importlib.util
+            spec = importlib.util.spec_from_file_location(
+                "outil", "scripts/outil-paquet.py")
+            outil = importlib.util.module_from_spec(spec)
+            outil.check_local_tests()
+            '''))
+        repo.write("tests/test_sans_script.py", "check_local_tests()\n")
+        base = repo.commit("script")
+        repo.write("scripts/outil-paquet.py", source.replace("1", "2"))
+        head = repo.commit("script change")
+        chosen = callers.select(str(repo.path), base, head, budget=1000)
+        self.assertEqual(chosen.symbols,
+                         {"scripts/outil-paquet.py": ["check_local_tests"]})
+        self.assertEqual(chosen.all, ["test_outil"])
+
+    def test_plus_de_quarante_fichiers_aucun_n_est_ecarte(self) -> None:
+        # B mty-amh-qa-01 (e8848c2ee) : coupe silencieuse à 40 fichiers.
+        repo = Repo(self)
+        for index in range(45):
+            repo.write("src/pkg/m%02d.py" % index, "def f%02d():\n    return 0\n" % index)
+        repo.write("tests/test_dernier.py", "from pkg import m44\n\nm44.f44()\n")
+        base = repo.commit("45 fichiers")
+        for index in range(45):
+            repo.write("src/pkg/m%02d.py" % index, "def f%02d():\n    return 1\n" % index)
+        head = repo.commit("tous changent")
+        chosen = callers.select(str(repo.path), base, head, budget=1000)
+        self.assertEqual(len(chosen.symbols), 45)
+        self.assertEqual(chosen.all, ["test_dernier"])
+
     def test_lecture_impossible_rend_une_selection_vide(self) -> None:
         chosen = callers.select("/nonexistent", "a", "b", budget=100)
         self.assertEqual((chosen.callers, chosen.over), ([], []))
