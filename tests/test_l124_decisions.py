@@ -414,11 +414,12 @@ class ReponseTest(_Base):
                       relais_a + "session1\nmais attendre lundi",
                       "a — Réponse de l'owner relayée par le bureau, source x"):
             self.assertIsNone(decisions.match_option(first, texte), texte)
-        # le texte hors contrat reste libre, et entier
+        # Une mention conditionnelle commençant par une option est refusée.
         conditionnel = relais_a + "session1, mais attendre lundi"
         third = self.ask()
-        answer = self.answer(third["id"], conditionnel)["decision"]["answer"]
-        self.assertEqual((answer["option"], answer["text"]), (None, conditionnel))
+        with self.assertRaisesRegex(decisions.DecisionError, "utiliser l.option"):
+            self.answer(third["id"], conditionnel)
+        self.assertIsNone(decisions.get(self.db, third["id"])["answer"])
 
     def test_seul_l_humain_vise(self):
         view = self.ask()

@@ -530,14 +530,22 @@ class SignedChannelRefusalTest(Fixture,support.PgTestCase):
 
     def test_foreign_or_free_mention_never_authorizes_the_channels(self):
         cases=('install — saisi par le bureau',
-               'install, mais seulement après la revue',
                'install — Réponse de l\'owner relayée par le bureau, source x',
                'install — réponse de l\'owner relayée par le bureau, source -x')
         for text in cases:
             with self.subTest(text=text):
                 view=self.ask(channels.question(self.operation,self.bundle,expires_at=int(self.now)+600),
                               channels.OPTIONS)
+                with self.assertRaisesRegex(decisions.DecisionError, "utiliser l.option"):
+                    self.sign(view,text)
+                self.assertIsNone(decisions.get(self.db,view['id'])['answer'])
+
+        for text in ('install, mais seulement après la revue', 'attendre la revue'):
+            with self.subTest(text=text):
+                view=self.ask(channels.question(self.operation,self.bundle,expires_at=int(self.now)+600),
+                              channels.OPTIONS)
                 self.sign(view,text)
+                self.assertIsNone(decisions.get(self.db,view['id'])['answer']['option'])
                 self.assert_refused(view['id'],self.signed(view=view))
 
     def test_revoked_owner_key_refuses_install_and_rollback(self):
