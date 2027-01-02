@@ -96,7 +96,8 @@ makes those caps hold.
 **Hierarchy.** Capacity is split top-down, and each level bounds the next:
 
 1. the machine;
-2. the owner's own use of the machine, which always comes first
+2. the owner's own use of the machine, which comes first in this order:
+   the guests give way to it, within the limits listed below
    (principle 1 of the contract). On `pc-smichea` and on the HP, "the
    application" is the owner at the keyboard;
 3. the lendable capacity `L(t)`, which the guard computes from the owner's
@@ -166,9 +167,9 @@ guard, and the note does not hide them:
 | a guest asks for its guarantee and does not measure it after `T_cpu` or `T_mem`, while another guest is above its own `G` | it goes up one tier on that borrower, up to stopping it | `guarantee_unmet`, cause `guest`, in the register |
 | same shortfall, while no guest is above its `G` | the shortfall comes from outside the hierarchy: the guard lowers `L(t)` and recomputes every `G`, and never punishes a guest that is not over its share | `guarantee_unmet`, cause `owner` or `system` |
 | the borrower does not acknowledge `drained` by its deadline | stop (contract, tier 4); an OOM kill, if there is one, stays in the borrower's slice | `reclaim_forced` |
-| the owner's use crosses a `reclaim` threshold | every guest goes down the tiers at once (reduce, then drain, then stop), whatever its guarantee | the contract's reason (`app_memory`, `app_cpu`, …) |
+| the owner's use crosses a `reclaim` threshold | every guest goes down the tiers at once (reduce, then drain, then stop), whatever its guarantee | each crossing: `owner_threshold_crossed`, with the threshold, the measured value, its duration and the tier reached, plus the contract's reason (`app_memory`, `app_cpu`, …) in each guest's state |
 | the guard dies, or its state is stale | every guest closes by default (contract, principle 4) | nothing new: each guest already logs a closed gate |
-| the same guest misses its objective again and again over the charter's window | nothing more automatic | a signal to the machine's responsible human, through each mesh's channel |
+| the same guest misses its objective, or the owner's threshold is crossed, again and again over the charter's window | nothing more automatic | a signal to the machine's responsible human, through each mesh's channel |
 
 A single missed objective is never escalated to a human: it is recorded,
 and the guard keeps acting.
@@ -196,7 +197,7 @@ fails, the expected result is the recorded entry of the failure table.
 |---|---|---|---|
 | S1 | `L` = 6 CPU, `g` = 2 / 2, A idle, B uses 5 on a loan | A asks for 2 CPU | B's `cpu.max` falls to at most 4 at the next decision; A measures at least 2 CPU within `T_cpu`, or the register shows `guarantee_unmet` with its cause |
 | S2 | `L` = 20 GiB, `g` = 6 / 6, B holds 16 GiB (10 on loan) | A asks for its 6 GiB | B's cap becomes 14 GiB, so 2 GiB must come back: B gets `draining` (reason `reclaimed`), then is stopped if it has not drained by its deadline; within `T_mem`, B measures at most 14 GiB and A allocates 6 GiB, or the register shows `guarantee_unmet` or `reclaim_forced`; no OOM kill outside B's slice |
-| S3 | `L` = 20 GiB, `g` = 6 / 6, A and B at 6 GiB each, B also holds 4 GiB on loan | the owner's use brings `L` down to 8 GiB | B's loan ends first; then `G` = 4 / 4, and both guests are brought down to 4 GiB by the tiers; the owner's use never crosses a `reclaim` threshold because of a guest |
+| S3 | `L` = 20 GiB, `g` = 6 / 6, A and B at 6 GiB each, B also holds 4 GiB on loan | the owner's use brings `L` down to 8 GiB | B's loan ends first; then `G` = 4 / 4, and both guests are brought down to 4 GiB by the tiers; if the owner's use crosses a `reclaim` threshold while the guests still hold more than the new `L`, the crossing is recorded (`owner_threshold_crossed`), and every guest goes down the tiers until the guests together measure at most `L`; the objective is that this happens within `T_mem`, and that the owner measures the thresholds again at the next 60 s decision once the guests are at or below `L`. The crossing is not excluded: the measure lags, reclaim costs I/O to the owner too, and draining takes `drain_seconds` |
 | S4 | both guests active | owner pause, or battery below the threshold | every guest is `draining`, then `stopped`; reservations falling in the pause lapse (section 9) |
 | S5 | A at its guarantee, B holds a `normal` reservation above its own | A books an `incident` reservation, within its allowance | B's reservation is cut back and A's incident capacity is granted, within the objectives; past the allowance, A's request is treated as `normal` |
 | S6 | a guest, under its own identity | tries to raise its `cpu.max` or `memory.max`, or to read the other guest's gate or files | refused (`ProtectControlGroups`, permissions of the gate directories, `ProtectProc=invisible`) |
