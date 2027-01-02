@@ -166,6 +166,10 @@ class ProjectLifecycleTest(PgTestCase):
                 tx.execute("GRANT USAGE ON SCHEMA %s TO %s" % (schema, role))
                 tx.execute("GRANT SELECT, UPDATE(id) ON roadmap_projects TO %s" % role)
                 tx.execute("GRANT SELECT, INSERT ON roadmap_project_events TO %s" % role)
+                # #11801 : la validation d'un jalon lit les liens ouverts et
+                # l'historique des définitions pour l'écart de périmètre.
+                tx.execute("GRANT SELECT ON roadmap_project_link_events,"
+                           " roadmap_project_revisions TO %s" % role)
                 tx.execute("SET LOCAL ROLE %s" % role)
                 options = dict(source=self.source, revision=self.rev)
                 day = {"date": "2026-12-10", "proof": self.proof}

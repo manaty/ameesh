@@ -38,6 +38,15 @@
     "data":{"target_kind":"lot","target_id":123,"relation":"contribution","milestone":"field-trial"}}
    ```
 
+   Each path and link exposes `attached_revision`, the card revision recorded when it was attached, and `scope_gap`, the contract fields (`outcome`, `acceptance_criterion`, `first_milestone`, `target`) that differ from the current card revision. When a card is rewritten with a changed contract, the affected lot stays visible and its gap is listed; `observe` and `deliver` are refused until the link is explicitly re-attached to the current revision with a reason. A card rewrite that leaves those contract fields unchanged produces no gap and does not block validation. Re-attach with the same target and relation, a new decision ID and a top-level `reason`; replaying the same decision returns the same receipt, while changing the reason is a conflict. Re-attachment preserves the link's milestone (omit `milestone` to keep it, or repeat the same ID; a different one is refused) and its verification authority: a human re-attachment keeps a verified link verified, an agent re-attachment stays a proposal, and an agent cannot re-attach a verified link.
+
+   ```json
+   {"schema":"ameesh-project-decision/1","operation":"attach","decision_id":"reattach-124",
+    "revision":"<definition.revision>","expected_version":1,
+    "reason":"Accept the revised acceptance criterion",
+    "data":{"target_kind":"lot","target_id":123,"relation":"contribution"}}
+   ```
+
    A Project card may name a bound agent in `delegates.dates`. That agent records `milestone`, `accept-target` or `revise-forecast` with a top-level `approval` instead of an owner signature, and may `designate` the next or delivery milestone to a milestone it created itself (never to null, #9896):
 
    ```json

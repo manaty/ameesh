@@ -22,7 +22,7 @@ _DEFAULT_CANON = """
 
 _EVENT_COLUMNS = """
 e.project_id, e.version, e.request_id, e.revision, e.action, e.relation, e.actor, e.verification, e.binding_id,
-e.signed_decision, e.signed_by, e.milestone, e.approval, e.delegated,
+e.signed_decision, e.signed_by, e.milestone, e.reason, e.approval, e.delegated,
 CASE WHEN e.lot_id IS NULL THEN 'package' ELSE 'lot' END AS target_kind,
 coalesce(to_jsonb(e.lot_id), to_jsonb(e.package_id)) AS target_id,
 to_char(e.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS recorded_at
@@ -92,7 +92,7 @@ def attached_canons(db, project_id, relation, lot_id, package_id):
 
 def latest_state(db, project_id, relation, lot_id, package_id, canon):
     rows = db.query("""SELECT project_id, version, revision, action, verification, actor, relation,
-               lot_id, package_id, package_canon, milestone, approval, delegated
+               lot_id, package_id, package_canon, milestone, reason, approval, delegated
           FROM roadmap_project_link_events
         WHERE project_id=%s AND relation=%s AND lot_id IS NOT DISTINCT FROM %s::bigint
           AND package_id IS NOT DISTINCT FROM %s::text AND package_canon IS NOT DISTINCT FROM %s::text
@@ -102,16 +102,16 @@ def latest_state(db, project_id, relation, lot_id, package_id, canon):
 
 def append(db, project_id, version, request_id, revision, action, relation,
            lot_id, package_id, canon, actor, verification, binding_id, signed_decision=None,
-           milestone=None, approval=None, delegated=False):
+           milestone=None, approval=None, delegated=False, reason=None):
     return db.query("""
         INSERT INTO roadmap_project_link_events AS e
                (project_id, version, request_id, revision, action, relation,
                 lot_id, package_id, package_canon, actor, verification, binding_id, signed_decision,
-                milestone, approval, delegated, authority_version)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, 1)
+                milestone, reason, approval, delegated, authority_version)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, 1)
         RETURNING """ + _EVENT_COLUMNS,
         (project_id, version, request_id, revision, action, relation, lot_id, package_id, canon, actor, verification, binding_id,
-         signed_decision, milestone, json.dumps(approval) if approval is not None else None,
+         signed_decision, milestone, reason, json.dumps(approval) if approval is not None else None,
          delegated))[0]
 
 
@@ -137,34 +137,36 @@ def work_rows(db, project_ids, *, active_only, lot_id=None):
         ), latest AS (
             SELECT DISTINCT ON (e.project_id, e.lot_id, e.package_id, e.package_canon, e.relation)
                    e.project_id, e.lot_id, e.package_id, e.package_canon, e.relation, e.action, e.verification,
-                   e.milestone
+                   e.milestone, e.revision
               FROM roadmap_project_link_events e JOIN projects p ON p.id = e.project_id
              ORDER BY e.project_id, e.lot_id, e.package_id, e.package_canon, e.relation, e.version DESC
         ), links AS (
             SELECT e.project_id, e.lot_id, e.package_id, e.package_canon, e.relation, e.verification,
-                   e.milestone, w.title, w.state, k.kind AS package_kind, k.canon AS anchor_canon
+                   e.milestone, e.revision, w.title, w.state, k.kind AS package_kind, k.canon AS anchor_canon
               FROM latest e
               LEFT JOIN work_items w ON w.id = e.lot_id
               LEFT JOIN work_packages k ON k.id = e.package_id
                     AND coalesce(k.canon, (SELECT id FROM default_canon))
                         IS NOT DISTINCT FROM e.package_canon
              WHERE e.action IN ('attach', 'verify') AND (w.id IS NOT NULL OR k.present)
-        ), packages(project_id, root_id, relation, canon, id, path, verification, milestone) AS (
+        ), packages(project_id, root_id, relation, canon, id, path, verification, milestone,
+                    attached_revision) AS (
             SELECT project_id, package_id, relation, anchor_canon, package_id, ARRAY[package_id], verification,
-                   milestone
+                   milestone, revision
               FROM links WHERE package_id IS NOT NULL
             UNION ALL
             SELECT a.project_id, a.root_id, a.relation, a.canon, k.id, a.path || k.id, a.verification,
-                   a.milestone
+                   a.milestone, a.attached_revision
               FROM packages a JOIN work_packages k ON k.parent = a.id
                AND k.canon IS NOT DISTINCT FROM a.canon AND k.present
              WHERE NOT k.id = ANY(a.path)
         ), result AS (
             SELECT project_id, relation, lot_id AS direct_id, package_id, package_kind,
-                   lot_id, title, state, '[]'::jsonb AS path, verification, milestone FROM links
+                   lot_id, title, state, '[]'::jsonb AS path, verification, milestone, revision AS attached_revision
+              FROM links
             UNION ALL
             SELECT a.project_id, a.relation, NULL::bigint, a.root_id, NULL::text,
-                   w.id, w.title, w.state, to_jsonb(a.path), a.verification, a.milestone
+                   w.id, w.title, w.state, to_jsonb(a.path), a.verification, a.milestone, a.attached_revision
               FROM packages a JOIN work_items w ON w.package_id = a.id
         ), versions AS (
             SELECT e.project_id, max(e.version) AS version
@@ -174,10 +176,23 @@ def work_rows(db, project_ids, *, active_only, lot_id=None):
         SELECT p.id AS project_id, coalesce(v.version, 0) AS version,
                result.relation, result.direct_id, result.package_id, result.package_kind,
                result.lot_id, result.title, result.state, result.path, result.verification,
-               result.milestone
+               result.milestone, result.attached_revision
           FROM projects p LEFT JOIN versions v ON v.project_id = p.id
           LEFT JOIN result ON result.project_id = p.id
         """ + select_lot + """
          ORDER BY p.id, result.lot_id NULLS FIRST, result.package_id NULLS FIRST,
                   result.relation, result.path
     """, params)
+
+
+def open_attachments(db, project_id):
+    """Open explicit attachments of a project with the revision they quote."""
+    rows = db.query("""
+        SELECT DISTINCT ON (lot_id, package_id, package_canon, relation)
+               lot_id, package_id, relation, revision, action, verification, milestone,
+               reason
+          FROM roadmap_project_link_events
+         WHERE project_id = %s
+         ORDER BY lot_id, package_id, package_canon, relation, version DESC
+    """, (project_id,))
+    return [row for row in rows if row["action"] in ("attach", "verify")]

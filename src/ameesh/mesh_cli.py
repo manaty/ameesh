@@ -2360,6 +2360,15 @@ def work_detail(cfg: Config, db, lot_id: int, repo: str | None = None,
         planned = (storage.of(db).roadmap.item_plans([lot_id]) or [{}])[0]
         item["planned"] = {k: planned.get("planned_" + k)
                            for k in ("start", "end", "delivery", "source", "by")}
+        # #11801 : fiches Project rattachées, révision d'attache et écart de
+        # périmètre du contrat. Une base sans la table lue ou sans droit ne
+        # casse pas la fiche.
+        from . import roadmap_project_links
+        try:
+            item["roadmap_projects"] = roadmap_project_links.affected_projects(db, lot_id)
+        except Exception as exc:  # noqa: BLE001 - optional section of work show
+            item["roadmap_projects"] = []
+            item["roadmap_projects_error"] = str(exc)[:200]
         # L157 : durée estimée, réel mesuré, écart ; historique des estimations
         from . import estimates
         delays = item["delays"] or {}
@@ -3425,6 +3434,16 @@ def _cmd_work(cfg: Config, args: argparse.Namespace) -> int:
                     item["planned"]["delivery"] or "—",
                     " (source: %s)" % item["planned"]["source"]
                     if item["planned"].get("source") else ""))
+            for project in item.get("roadmap_projects") or []:
+                for path in project["paths"]:
+                    path_label = (" via " + " > ".join(path["packages"])
+                                  if path.get("packages") else "")
+                    gap = ", ".join(path.get("scope_gap") or []) or "none"
+                    print("roadmap  : %s (%s%s) — attached %s; scope gap: %s" % (
+                        project["project_id"], path["relation"], path_label,
+                        path.get("attached_revision") or "—", gap))
+            if item.get("roadmap_projects_error"):
+                print("roadmap  : unavailable (%s)" % item["roadmap_projects_error"])
             if item.get("wake_ts"):
                 print("wake     : %s (scheduled wake)"
                       % _fmt_moment(float(item["wake_ts"])))
