@@ -248,9 +248,9 @@ def _green_at(db, carrier: int, frozen: str) -> float | None:
             continue
         if not packet_head.same_commit(run.get("head_sha"), frozen):
             continue
-        event = _text(run.get("event")).lower()
-        if event.startswith("pull_request"):
-            continue
+        # Une tête de paquet couverte par sa PR n'a que la suite de la PR
+        # (`pull_request`) : le portier poussé (`paquet`) y finit vert sans
+        # tests. Tous les évènements comptent, comme `held_after_green`.
         workflow = _text(run.get("workflow")) or ""
         key = (int(run.get("run_id") or 0), int(run.get("run_attempt") or 1))
         current = latest.get(workflow)

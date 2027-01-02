@@ -240,6 +240,22 @@ class InspectTest(unittest.TestCase):
         with mock.patch.object(packet_stages.work, "events_noted", return_value=[]):
             self.assertIsNone(packet_stages._auto_merge_blocking(None, 22, {12, 13}))
 
+    def test_green_counts_the_pr_suite_of_a_covered_packet(self):
+        # tête couverte par sa PR : la suite part en `pull_request`, le
+        # portier poussé finit vert sans tests ; le vert est le plus tardif.
+        runs = [{"workflow": "paquet", "head_sha": A, "status": "success",
+                 "run_id": 3, "run_attempt": 1, "concluded_ts": 100.0,
+                 "superseded_by": None, "event": "push"},
+                {"workflow": "tests", "head_sha": A, "status": "success",
+                 "run_id": 4, "run_attempt": 1, "concluded_ts": 900.0,
+                 "superseded_by": None, "event": "pull_request"}]
+        store = types.SimpleNamespace(ci=types.SimpleNamespace(
+            for_lot=lambda lot, limit: runs))
+        with mock.patch("ameesh.storage.of", return_value=store):
+            self.assertEqual(packet_stages._green_at(None, 22, A), 900.0)
+            runs[1] = dict(runs[1], status="failure")
+            self.assertIsNone(packet_stages._green_at(None, 22, A))
+
     def test_not_green_or_stale_freeze_head_do_not_fire_green(self):
         self.ready_rows = []
         self.carriers = {
@@ -266,7 +282,14 @@ class InspectTest(unittest.TestCase):
                   "superseded_by": None, "event": "push"}],
                 [{"workflow": "tests", "head_sha": B, "status": "success",
                   "run_id": 2, "run_attempt": 1, "concluded_ts": self.now - 50,
-                  "superseded_by": None, "event": "push"}]):
+                  "superseded_by": None, "event": "push"}],
+                # portier poussé vert sans tests, suite de la PR en cours
+                [{"workflow": "paquet", "head_sha": A, "status": "success",
+                  "run_id": 3, "run_attempt": 1, "concluded_ts": self.now - 400,
+                  "superseded_by": None, "event": "push"},
+                 {"workflow": "tests", "head_sha": A, "status": "running",
+                  "run_id": 4, "run_attempt": 1, "concluded_ts": None,
+                  "superseded_by": None, "event": "pull_request"}]):
             self.runs = {22: runs}
             store = types.SimpleNamespace(
                 work=types.SimpleNamespace(items=self.rows),
