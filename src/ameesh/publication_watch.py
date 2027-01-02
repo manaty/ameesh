@@ -18,7 +18,11 @@ date : ceux que le composant déclare, et ceux dont une version visée
 ``empreinte:<projet>:publication:<composant>`` (un seul lot ouvert, index
 0492) et la clé durable de la version de la branche (#6090) : tant qu'il est
 ouvert, ou s'il a déjà été ouvert pour cette version, aucun second signal. Il
-se ferme quand la version publiée atteint celle de la branche. Une lecture
+se ferme quand la version publiée atteint celle de la branche. La
+transmission est rejouable : sans pilote lisible, aucun lot n'est créé (le
+passage suivant reprend) ; un signal ouvert est rassigné s'il n'a pas
+d'assigné et son courrier, idempotent par lot et par pilote, est rejoué à
+chaque passage, donc un envoi perdu n'éteint jamais le signal. Une lecture
 impossible (commande en échec, URL muette, fichier absent) ne fait aucun
 geste : non concluant n'est jamais un retard (§3).
 
@@ -309,26 +313,53 @@ def open_lot(db, project: str, component: str) -> dict | None:
     return None
 
 
-def apply(db, cfg, project: str, plan: Plan, *, pilot: str | None) -> dict:
-    """Le geste du plan ; un signal est un lot assigné au pilote, et un courrier."""
+#: l'état d'un signal qui attend son pilote : aucun lot sans destinataire
+WAIT_PILOT = "wait-pilot"
+
+
+def notify(db, lot: dict, pilot: str | None) -> bool:
+    """Transmet un signal ouvert au pilote ; rejouable à chaque passage.
+
+    Un lot sans assigné lui est assigné ; le courrier porte le titre et le
+    corps enregistrés du lot (identiques d'un passage à l'autre) et une clé
+    d'idempotence par lot et par pilote : un envoi perdu est rejoué, un envoi
+    fait n'est jamais doublé. Sans pilote lisible, rien : le passage suivant
+    reprend."""
     from . import mail, work
+    if not pilot:
+        return False
+    lot_id = int(lot["id"])
+    if not (lot.get("assignee") or "").strip():
+        work.assign(db, lot_id, pilot, actor=work.SYSTEM_SENDER)
+    mail.send(db, work.SYSTEM_SENDER, pilot,
+              "Lot #%d : %s\n\n%s" % (lot_id, lot.get("title") or "", lot.get("body") or ""),
+              work_item_id=str(lot_id),
+              idempotency_key="publication-gap:%d:%s" % (lot_id, pilot))
+    return True
+
+
+def apply(db, cfg, project: str, plan: Plan, *, pilot: str | None) -> dict:
+    """Le geste du plan ; un signal est un lot assigné au pilote, et un courrier.
+
+    Sans pilote lisible, aucun lot : le signal attend (`WAIT_PILOT`) et le
+    passage suivant le rejoue, jamais un lot orphelin qui éteindrait le
+    signal."""
+    from . import work
     if plan.action == CLOSE:
         work.close(db, int(plan.lot), done=True, note=plan.reason, actor=work.SYSTEM_SENDER)
         return dict(plan.to_dict(), project=project)
     if plan.action != CREATE:
         return dict(plan.to_dict(), project=project)
+    if not pilot:
+        return dict(plan.to_dict(), project=project, action=WAIT_PILOT,
+                    reason="pilote introuvable : signal rejoué au passage suivant")
     lot = work.add(db, title=plan.title, body=plan.body, type=TYPE, priority=PRIORITY,
                    source=source_for(project, plan.component), app=project,
-                   assignee=pilot or None, unique_ref=plan.unique_ref,
+                   assignee=pilot, unique_ref=plan.unique_ref,
                    actor=work.SYSTEM_SENDER, cfg=cfg,
                    note="signal mécanique (#11827) : %s" % plan.reason)
-    lot_id = int(lot["id"])
-    if pilot and not lot.get("existing"):
-        mail.send(db, work.SYSTEM_SENDER, pilot,
-                  "Lot #%d : %s\n\n%s" % (lot_id, plan.title, plan.body),
-                  work_item_id=str(lot_id),
-                  idempotency_key="publication-gap:%d" % lot_id)
-    return dict(plan.to_dict(), project=project, lot=lot_id, pilot=pilot)
+    notify(db, work.get(db, int(lot["id"])) or lot, pilot)
+    return dict(plan.to_dict(), project=project, lot=int(lot["id"]), pilot=pilot)
 
 
 def _passed_within(db, project: str, every_s: float) -> bool:
@@ -370,11 +401,19 @@ def run_project(cfg, db, release, doc, *, now: float, apply_plan: bool = True,
                           open_lot=current, signaled=signaled,
                           projects=dependents(db, component) if m.state == BEHIND
                           and current is None and signaled is None else ())
-            if not apply_plan or plan.action == NONE:
-                out.append(dict(plan.to_dict(), project=name, plan=not apply_plan))
+            if not apply_plan:
+                out.append(dict(plan.to_dict(), project=name, plan=True))
                 continue
-            if plan.action == CREATE and pilot is None:
+            if pilot is None and (plan.action == CREATE
+                                  or plan.action == NONE and current is not None):
                 pilot = component_drift.pilot_of(cfg, db, name)
+            if plan.action == NONE:
+                if current is not None and m.state == BEHIND:
+                    # un signal ouvert dont la transmission a pu échouer
+                    # (pilote absent, courrier perdu) : rejoué, idempotent
+                    notify(db, current, pilot)
+                out.append(dict(plan.to_dict(), project=name, plan=False))
+                continue
             out.append(apply(db, cfg, name, plan, pilot=pilot))
         except Exception as exc:  # noqa: BLE001 - rapporté, rejoué au passage suivant
             out.append({"project": name, "component": component.name, "action": "error",

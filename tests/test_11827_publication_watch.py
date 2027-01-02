@@ -232,6 +232,9 @@ class TestPass(PgTestCase):
         self.doc = mechanics.compile_document(_with(BLOCK))
         self.release = SimpleNamespace(name="nexlink", repo=self.repo.path, remote="origin")
         self.published = "1.7.1"
+        proc = self.register("pilote-nxl", "claude")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.pilot = "pilote-nxl"
         for target, value in (
                 ("ameesh.release_cutoff.fetch", None),
                 ("ameesh.component_drift.pilot_of", None),
@@ -240,9 +243,10 @@ class TestPass(PgTestCase):
             started = patcher.start()
             self.addCleanup(patcher.stop)
             if target.endswith("pilot_of"):
-                started.return_value = None
+                started.side_effect = lambda *a, **k: self.pilot
             if target.endswith("published_version"):
                 started.side_effect = lambda *a, **k: self.published
+
 
     def _pass(self, now=NOW, **extra):
         return pw.run_project(None, self.db, self.release, self.doc, now=now, **extra)
@@ -273,18 +277,53 @@ class TestPass(PgTestCase):
         self.assertEqual(later["action"], pw.NONE)
 
     def test_signal_goes_to_the_pilot_with_one_mail(self):
-        proc = self.register("pilote-nxl", "claude")
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        with mock.patch("ameesh.component_drift.pilot_of", return_value="pilote-nxl"), \
-                mock.patch("ameesh.mail.send") as send:
+        with mock.patch("ameesh.mail.send") as send:
             (first,) = self._pass()
             self._pass(now=NOW + 60)
         (lot,) = self._signals()
         self.assertEqual((first["pilot"], lot["assignee"]), ("pilote-nxl", "pilote-nxl"))
-        self.assertEqual(send.call_count, 1)
+        key = "publication-gap:%d:pilote-nxl" % int(lot["id"])
+        # chaque passage rejoue la même transmission, même corps, même clé :
+        # `mail.send` la dédoublonne
+        self.assertEqual({c.kwargs["idempotency_key"] for c in send.call_args_list}, {key})
+        self.assertEqual(len({c.args[3] for c in send.call_args_list}), 1)
         self.assertEqual(send.call_args.args[2], "pilote-nxl")
+
+    def test_missing_pilot_creates_nothing_and_signals_when_back(self):
+        self.pilot = None
+        (first,) = self._pass()
+        self.assertEqual(first["action"], pw.WAIT_PILOT)
+        self.assertEqual(self._signals(), [])
+        self.pilot = "pilote-nxl"
+        with mock.patch("ameesh.mail.send") as send:
+            (later,) = self._pass(now=NOW + 60)
+        self.assertEqual(later["action"], pw.CREATE)
+        (lot,) = self._signals()
+        self.assertEqual(lot["assignee"], "pilote-nxl")
+        self.assertEqual(send.call_count, 1)
+
+    def test_lost_mail_is_replayed_on_the_next_pass(self):
+        with mock.patch("ameesh.mail.send", side_effect=RuntimeError("relais muet")):
+            (first,) = self._pass()
+        self.assertEqual(first["action"], "error")
+        (lot,) = self._signals()
+        with mock.patch("ameesh.mail.send") as send:
+            (again,) = self._pass(now=NOW + 60)
+        self.assertEqual(again["action"], pw.NONE)
+        self.assertEqual(len(self._signals()), 1)
+        self.assertEqual(send.call_count, 1)
         self.assertEqual(send.call_args.kwargs["idempotency_key"],
-                         "publication-gap:%d" % int(lot["id"]))
+                         "publication-gap:%d:pilote-nxl" % int(lot["id"]))
+
+    def test_open_signal_without_assignee_is_handed_to_the_pilot(self):
+        orphan = work.add(self.db, title="ancien signal", body="écart", type="bug",
+                          source=pw.source_for("nexlink", "mobile"), app="nexlink",
+                          actor=work.SYSTEM_SENDER)
+        with mock.patch("ameesh.mail.send") as send:
+            (row,) = self._pass()
+        self.assertEqual((row["action"], row["lot"]), (pw.NONE, int(orphan["id"])))
+        self.assertEqual(work.get(self.db, int(orphan["id"]))["assignee"], "pilote-nxl")
+        self.assertEqual(send.call_count, 1)
 
     def test_up_to_date_component_does_nothing(self):
         self.published = "1.7.2"
