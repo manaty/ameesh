@@ -618,6 +618,11 @@ HORS_CONTRAT = {
     # du lundi de l'auditeur ; aucun lecteur superviseur, aucun GRANT ajouté.
     "work_plan_elements": {"work_item_id", "project", "element", "canon_commit",
                            "linked_by", "linked_at"},
+    # #11711 (0679) : journal des mandats signés appliqués (approbateur, seq,
+    # état, familles) ; état interne, sans lecteur superviseur, aucun GRANT.
+    "avatar_mandates": {"approver", "seq", "state", "families", "not_after", "nonce",
+                        "fingerprint", "credential_id", "mandate_id", "applied_by",
+                        "applied_at"},
     "host_release_operations": {"operation", "host", "manifest_digest", "created_at"},
     # #9654 (0626) : les liens aux travaux et leurs décisions, comme
     # work_item_links, restent internes et fermés aux deux rôles superviseur.

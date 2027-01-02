@@ -34,7 +34,8 @@ KINDS = ("nexlink",)
 
 #: Options admitted for the kind, read by the core's configuration parser.
 OPTIONS = {"nexlink": ("type", "timeout", "url", "token_env", "token_file",
-                       "fallback", "decisions", "answers", "answer_key_file")}
+                       "fallback", "decisions", "answers", "answer_key_file",
+                       "mandates")}
 
 #: #3383: the kind reaches a human from ANY host — the alerts role timer
 #: pushes from whichever candidate holds the lease.
@@ -437,6 +438,93 @@ def fetch_answers(sender, channel, cfg, db, now, timeout=None):
         signed_call(sender, channel, "POST", "/mesh/alerts/answers/%s/result" % ident,
                     answers.result_body(outcome), timeout)
     return outcomes
+
+
+def mandates_enabled(channel) -> bool:
+    """#11711: the avatar mandate (fetched settings, published delegations)
+    is opt-in per channel (`mandates: true`), sealed to the same
+    `answer_key_file` as the device answers."""
+    value = channel.options.get("mandates")
+    if isinstance(value, str):
+        value = value.strip().lower() in ("1", "true", "yes", "on")
+    return value is True and bool(channel.options.get("answer_key_file"))
+
+
+def fetch_mandates(sender, channel, cfg, db, now, timeout=None):
+    """#11711: fetch the signed mandate settings the hub keeps for ameesh
+    (`GET /mesh/alerts/mandates`, outgoing only), verify and apply each one
+    (:func:`mandate_relay.apply`), then post its result (the ack). Returns
+    the outcomes; the first transport failure stops the channel for this
+    pass (a setting not acknowledged is fetched again, then found applied)."""
+    import os
+    from . import decision_answers, mandate_relay as relay
+    if not mandates_enabled(channel):
+        return []
+    if timeout is None:
+        timeout = float(channel.options.get("timeout") or sender.timeout)
+    path = os.path.expanduser(str(channel.options["answer_key_file"]))
+    try:
+        private = decision_answers.load_key(path)
+    except (OSError, ValueError) as exc:
+        raise core.ChannelError("answer key unusable: %s" % core._clean(exc, 120),
+                                permanent=True) from None
+    raw = signed_call(sender, channel, "GET", "/mesh/alerts/mandates", None, timeout)
+    listed = _json_object(raw, "mesh mandates").get("mandates")
+    if not isinstance(listed, list):
+        raise core.ChannelError("mesh mandates: list expected", permanent=True)
+    outcomes = []
+    for envelope in listed[:relay.MAX_PER_PASS]:
+        try:
+            outcome = relay.apply(cfg, db, private, envelope, now=now)
+        except alerts.CryptoUnavailable as exc:
+            raise core.ChannelError(str(exc), permanent=True) from None
+        except Exception as exc:  # noqa: BLE001 - base, bug: retried, never a crash
+            raise core.ChannelError("mandate setting not processed (%s): %s"
+                                    % (type(exc).__name__, core._clean(exc, 120))) from None
+        outcomes.append(outcome)
+        ident = outcome.get("mandate_id")
+        if not isinstance(ident, str) or not _UUID_RE.match(ident):
+            continue   # unreadable envelope: nothing to report it under
+        signed_call(sender, channel, "POST", "/mesh/alerts/mandates/%s/result" % ident,
+                    relay.result_body(outcome), timeout)
+    return outcomes
+
+
+def publish_delegations(sender, channel, entries, ledger, now, timeout=None):
+    """#11711: push each delegated signature once (`kind=delegation`,
+    sealed to the owner's keys like the decision feed). `ledger` maps
+    ``<channel>|<alert_id>`` to the send instant. Without an active key
+    nothing is sent nor marked. Returns the number accepted."""
+    from . import mandate_relay as relay
+    if not mandates_enabled(channel):
+        return 0
+    if timeout is None:
+        timeout = float(channel.options.get("timeout") or sender.timeout)
+    sent, keys = 0, None
+    for entry in entries:
+        if sent >= relay.DELEGATIONS_PER_PASS:
+            break
+        ident = relay.delegation_alert_id(entry["decision"])
+        mark = "%s|%s" % (channel.name, ident)
+        if mark in ledger:
+            continue
+        if keys is None:
+            keys = _keys_for(sender, channel, timeout)
+        try:
+            envelope = relay.delegation_envelope(entry, keys, iso_utc=core.iso_utc)
+        except alerts.CryptoUnavailable as exc:
+            raise core.ChannelError(str(exc), permanent=True) from None
+        except (ValueError, TypeError) as exc:
+            raise core.ChannelError("nexlink encryption: %s" % core._clean(exc, 120),
+                                    permanent=True) from None
+        if envelope is None:
+            raise core.ChannelError("no active key-wrap key: delegations wait for one")
+        raw = _post(sender, channel, envelope, ident, timeout)
+        if _json_object(raw, "mesh delegation accepted").get("accepted") is False:
+            raise core.ChannelError("mesh delegation not accepted", permanent=True)
+        ledger[mark] = round(float(now), 3)
+        sent += 1
+    return sent
 
 
 def answer_key_command(argv):
