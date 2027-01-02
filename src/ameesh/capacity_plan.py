@@ -982,6 +982,10 @@ def forecast(snapshot, *, previous=None):
                reference=_reference_status(snapshot),
                proposals=proposals, proposal_notes=notes)
     warnings = list(out.get("warnings", [])) + list(high.get("warnings", []))
+    for field, code in (("roadmap_warning", "roadmap-host-fallback"),
+                        ("roadmap_error", "roadmap-unreadable")):
+        if snapshot.get(field):
+            warnings.append(_warn(code, snapshot[field]))
     for entry in milestones:
         if entry.get("p50") is None:
             warnings.append(_warn("milestone-undated",
@@ -1139,6 +1143,46 @@ def _roadmap_project(db, cfg, project):
             "delivery_milestone": status["delivery_milestone"]}, None
 
 
+
+def _roadmap_projects(db, cfg, project, canons):
+    """Resolve explicit Application selection, then accepted Project declarations."""
+    from . import roadmap_project_lifecycle, roadmap_projects
+    selections = []
+    for canon in canons or []:
+        for app in getattr(canon, "applications", []):
+            if app.id == project and "roadmap_projects" in app.fiche.data:
+                if not app.valid:
+                    return [], ["invalid roadmap_projects for %s" % project], False
+                selections.append(app.fiche.data["roadmap_projects"])
+    if len(selections) > 1:
+        return [], ["ambiguous roadmap_projects for %s" % project], False
+    try:
+        if selections:
+            keys = selections[0]
+        else:
+            keys = [d["id"] for d in roadmap_projects.list_definitions(db)
+                    if d.get("execution_project") == project]
+        if not selections and not keys:
+            legacy, error = _roadmap_project(db, cfg, project)
+            if legacy:
+                return [legacy], [], True
+            return [], [error] if error else [], False
+        result, errors = [], []
+        for key in keys:
+            try:
+                definition = roadmap_projects.get_definition(db, key)
+                if not definition or not definition.get("active", True):
+                    raise ValueError("not readable or inactive")
+                status = roadmap_project_lifecycle.read(db, key)
+                result.append({"id": key, "revision": definition["revision"],
+                               "version": status["version"], "milestones": status["milestones"],
+                               "delivery_milestone": status["delivery_milestone"]})
+            except Exception as exc:  # noqa: BLE001 - report each unavailable card
+                errors.append("roadmap project %s: %s" % (key, exc))
+        return result, errors, False
+    except Exception as exc:  # noqa: BLE001 - do not silently use stale host configuration
+        return [], ["roadmap project selection: %s" % exc], False
+
 def project_snapshot(db, project, settings, *, canons=None, cfg=None):
     """Read the existing backlog and recorded actuals for a capacity forecast.
 
@@ -1182,12 +1226,13 @@ def project_snapshot(db, project, settings, *, canons=None, cfg=None):
     else:
         out.pop("reference", None)
         out.pop("reference_meta", None)
-    roadmap, roadmap_error = _roadmap_project(db, cfg, project)
-    if roadmap:
-        out["roadmap"] = roadmap
-        out.pop("roadmap_error", None)
-    elif roadmap_error:
-        out["roadmap_error"] = roadmap_error
+    roadmaps, roadmap_errors, legacy = _roadmap_projects(db, cfg, project, canons)
+    out["roadmaps"] = roadmaps
+    if legacy:
+        out["roadmap"] = roadmaps[0]
+        out["roadmap_warning"] = "host roadmap_project configuration is deprecated; declare roadmap_projects in the canon"
+    if roadmap_errors:
+        out["roadmap_error"] = "; ".join(roadmap_errors)
     out["lots"] = []
     profiles = {}
     for row in rows:

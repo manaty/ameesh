@@ -6358,6 +6358,17 @@ class _Loader:
                      "Application card: id %r is not a NAME (letters, digits, `.`, "
                      "`_`, `-`; 64 characters at most)" % ident, **where, **subject)
             valid = False
+        if "roadmap_projects" in fiche.data:
+            projects = fiche.data["roadmap_projects"]
+            if (not isinstance(projects, list) or
+                    any(not isinstance(p, str) or len(p.split("/")) != 2 or
+                        not CANON_ID_RE.fullmatch(p.split("/")[0]) or
+                        not PACKAGE_ID_RE.fullmatch(p.split("/")[1]) for p in projects) or
+                    len(set(projects)) != len(projects)):
+                self.add("application-roadmap-projects-invalid", ERROR,
+                         "roadmap_projects must be a list of distinct qualified Project IDs",
+                         **where, **subject)
+                valid = False
         policy, defects = incident_routing.parse_incident(fiche.data.get("incident"))
         for code, message in defects:
             self.add(code, ERROR, message, **where, **subject)
