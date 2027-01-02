@@ -99,31 +99,48 @@ def findings(text: str, versions: dict[str, list] | None) -> list:
     return out
 
 
+def _dated(text: str) -> set[str]:
+    return {path for path in mechanics.used_paths(text) if path in mechanics.KEYS_SINCE}
+
+
 def for_freeze(db, repo: str, base: str, head: str) -> str:
-    """Le refus du gel d'un lot du canon dont la tête ajoute une clé qu'un
-    hôte inscrit ne lit pas encore ; "" sinon (lecture impossible comprise)."""
+    """Le refus du gel d'un lot du canon dont la tête ajoute une clé datée
+    qu'il ne prouve pas lue par chaque hôte inscrit ; "" sinon.
+
+    Seule une clé que le lot introduit est jugée (absente de `base` ; `base`
+    vide ou illisible : toute clé datée de la tête). Pour elle, la preuve
+    manquante refuse : registre illisible, hôte inscrit de version inconnue.
+    Sans document à la tête, rien n'est ajouté."""
     try:
         text = mechanics._regular_blob(repo, head, mechanics.PATH)
     except (mechanics.MechanicsError, canon_mod.CanonError, OSError):
         return ""
-    if mechanics.required_version(text) is None:
+    before = ""
+    if base:
+        try:
+            before = mechanics._regular_blob(repo, base, mechanics.PATH)
+        except (mechanics.MechanicsError, canon_mod.CanonError, OSError):
+            before = ""
+    added = _dated(text) - _dated(before)
+    if not added:
         return ""
-    try:
-        before = mechanics._regular_blob(repo, base, mechanics.PATH)
-    except (mechanics.MechanicsError, canon_mod.CanonError, OSError):
-        before = ""
+    need = max((mechanics.KEYS_SINCE[key] for key in added), key=version_tuple)
+    what = "%s (ameesh >= %s)" % (", ".join(sorted(added)), need)
     try:
         versions = host_versions(db)
-    except Exception:  # noqa: BLE001 - registre illisible : rien de mesuré
-        return ""
-    behind, _unknown = lagging(text, versions)
-    introduced = {}
-    for host, (version, keys) in behind.items():
-        already = set(mechanics.unknown_to(before, version))
-        new = [key for key in keys if key not in already]
-        if new:
-            introduced[host] = (version, new)
-    if not introduced:
-        return ""
-    return ("key(s) need ameesh >= %s, but enrolled host(s) lag: %s — update "
-            "those hosts before adding the key" % (_need(introduced), _describe(introduced)))
+    except Exception as exc:  # noqa: BLE001 - registre illisible : aucune preuve
+        return ("new key(s) %s: enrolled host versions unreadable (%s); nothing "
+                "proves every host reads them" % (what, str(exc)[:200]))
+    behind, unknown = lagging(text, versions)
+    introduced = {host: (version, [key for key in keys if key in added])
+                  for host, (version, keys) in behind.items()
+                  if any(key in added for key in keys)}
+    refusals = []
+    if introduced:
+        refusals.append("key(s) need ameesh >= %s, but enrolled host(s) lag: %s — "
+                        "update those hosts before adding the key"
+                        % (_need(introduced), _describe(introduced)))
+    if unknown:
+        refusals.append("new key(s) %s: version unknown for enrolled host(s) %s; "
+                        "nothing proves they read them" % (what, ", ".join(unknown)))
+    return "; ".join(refusals)

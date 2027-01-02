@@ -594,7 +594,8 @@ def _canon_review_coverage(db: Db, item: dict, sha: str, repo: str) -> str:
 def _canon_host_versions(db: Db, item: dict, sha: str, repo: str) -> None:
     """#11850 : refuse le gel d'un lot du canon dont la tête ajoute une clé
     qu'un hôte inscrit ne lit pas encore (son lecteur strict refuserait tout
-    le document, signature comprise). Mesure impossible : rien."""
+    le document, signature comprise). Cible illisible : sans base, toute clé
+    datée de la tête est jugée introduite."""
     from . import canon_host_versions, canon_lowering, lot_class, plan_git
     from .work import WorkError
     cfg = getattr(db, "cfg", None)
@@ -605,10 +606,8 @@ def _canon_host_versions(db: Db, item: dict, sha: str, repo: str) -> None:
                   or plan_git.default_target(repo) or "")
         _ref, tip = canon_lowering._revision(repo, target)
         base = canon_lowering._merge_base(repo, tip, sha) if tip else ""
-    except Exception:  # noqa: BLE001 - cible illisible : rien de mesuré
-        return
-    if not base:
-        return
+    except Exception:  # noqa: BLE001 - cible illisible : base vide, tout jugé
+        base = ""
     refused = canon_host_versions.for_freeze(db, repo, base, sha)
     if refused:
         raise WorkError("freeze refused (canon-key-unknown-to-host): %s" % refused)

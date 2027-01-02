@@ -190,6 +190,42 @@ class FreezeTest(unittest.TestCase):
         self.assertEqual(self.refusal({"pc-smichea": ["2.57.2"]},
                                       base=self.head, head=later), "")
 
+    def test_unreadable_registry_refuses_a_new_key(self):
+        with mock.patch.object(canon_host_versions, "host_versions",
+                               side_effect=RuntimeError("db down")):
+            text = canon_host_versions.for_freeze(object(), self.root, self.base, self.head)
+        self.assertIn("host versions unreadable (db down)", text)
+        self.assertIn("deployed.staging_catchup_age_seconds (ameesh >= 2.60.13)", text)
+
+    def test_unknown_host_version_refuses_a_new_key(self):
+        text = self.refusal({"vm": ["2.65.1"], "pc-smichea": []})
+        self.assertIn("version unknown for enrolled host(s) pc-smichea", text)
+        self.assertNotIn("vm", text)
+
+    def test_unknown_version_without_new_key_passes(self):
+        later = self.commit(CATCHUP.replace("9600", "7200"))
+        self.assertEqual(self.refusal({"pc-smichea": []}, base=self.head, head=later), "")
+
+    def _gate(self, versions, revision):
+        db = SimpleNamespace(cfg=None)
+        with mock.patch("ameesh.lot_class._canon_lot", return_value=(True, "")), \
+                mock.patch("ameesh.lot_class.canon_clones", return_value=()), \
+                mock.patch("ameesh.canon_lowering._revision", **revision), \
+                mock.patch.object(canon_host_versions, "host_versions",
+                                  return_value=versions):
+            freeze_gate._canon_host_versions(
+                db, {"branch_target": "main"}, self.head, self.root)
+
+    def test_unreadable_target_judges_every_dated_key(self):
+        from ameesh.work import WorkError
+        # sans base, la clé déjà posée compte comme introduite : refus
+        with self.assertRaises(WorkError) as caught:
+            self._gate({"pc-smichea": ["2.57.2"]},
+                       {"side_effect": RuntimeError("no target")})
+        self.assertIn("pc-smichea runs 2.57.2", str(caught.exception))
+        # hôtes à jour : accepté
+        self._gate({"pc-smichea": ["2.65.1"]}, {"side_effect": RuntimeError("no target")})
+
     def test_gate_raises_for_a_canon_lot(self):
         from ameesh.work import WorkError
         db = SimpleNamespace(cfg=None)
